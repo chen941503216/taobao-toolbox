@@ -633,6 +633,40 @@ def sku_file_key(name: str) -> str:
     return re.sub(r'^(主要颜色|颜色分类|颜色)', '', key).strip()
 
 
+# 平台引导弹窗（2026-11-09 二号机实测：「SKU智能助手上线!」带视频 +「我知道了」，每次加载都出现，
+# 正好压在尺寸表 XL/2XL 行上 → 点格落在弹窗上、打字落空、残留 4 格）。只认文字恰为「我知道了/知道了」
+# 的可见元素，点最内层那个；只动 DOM、不调平台接口。返回点掉的弹窗说明（空列表 = 没有）。
+DISMISS_GUIDE_JS = """
+    () => {
+        const vis = e => e.offsetParent !== null && e.getBoundingClientRect().height > 0;
+        const hits = [...document.querySelectorAll('button, a, span, div')].filter(e =>
+            vis(e) && /^(我知道了|知道了)$/.test((e.textContent || '').trim()) &&
+            ![...e.children].some(c => /^(我知道了|知道了)$/.test((c.textContent || '').trim())));
+        const out = [];
+        for (const b of hits) {
+            let box = b;
+            for (let i = 0; i < 6 && box.parentElement; i++) box = box.parentElement;
+            out.push((box.innerText || box.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 30));
+            b.click();
+        }
+        return out;
+    }
+"""
+
+
+async def dismiss_guides(page, log=None) -> int:
+    """点掉页面上的引导弹窗（「我知道了」），返回点掉几个。"""
+    try:
+        got = await page.evaluate(DISMISS_GUIDE_JS)
+    except Exception:  # noqa: BLE001 —— 清障失败不影响主流程，由后面的命中校验兜底
+        return 0
+    if got and log:
+        log(f'点掉引导弹窗 {len(got)} 个：{got[:2]}')
+    if got:
+        await _sleep(0.8)
+    return len(got or [])
+
+
 def sniff_image(head: bytes) -> str:
     """按文件头认图片格式：jpeg / png / webp / gif / ''（认不出）。"""
     if head[:3] == b'\xff\xd8\xff':
@@ -4043,7 +4077,14 @@ class SkuFiller:
                         inp.scrollIntoView({block: 'center'});
                         return new Promise(res => setTimeout(() => {
                             const r = inp.getBoundingClientRect();
-                            res({ri, ci, x: r.x + r.width / 2, y: r.y + r.height / 2});
+                            const x = r.x + r.width / 2, y = r.y + r.height / 2;
+                            // 命中校验：这个点上最上层的元素必须是这格（或它所在的单元格），
+                            // 否则被弹窗之类盖住了——不点，交给 Python 清障后重试
+                            const top = document.elementFromPoint(x, y);
+                            const td = inp.closest('td');
+                            const ok = !!top && (top === inp || inp.contains(top) || (!!td && td.contains(top)));
+                            res({ri, ci, x, y, covered: !ok,
+                                 by: ok ? '' : (top ? ((top.innerText || '').trim() || String(top.className || top.tagName)).slice(0, 30) : 'none')});
                         }, 250));
                     }
                 }
@@ -4063,8 +4104,15 @@ class SkuFiller:
             same = same + 1 if cell == last_cell else 0
             last_cell = cell
             if same >= 3:
-                self.log(2, f'尺寸表第 {b["ri"] + 1} 行第 {b["ci"] + 1} 格连填 3 次仍为空，停手')
+                self.log(2, f'尺寸表第 {b["ri"] + 1} 行第 {b["ci"] + 1} 格连试 3 次仍为空，停手'
+                            + (f'（被「{b.get("by")}」挡住）' if b.get('covered') else ''))
                 break
+            if b.get('covered'):
+                # 被挡住就不点（点了会落在弹窗上）：先清障再重试这一格
+                await dismiss_guides(page, lambda m: self.log(2, m))
+                await page.keyboard.press('Escape')
+                await _sleep(0.5)
+                continue
             base, step = (120, 10) if b['ci'] == hcol else (40, 5)
             v = base + b['ri'] * step
             await page.mouse.click(b['x'], b['y'])
@@ -4509,8 +4557,12 @@ class SkuFiller:
                 raise RuntimeError('颜色打字失败')
             if not await self.type_props('码', '请选择尺码', self.want_sizes):
                 raise RuntimeError('尺码打字失败')
+        # 「SKU智能助手」引导弹窗在规格填好后才渲染、每次加载都出现（2026-11-09），每步前清一次
+        await dismiss_guides(self.page, lambda m: self.log(2, m))
         params = await self.fill_sku_parameters()  # 新版表必填参数列：信息表值→第一个真实选项+备注
+        await dismiss_guides(self.page, lambda m: self.log(2, m))
         size_tbl = await self.fill_size_table()  # 商品尺寸表必填（next-error 格）：120+10n/40+5n
+        await dismiss_guides(self.page, lambda m: self.log(2, m))
         await self.fill_rows()
         ok_n, bad, miss = await self.verify_all()
         extra = self.last_table_diff['extra']

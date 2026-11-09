@@ -933,14 +933,17 @@ async def test_poll_returns_early_and_times_out(monkeypatch):
 class _SizeTablePage:
     """假尺寸表：rows×cols 个输入，empty 为空格集合；stuck 里的格子打不进值。"""
 
-    def __init__(self, rows=8, cols=8, stuck=()):
+    def __init__(self, rows=8, cols=8, stuck=(), covered=(), popup_sticky=False):
         self.empty = {(r, c) for r in range(rows) for c in range(cols)}
         self.stuck, self.cur, self.typed = set(stuck), None, []
+        self.covered, self.popup, self.sticky, self.dismissed = set(covered), bool(covered), popup_sticky, 0
+        self.clicks = []
         outer = self
 
         class _Mouse:
             async def click(self, x, y):
                 outer.cur = (int(y), int(x))
+                outer.clicks.append(outer.cur)
 
         class _Kb:
             async def type(self, text, delay=0):
@@ -955,11 +958,19 @@ class _SizeTablePage:
     async def evaluate(self, js, *args):
         if 'heightIdx, blanks' in js:
             return {'heightIdx': 1, 'blanks': [{'ri': r, 'ci': c} for r, c in sorted(self.empty)]}
+        if '我知道了' in js:
+            if self.popup:
+                self.dismissed += 1
+                if not self.sticky:
+                    self.popup = False
+                return ['SKU智能助手上线!']
+            return []
         if 'res({ri' in js:
             if not self.empty:
                 return None
             r, c = min(self.empty)
-            return {'ri': r, 'ci': c, 'x': c, 'y': r}
+            cov = self.popup and (r, c) in self.covered
+            return {'ri': r, 'ci': c, 'x': c, 'y': r, 'covered': cov, 'by': 'SKU智能助手上线!' if cov else ''}
         if 'reduce((n, tr)' in js:
             return len(self.empty)
         if ".next-error').length" in js:
@@ -1003,3 +1014,29 @@ async def test_size_table_stuck_cell_stops_before_submit(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match='尺寸表残留 2 个空格'):
         await sf.fill_size_table()
     assert sum(1 for cell, _ in page.typed if cell == (1, 2)) == 3      # 同一格最多试 3 次，不死循环
+
+
+async def test_size_table_dismisses_guide_popup_then_fills_covered_cells(tmp_path, monkeypatch):
+    """二号机 11-09：「SKU智能助手」弹窗盖住 XL 腰围 + 2XL 整行 → 先点「我知道了」再填，盖着时不点。"""
+    import task_runner.executors.taobao_list_real as real
+
+    async def nap(*_a, **_k):
+        return None
+    monkeypatch.setattr(real, '_sleep', nap)
+    covered = {(4, 2), (5, 0), (5, 1), (5, 2)}
+    page = _SizeTablePage(rows=6, cols=3, covered=covered)
+    r = await _size_sf(tmp_path, page).fill_size_table()
+    assert r['filled'] == 18 and r['blanks_left'] == 0 and page.dismissed == 1
+    assert not page.popup
+
+
+async def test_size_table_never_clicks_through_a_popup_that_wont_close(tmp_path, monkeypatch):
+    import task_runner.executors.taobao_list_real as real
+
+    async def nap(*_a, **_k):
+        return None
+    monkeypatch.setattr(real, '_sleep', nap)
+    page = _SizeTablePage(rows=2, cols=3, covered={(1, 1)}, popup_sticky=True)
+    with pytest.raises(RuntimeError, match='尺寸表残留 2 个空格'):
+        await _size_sf(tmp_path, page).fill_size_table()
+    assert (1, 1) not in page.clicks                          # 盖着的格子一次都没点

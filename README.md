@@ -1,0 +1,62 @@
+# taobao-autolist：淘宝自有店铺批量上架（命令行跑批）
+
+从 `yundian-replica`（`~/电商工具箱`）里把**命令行跑批真正用到的部分**单独拆出来（2026-11-09）。
+流程：hlg 导出表 → 采集素材 → 预传图到图片空间 → 发布到仓库（不上架）→ 编辑页补齐 SKU → 回读核对 → 台账。
+每个链接上架前都要人工检查。
+
+## 目录
+
+| 路径 | 是什么 |
+|---|---|
+| `scripts/collect_from_hlg.py` | 从 hlg 导出表下载主图/1:1/SKU 图（纯 CDN，不开浏览器）；新表用 `HLG_XLSX=路径` 指定 |
+| `scripts/collect_detail.py` | 采集详情图 + 竖图（要已登录的 Chrome，CDP 19222） |
+| `scripts/preupload.py` | 预传图到图片空间「自动上架」文件夹 |
+| `scripts/publish_real.py` | 新品发布 / 已在仓库的品编辑补齐（`ONLY=片段`） |
+| `scripts/pipeline.py` | 状态表、素材检查、结果不明对账（`reconcile`） |
+| `scripts/category_matrix.json` | 类目矩阵（必填字段、候选值、SKU 变体） |
+| `services/task-runner/task_runner/executors/taobao_list_real.py` | 填表、选图、SKU、回读的全部页面逻辑 |
+| `services/task-runner/task_runner/{protocol,executor_base,state,browser/}` | 执行器依赖的基础模块（原样带过来） |
+| `services/security/`、`packages/contracts/python/` | 日志脱敏、外发地址白名单、常量（原样带过来） |
+| `docs/跑批说明.md` | 给 ZCode 的跑批说明（含 11-07 起的问题记录和改动记录） |
+| `tools/cutover_from_old_repo.sh` | 从旧仓库切过来时复制台账 |
+
+**不在仓库里的**（`.gitignore` 已排除）：台账和状态表 `scripts/*.jsonl`、`.venv/`。
+素材在 `~/Downloads/素材412`（`MATERIAL_ROOT` 可改），截图在系统临时目录 `publish-real/shots/`。
+
+## 安装
+
+```bash
+cd ~/taobao-autolist
+/usr/bin/python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python -m pytest -q        # 看退出码是 0，不要只看最后一行
+```
+
+浏览器：用已登录店铺的 Chrome，开着远程调试端口 19222（与旧仓库相同）。
+
+## 常用命令
+
+```bash
+# 预传 → 发布（每批 ≤5 品；第一品先单跑确认 DONE）
+.venv/bin/python scripts/preupload.py --names 【片段1】 【片段2】
+ONLY=【片段1】,【片段2】 SHIP_REGION=浙江/湖州 .venv/bin/python scripts/publish_real.py
+
+# 结果不明（台账 submitting/unknown）：先去千牛仓库查，再对账
+.venv/bin/python scripts/pipeline.py reconcile 【片段】 <宝贝ID|absent>
+```
+
+更多见 `docs/跑批说明.md`。
+
+## 规矩（ZCode 也看 AGENTS.md）
+
+- **跑批不改代码**。要改代码：开分支 → 跑测试（退出码 0）→ 提 PR，审过再合进 main。
+- 台账永远不提交、不手删行；结果不明的品先对账再重跑。
+- 一次只跑一个程序（预传/发布/采集不要并行）。
+- 出现「人工介入」（验证码、风控滑块、登录过期）就停下等人，不要绕过、不要接着试下一品。
+- 图片选择器、素材中心的搜索节奏不能压缩（压过就触发了风控滑块）。
+- 发货地必须设置并回读核验；3:4 主图至少 1 张，源表没有就不发。
+
+## 来历
+
+代码取自 `~/电商工具箱` 2026-11-09 晚的工作区（提交 `d081e8c` + 当天未提交的修复：发货地限定、
+选图失败留证、必填字段对行、WebP 识别）。旧仓库的其他功能（界面、桥、别的执行器）不在这里。

@@ -1,0 +1,11 @@
+# 运行环境
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+*.orig
+
+# 运行数据（台账/状态表）不进 git：跑批时一直在写，和代码混在一起会互相覆盖
+scripts/*.jsonl
+data/

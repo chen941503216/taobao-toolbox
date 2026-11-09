@@ -1,0 +1,3991 @@
+{
+ "total": 493,
+ "classified": 493,
+ "unmatched": [],
+ "categories": {
+  "套装": {
+   "count": 87,
+   "kb_leaf": "时尚套装",
+   "kb_matched": true,
+   "required_fields": [
+    {
+     "label": "上市年份季节",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "2025年春季",
+       "value": "2025年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年夏季",
+       "value": "2025年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年秋季",
+       "value": "2025年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年冬季",
+       "value": "2025年冬季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年春季",
+       "value": "2026年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年夏季",
+       "value": "2026年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年秋季",
+       "value": "2026年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年冬季",
+       "value": "2026年冬季"
+      }
+     ]
+    },
+    {
+     "label": "适用季节",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "冬季",
+       "value": "冬季"
+      },
+      {
+       "disabled": false,
+       "label": "四季",
+       "value": "四季"
+      },
+      {
+       "disabled": false,
+       "label": "夏季",
+       "value": "夏季"
+      },
+      {
+       "disabled": false,
+       "label": "春季",
+       "value": "春季"
+      },
+      {
+       "disabled": false,
+       "label": "秋季",
+       "value": "秋季"
+      }
+     ]
+    },
+    {
+     "label": "适用性别",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "女",
+       "value": "女"
+      },
+      {
+       "disabled": false,
+       "label": "男",
+       "value": "男"
+      },
+      {
+       "disabled": false,
+       "label": "男女通用",
+       "value": "男女通用"
+      }
+     ]
+    },
+    {
+     "label": "组合形式",
+     "control": "select",
+     "mode": "single",
+     "candidates": []
+    },
+    {
+     "label": "品牌",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "10COM/十厘米",
+       "value": "10COM/十厘米"
+      },
+      {
+       "disabled": false,
+       "label": "1977",
+       "value": "1977"
+      },
+      {
+       "disabled": false,
+       "label": "1989",
+       "value": "1989"
+      },
+      {
+       "disabled": false,
+       "label": "212CCXII",
+       "value": "212CCXII"
+      },
+      {
+       "disabled": false,
+       "label": "23区",
+       "value": "23区"
+      },
+      {
+       "disabled": false,
+       "label": "2h2h/兔豪兔后",
+       "value": "2h2h/兔豪兔后"
+      },
+      {
+       "disabled": false,
+       "label": "3DDZ",
+       "value": "3DDZ"
+      },
+      {
+       "disabled": false,
+       "label": "3omeTHINGCHIC/有绚",
+       "value": "3omeTHINGCHIC/有绚"
+      },
+      {
+       "disabled": false,
+       "label": "50路",
+       "value": "50路"
+      },
+      {
+       "disabled": false,
+       "label": "5191",
+       "value": "5191"
+      },
+      {
+       "disabled": false,
+       "label": "520CC/五二零毫升",
+       "value": "520CC/五二零毫升"
+      },
+      {
+       "disabled": false,
+       "label": "7fevrier",
+       "value": "7fevrier"
+      }
+     ]
+    }
+   ],
+   "representative": {
+    "pid": "1085516185985",
+    "title": "魏凡舒【莓果千层】费尔岛羊毛混纺套装女2026新款毛衣半裙两件套",
+    "sku_count": 3,
+    "price": "599.00"
+   },
+   "pids": [
+    "989132169181",
+    "1077415893904",
+    "989952579764",
+    "1088694576677",
+    "1073207745600",
+    "1041974500067",
+    "1079326933124",
+    "1073709471103",
+    "1071212668280",
+    "1085516185985",
+    "1046867288710",
+    "1061922287401",
+    "1077736928917",
+    "902675028361",
+    "1032525796078",
+    "1083334123139",
+    "1055322661651",
+    "1074528916399",
+    "1077999370458",
+    "899463307579",
+    "1077069233087",
+    "1079928998178",
+    "895836736987",
+    "1074883475961",
+    "1071216672125",
+    "1071611651025",
+    "1069141898035",
+    "1089798313960",
+    "1081755256864",
+    "749241810967",
+    "1078457563836",
+    "1054610311185",
+    "1069228038156",
+    "1039817599745",
+    "991974368322",
+    "1064135916873",
+    "1086912782776",
+    "1046478711394",
+    "1073948345361",
+    "1069714517926",
+    "767399026893",
+    "1041045887777",
+    "1083131187106",
+    "1081061371758",
+    "1073710711044",
+    "1048014144067",
+    "943928292988",
+    "1075195216453",
+    "1051299778485",
+    "1071341366825",
+    "1073519051900",
+    "1056012216285",
+    "787101731407",
+    "1052038418821",
+    "1052736467979",
+    "1090190874499",
+    "1081863373710",
+    "1070174973182",
+    "1086378321554",
+    "1089086028992",
+    "1073452247464",
+    "1081055567096",
+    "1081666224618",
+    "1074338638382",
+    "1046513014631",
+    "1068905314358",
+    "1082431425147",
+    "978618352043",
+    "1087845091197",
+    "1090780966833",
+    "1057498721542",
+    "1076397458704",
+    "1053645244799",
+    "1044694746797",
+    "1087393824534",
+    "1050337767345",
+    "1083991240792",
+    "1056657799284",
+    "1081745488090",
+    "1079627854965",
+    "1075614041345",
+    "1079018469413",
+    "1075691597387",
+    "1086386193186",
+    "715082786975",
+    "875607700450",
+    "1081345778852"
+   ],
+   "cat_id": "123216004",
+   "picked_path": "女装/女士精品>套装/学生校服/工作制服>时尚套装",
+   "brand_required_page": true,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝详情",
+    "宝贝标题",
+    "上市年份季节",
+    "适用季节",
+    "适用性别",
+    "组合形式",
+    "品牌",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式"
+   ],
+   "sku_variant_live": "C-创建规格"
+  },
+  "毛针织衫": {
+   "count": 61,
+   "kb_leaf": null,
+   "kb_matched": false,
+   "representative": {
+    "pid": "1086024768595",
+    "title": "魏凡舒 【甜雅淑女】羊毛高级感针织衫女士2026新款秋季打底毛衣",
+    "sku_count": 2,
+    "price": "499.00"
+   },
+   "pids": [
+    "1083707140791",
+    "1081600534386",
+    "1043897047158",
+    "1078276394814",
+    "1089321097442",
+    "1073833191702",
+    "1082469099333",
+    "1081066678269",
+    "1067864663064",
+    "1074444672219",
+    "1068076987241",
+    "1077820734629",
+    "1080450395233",
+    "1087978652080",
+    "828786637475",
+    "1080330876228",
+    "1093188384542",
+    "1081013117819",
+    "1068682646982",
+    "1091862105633",
+    "1076410016059",
+    "1088103259322",
+    "1081900282616",
+    "1054575863068",
+    "1086024768595",
+    "1076437941462",
+    "882971801859",
+    "1090179255226",
+    "1078417963629",
+    "869666357708",
+    "1079059765818",
+    "1090167127492",
+    "1080420187900",
+    "1015151651620",
+    "1074972752556",
+    "1041452949704",
+    "1082728585278",
+    "1036725154787",
+    "1076414276700",
+    "1075695081939",
+    "1081962474557",
+    "1092893808633",
+    "1055047783361",
+    "1089552573446",
+    "1087660945966",
+    "1073464815638",
+    "1093435144785",
+    "1074658126151",
+    "1083344070543",
+    "1085276377177",
+    "844471513719",
+    "1092922908282",
+    "1086409765410",
+    "1083161399207",
+    "1086970681307",
+    "1074240104010",
+    "1072988513717",
+    "1085720131647",
+    "982118354714",
+    "1014439132105",
+    "1085695783679"
+   ],
+   "cat_id": "50000697",
+   "picked_path": "女装/女士精品>毛针织衫",
+   "brand_required_page": false,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝详情",
+    "宝贝标题",
+    "穿着方式",
+    "款式细节",
+    "面料",
+    "上市年份季节",
+    "适用性别",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式"
+   ],
+   "sku_variant_live": "A/B-标准销售属性"
+  },
+  "连衣裙": {
+   "count": 51,
+   "kb_leaf": "连衣裙",
+   "kb_matched": true,
+   "required_fields": [
+    {
+     "label": "材质成分",
+     "control": "material_component",
+     "mode": "compound",
+     "candidates": []
+    },
+    {
+     "label": "风格",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "cleanfit",
+       "value": "cleanfit"
+      },
+      {
+       "disabled": false,
+       "label": "ins风",
+       "value": "ins风"
+      },
+      {
+       "disabled": false,
+       "label": "东南亚风",
+       "value": "东南亚风"
+      },
+      {
+       "disabled": false,
+       "label": "中古风",
+       "value": "中古风"
+      },
+      {
+       "disabled": false,
+       "label": "中式风",
+       "value": "中式风"
+      },
+      {
+       "disabled": false,
+       "label": "中性风",
+       "value": "中性风"
+      },
+      {
+       "disabled": false,
+       "label": "休闲",
+       "value": "休闲"
+      },
+      {
+       "disabled": false,
+       "label": "优雅",
+       "value": "优雅"
+      },
+      {
+       "disabled": false,
+       "label": "精致风",
+       "value": "精致风"
+      },
+      {
+       "disabled": false,
+       "label": "侠客风",
+       "value": "侠客风"
+      },
+      {
+       "disabled": false,
+       "label": "公主风",
+       "value": "公主风"
+      },
+      {
+       "disabled": false,
+       "label": "其他",
+       "value": "其他"
+      }
+     ]
+    },
+    {
+     "label": "面料",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "100%亚麻",
+       "value": "100%亚麻"
+      },
+      {
+       "disabled": false,
+       "label": "100%天丝",
+       "value": "100%天丝"
+      },
+      {
+       "disabled": false,
+       "label": "100%汉麻",
+       "value": "100%汉麻"
+      },
+      {
+       "disabled": false,
+       "label": "100%羊绒",
+       "value": "100%羊绒"
+      },
+      {
+       "disabled": false,
+       "label": "PU",
+       "value": "PU"
+      },
+      {
+       "disabled": false,
+       "label": "PVC",
+       "value": "PVC"
+      },
+      {
+       "disabled": false,
+       "label": "三醋酯纤维",
+       "value": "三醋酯纤维"
+      },
+      {
+       "disabled": false,
+       "label": "三醋酯纤维(三醋纤)",
+       "value": "三醋酯纤维(三醋纤)"
+      },
+      {
+       "disabled": false,
+       "label": "丝缎",
+       "value": "丝缎"
+      },
+      {
+       "disabled": false,
+       "label": "乔其纱",
+       "value": "乔其纱"
+      },
+      {
+       "disabled": false,
+       "label": "二烯类弹性纤维",
+       "value": "二烯类弹性纤维"
+      },
+      {
+       "disabled": false,
+       "label": "亚麻",
+       "value": "亚麻"
+      }
+     ]
+    },
+    {
+     "label": "裙型",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "H版型",
+       "value": "H版型"
+      },
+      {
+       "disabled": false,
+       "label": "O型裙",
+       "value": "O型裙"
+      },
+      {
+       "disabled": false,
+       "label": "T型裙",
+       "value": "T型裙"
+      },
+      {
+       "disabled": false,
+       "label": "T恤裙",
+       "value": "T恤裙"
+      },
+      {
+       "disabled": false,
+       "label": "X版型",
+       "value": "X版型"
+      },
+      {
+       "disabled": false,
+       "label": "一字肩裙",
+       "value": "一字肩裙"
+      },
+      {
+       "disabled": false,
+       "label": "仙女裙",
+       "value": "仙女裙"
+      },
+      {
+       "disabled": false,
+       "label": "南瓜裙",
+       "value": "南瓜裙"
+      },
+      {
+       "disabled": false,
+       "label": "卫衣裙",
+       "value": "卫衣裙"
+      },
+      {
+       "disabled": false,
+       "label": "及膝裙",
+       "value": "及膝裙"
+      },
+      {
+       "disabled": false,
+       "label": "吊带裙",
+       "value": "吊带裙"
+      },
+      {
+       "disabled": false,
+       "label": "娃娃裙",
+       "value": "娃娃裙"
+      }
+     ]
+    },
+    {
+     "label": "上市年份季节",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "2025年春季",
+       "value": "2025年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年夏季",
+       "value": "2025年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年秋季",
+       "value": "2025年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年冬季",
+       "value": "2025年冬季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年春季",
+       "value": "2026年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年夏季",
+       "value": "2026年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年秋季",
+       "value": "2026年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年冬季",
+       "value": "2026年冬季"
+      }
+     ]
+    },
+    {
+     "label": "适用场景",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "citywalk",
+       "value": "citywalk"
+      },
+      {
+       "disabled": false,
+       "label": "乡村",
+       "value": "乡村"
+      },
+      {
+       "disabled": false,
+       "label": "休闲",
+       "value": "休闲"
+      },
+      {
+       "disabled": false,
+       "label": "健身",
+       "value": "健身"
+      },
+      {
+       "disabled": false,
+       "label": "古风搭配",
+       "value": "古风搭配"
+      },
+      {
+       "disabled": false,
+       "label": "商务",
+       "value": "商务"
+      },
+      {
+       "disabled": false,
+       "label": "城市通勤",
+       "value": "城市通勤"
+      },
+      {
+       "disabled": false,
+       "label": "婚礼",
+       "value": "婚礼"
+      },
+      {
+       "disabled": false,
+       "label": "宴会",
+       "value": "宴会"
+      },
+      {
+       "disabled": false,
+       "label": "居家",
+       "value": "居家"
+      },
+      {
+       "disabled": false,
+       "label": "工作",
+       "value": "工作"
+      },
+      {
+       "disabled": false,
+       "label": "年会",
+       "value": "年会"
+      }
+     ]
+    },
+    {
+     "label": "适用人群",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "中年",
+       "value": "中年"
+      },
+      {
+       "disabled": false,
+       "label": "中性",
+       "value": "中性"
+      },
+      {
+       "disabled": false,
+       "label": "中老年",
+       "value": "中老年"
+      },
+      {
+       "disabled": false,
+       "label": "产妇",
+       "value": "产妇"
+      },
+      {
+       "disabled": false,
+       "label": "亲子",
+       "value": "亲子"
+      },
+      {
+       "disabled": false,
+       "label": "其他",
+       "value": "其他"
+      },
+      {
+       "disabled": false,
+       "label": "女士",
+       "value": "女士"
+      },
+      {
+       "disabled": false,
+       "label": "女童",
+       "value": "女童"
+      },
+      {
+       "disabled": false,
+       "label": "婴儿",
+       "value": "婴儿"
+      },
+      {
+       "disabled": false,
+       "label": "孕妇",
+       "value": "孕妇"
+      },
+      {
+       "disabled": false,
+       "label": "学生",
+       "value": "学生"
+      },
+      {
+       "disabled": false,
+       "label": "少女",
+       "value": "少女"
+      }
+     ]
+    },
+    {
+     "label": "袖长",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "三分袖",
+       "value": "三分袖"
+      },
+      {
+       "disabled": false,
+       "label": "中袖",
+       "value": "中袖"
+      },
+      {
+       "disabled": false,
+       "label": "中长袖",
+       "value": "中长袖"
+      },
+      {
+       "disabled": false,
+       "label": "六分袖",
+       "value": "六分袖"
+      },
+      {
+       "disabled": false,
+       "label": "四分袖",
+       "value": "四分袖"
+      },
+      {
+       "disabled": false,
+       "label": "短袖",
+       "value": "短袖"
+      },
+      {
+       "disabled": false,
+       "label": "长袖",
+       "value": "长袖"
+      },
+      {
+       "disabled": false,
+       "label": "九分袖",
+       "value": "九分袖"
+      },
+      {
+       "disabled": false,
+       "label": "七分袖",
+       "value": "七分袖"
+      },
+      {
+       "disabled": false,
+       "label": "五分袖",
+       "value": "五分袖"
+      },
+      {
+       "disabled": false,
+       "label": "无袖",
+       "value": "无袖"
+      }
+     ]
+    }
+   ],
+   "representative": {
+    "pid": "1052740152264",
+    "title": "魏凡舒【告白信号】白色桑蚕丝连衣裙一字肩不规则裙摆女度假长裙",
+    "sku_count": 3,
+    "price": "999.00"
+   },
+   "pids": [
+    "1042153513594",
+    "891115441644",
+    "1043492672023",
+    "930577842071",
+    "1049285710392",
+    "1092911640055",
+    "892810341284",
+    "1062207891121",
+    "1055266679662",
+    "1086370995559",
+    "1032630699069",
+    "1033587343141",
+    "1075605065920",
+    "773663711398",
+    "772447841296",
+    "777758040153",
+    "914500489888",
+    "1081361978424",
+    "1077439608440",
+    "1045934687538",
+    "883933237507",
+    "1049854546827",
+    "1036091893500",
+    "892109866345",
+    "895979016085",
+    "1044801618979",
+    "1054096410073",
+    "1050551813386",
+    "1041997956396",
+    "896180622172",
+    "1051441116479",
+    "1052740152264",
+    "1072263602194",
+    "1061948793477",
+    "1053520750015",
+    "1039551955858",
+    "1075445481524",
+    "1042281440948",
+    "895566161325",
+    "1049291838773",
+    "1056508458195",
+    "1047065127123",
+    "900646756423",
+    "1076712224963",
+    "1029847768691",
+    "1072218834850",
+    "1083951346117",
+    "784734842056",
+    "1073766931445",
+    "1053823126192",
+    "1074334602944"
+   ],
+   "cat_id": "50010850",
+   "picked_path": "女装/女士精品>连衣裙",
+   "brand_required_page": false,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝详情",
+    "宝贝标题",
+    "材质成分",
+    "风格",
+    "面料",
+    "裙型",
+    "上市年份季节",
+    "适用场景",
+    "适用人群",
+    "袖长",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式"
+   ],
+   "sku_variant_live": "A/B-标准销售属性"
+  },
+  "皮草": {
+   "count": 49,
+   "kb_leaf": null,
+   "kb_matched": false,
+   "representative": {
+    "pid": "1075656541387",
+    "title": "魏凡舒【北欧童话】芬兰进口水貂翻领紫貂外套女2026秋冬毛绒皮草",
+    "sku_count": 2,
+    "price": "18199.00"
+   },
+   "pids": [
+    "1073534611687",
+    "1081969202554",
+    "1071228004186",
+    "1073343440666",
+    "1078432944324",
+    "1075557671032",
+    "1085274829765",
+    "1089570012100",
+    "1084995797128",
+    "1081966320394",
+    "1083185503175",
+    "1086304168235",
+    "1080797611382",
+    "1075656541387",
+    "820934578756",
+    "1076493845902",
+    "1076392986647",
+    "1082005894787",
+    "1053349627682",
+    "1079900207012",
+    "1085323358947",
+    "1074376514908",
+    "1085303558568",
+    "1085312925987",
+    "1091840301772",
+    "1075635969343",
+    "1091312510624",
+    "1069955209131",
+    "1073455283244",
+    "1085548641111",
+    "1092908792450",
+    "1077064337496",
+    "1089550537607",
+    "1069963433308",
+    "1075523103066",
+    "1010356712039",
+    "1087398744536",
+    "1086299824984",
+    "1085286117439",
+    "1079079943695",
+    "1092914288630",
+    "986982683115",
+    "1089854907064",
+    "1075626433285",
+    "1071211552559",
+    "1088266682122",
+    "1076433781180",
+    "1080964197173",
+    "1083692620698"
+   ],
+   "cat_id": "50008905",
+   "picked_path": "女装/女士精品>皮草",
+   "brand_required_page": true,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝详情",
+    "宝贝标题",
+    "毛皮类型",
+    "上市年份季节",
+    "适用性别",
+    "版型",
+    "毛皮拼接方式",
+    "品牌",
+    "是否带帽子",
+    "是否商场同款",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式"
+   ],
+   "sku_variant_live": "A/B-标准销售属性"
+  },
+  "半身裙": {
+   "count": 33,
+   "kb_leaf": "半身裙",
+   "kb_matched": true,
+   "required_fields": [
+    {
+     "label": "材质成分",
+     "control": "material_component",
+     "mode": "compound",
+     "candidates": []
+    },
+    {
+     "label": "版型",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "蝙蝠型",
+       "value": "蝙蝠型"
+      },
+      {
+       "disabled": false,
+       "label": "裙摆型",
+       "value": "裙摆型"
+      },
+      {
+       "disabled": false,
+       "label": "高腰型",
+       "value": "高腰型"
+      },
+      {
+       "disabled": false,
+       "label": "宽松型",
+       "value": "宽松型"
+      },
+      {
+       "disabled": false,
+       "label": "修身型",
+       "value": "修身型"
+      },
+      {
+       "disabled": false,
+       "label": "直筒型",
+       "value": "直筒型"
+      },
+      {
+       "disabled": false,
+       "label": "标准",
+       "value": "标准"
+      }
+     ]
+    },
+    {
+     "label": "面料",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "PVC",
+       "value": "PVC"
+      },
+      {
+       "disabled": false,
+       "label": "三醋酯纤维",
+       "value": "三醋酯纤维"
+      },
+      {
+       "disabled": false,
+       "label": "丝棉",
+       "value": "丝棉"
+      },
+      {
+       "disabled": false,
+       "label": "丝缎",
+       "value": "丝缎"
+      },
+      {
+       "disabled": false,
+       "label": "亚麻",
+       "value": "亚麻"
+      },
+      {
+       "disabled": false,
+       "label": "人棉",
+       "value": "人棉"
+      },
+      {
+       "disabled": false,
+       "label": "兔毛皮",
+       "value": "兔毛皮"
+      },
+      {
+       "disabled": false,
+       "label": "再生纤维素纤维",
+       "value": "再生纤维素纤维"
+      },
+      {
+       "disabled": false,
+       "label": "包芯纱",
+       "value": "包芯纱"
+      },
+      {
+       "disabled": false,
+       "label": "天丝",
+       "value": "天丝"
+      },
+      {
+       "disabled": false,
+       "label": "太空革",
+       "value": "太空革"
+      },
+      {
+       "disabled": false,
+       "label": "头层牛皮（除牛反绒）",
+       "value": "头层牛皮（除牛反绒）"
+      }
+     ]
+    },
+    {
+     "label": "面料工艺",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "丝光",
+       "value": "丝光"
+      },
+      {
+       "disabled": false,
+       "label": "亮片",
+       "value": "亮片"
+      },
+      {
+       "disabled": false,
+       "label": "免烫处理",
+       "value": "免烫处理"
+      },
+      {
+       "disabled": false,
+       "label": "其他",
+       "value": "其他"
+      },
+      {
+       "disabled": false,
+       "label": "印花",
+       "value": "印花"
+      },
+      {
+       "disabled": false,
+       "label": "密拷",
+       "value": "密拷"
+      },
+      {
+       "disabled": false,
+       "label": "对丝",
+       "value": "对丝"
+      },
+      {
+       "disabled": false,
+       "label": "平纹",
+       "value": "平纹"
+      },
+      {
+       "disabled": false,
+       "label": "手工烫褶定型",
+       "value": "手工烫褶定型"
+      },
+      {
+       "disabled": false,
+       "label": "扎染",
+       "value": "扎染"
+      },
+      {
+       "disabled": false,
+       "label": "扭花",
+       "value": "扭花"
+      },
+      {
+       "disabled": false,
+       "label": "拼接",
+       "value": "拼接"
+      }
+     ]
+    },
+    {
+     "label": "裙型",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "H型",
+       "value": "H型"
+      },
+      {
+       "disabled": false,
+       "label": "O型裙",
+       "value": "O型裙"
+      },
+      {
+       "disabled": false,
+       "label": "不规则裙",
+       "value": "不规则裙"
+      },
+      {
+       "disabled": false,
+       "label": "南瓜裙",
+       "value": "南瓜裙"
+      },
+      {
+       "disabled": false,
+       "label": "蛋糕裙",
+       "value": "蛋糕裙"
+      },
+      {
+       "disabled": false,
+       "label": "非对称",
+       "value": "非对称"
+      },
+      {
+       "disabled": false,
+       "label": "百褶裙",
+       "value": "百褶裙"
+      },
+      {
+       "disabled": false,
+       "label": "西装裙",
+       "value": "西装裙"
+      },
+      {
+       "disabled": false,
+       "label": "荷叶边裙",
+       "value": "荷叶边裙"
+      },
+      {
+       "disabled": false,
+       "label": "A字裙",
+       "value": "A字裙"
+      },
+      {
+       "disabled": false,
+       "label": "背带裙",
+       "value": "背带裙"
+      },
+      {
+       "disabled": false,
+       "label": "牛仔裙",
+       "value": "牛仔裙"
+      }
+     ]
+    },
+    {
+     "label": "适用人群",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "中年",
+       "value": "中年"
+      },
+      {
+       "disabled": false,
+       "label": "中性",
+       "value": "中性"
+      },
+      {
+       "disabled": false,
+       "label": "中老年",
+       "value": "中老年"
+      },
+      {
+       "disabled": false,
+       "label": "产妇",
+       "value": "产妇"
+      },
+      {
+       "disabled": false,
+       "label": "亲子",
+       "value": "亲子"
+      },
+      {
+       "disabled": false,
+       "label": "其他",
+       "value": "其他"
+      },
+      {
+       "disabled": false,
+       "label": "女士",
+       "value": "女士"
+      },
+      {
+       "disabled": false,
+       "label": "女童",
+       "value": "女童"
+      },
+      {
+       "disabled": false,
+       "label": "婴幼儿",
+       "value": "婴幼儿"
+      },
+      {
+       "disabled": false,
+       "label": "孕妇",
+       "value": "孕妇"
+      },
+      {
+       "disabled": false,
+       "label": "学生",
+       "value": "学生"
+      },
+      {
+       "disabled": false,
+       "label": "少女",
+       "value": "少女"
+      }
+     ]
+    },
+    {
+     "label": "腰型设计",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "中腰",
+       "value": "中腰"
+      },
+      {
+       "disabled": false,
+       "label": "低腰",
+       "value": "低腰"
+      },
+      {
+       "disabled": false,
+       "label": "高腰",
+       "value": "高腰"
+      }
+     ]
+    },
+    {
+     "label": "款式细节",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "刺绣",
+       "value": "刺绣"
+      },
+      {
+       "disabled": false,
+       "label": "刺绣/绣花",
+       "value": "刺绣/绣花"
+      },
+      {
+       "disabled": false,
+       "label": "蝴蝶结",
+       "value": "蝴蝶结"
+      },
+      {
+       "disabled": false,
+       "label": "流苏",
+       "value": "流苏"
+      },
+      {
+       "disabled": false,
+       "label": "荷叶边",
+       "value": "荷叶边"
+      },
+      {
+       "disabled": false,
+       "label": "镂空",
+       "value": "镂空"
+      },
+      {
+       "disabled": false,
+       "label": "抽褶",
+       "value": "抽褶"
+      },
+      {
+       "disabled": false,
+       "label": "链条",
+       "value": "链条"
+      },
+      {
+       "disabled": false,
+       "label": "褶皱",
+       "value": "褶皱"
+      },
+      {
+       "disabled": false,
+       "label": "木耳",
+       "value": "木耳"
+      },
+      {
+       "disabled": false,
+       "label": "口袋",
+       "value": "口袋"
+      },
+      {
+       "disabled": false,
+       "label": "系带",
+       "value": "系带"
+      }
+     ]
+    },
+    {
+     "label": "上市年份季节",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "2025年春季",
+       "value": "2025年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年夏季",
+       "value": "2025年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年秋季",
+       "value": "2025年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年冬季",
+       "value": "2025年冬季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年春季",
+       "value": "2026年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年夏季",
+       "value": "2026年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年秋季",
+       "value": "2026年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年冬季",
+       "value": "2026年冬季"
+      }
+     ]
+    }
+   ],
+   "representative": {
+    "pid": "1081344608823",
+    "title": "魏凡舒【魅影腰肢】黑色开叉包臀裙女2026秋季高腰中长款半身裙子",
+    "sku_count": 4,
+    "price": "427.15"
+   },
+   "pids": [
+    "1081344608823",
+    "784800881148",
+    "1076495301665",
+    "1072955466003",
+    "1085591602901",
+    "1092383817607",
+    "1091067034089",
+    "1053159220432",
+    "871430387064",
+    "1073742691059",
+    "1089570384237",
+    "1077397537731",
+    "1083184440936",
+    "1074314514986",
+    "1083947846501",
+    "1077977938744",
+    "1085348114692",
+    "1078053212165",
+    "858073574887",
+    "1067631880311",
+    "1057670154315",
+    "909171108009",
+    "1078008970567",
+    "1076429160282",
+    "735156478437",
+    "1077749968360",
+    "1046140018669",
+    "1082716029902",
+    "1033651675983",
+    "1074226909935",
+    "1079608138868",
+    "1076694244016",
+    "1093166580894"
+   ],
+   "cat_id": "1623",
+   "picked_path": "女装/女士精品>半身裙",
+   "brand_required_page": false,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝详情",
+    "宝贝标题",
+    "材质成分",
+    "版型",
+    "面料",
+    "面料工艺",
+    "裙型",
+    "适用人群",
+    "腰型设计",
+    "款式细节",
+    "上市年份季节",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式"
+   ],
+   "sku_variant_live": "A/B-标准销售属性"
+  },
+  "牛仔裤": {
+   "count": 30,
+   "kb_leaf": null,
+   "kb_matched": false,
+   "representative": {
+    "pid": "1082367273431",
+    "title": "魏凡舒【千禧狂想】复古做旧阔腿牛仔裤女士2026新款高腰显瘦裤子",
+    "sku_count": 4,
+    "price": "569.00"
+   },
+   "pids": [
+    "1090378064616",
+    "1070685940413",
+    "730994586315",
+    "1040107212440",
+    "1068691354556",
+    "1082367273431",
+    "1074296862404",
+    "1087587031072",
+    "946944538758",
+    "1059008098097",
+    "782465119049",
+    "898214395147",
+    "1054577783073",
+    "1073462699786",
+    "1092116645603",
+    "896210382724",
+    "740679573861",
+    "1071591743774",
+    "1080346949968",
+    "1090385939339",
+    "1084225350289",
+    "1071068123057",
+    "1073833431777",
+    "1070689932815",
+    "902911092553",
+    "1073793879472",
+    "1074926180390",
+    "1090141795108",
+    "1077425460754",
+    "1070902204187"
+   ],
+   "cat_id": "162205",
+   "picked_path": "女装/女士精品>牛仔裤",
+   "brand_required_page": false,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝详情",
+    "宝贝标题",
+    "面料",
+    "上市年份季节",
+    "适用人群",
+    "腰型",
+    "版型",
+    "弹力等级",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式"
+   ],
+   "sku_variant_live": "A/B-标准销售属性"
+  },
+  "T恤": {
+   "count": 22,
+   "kb_leaf": "T恤",
+   "kb_matched": true,
+   "required_fields": [
+    {
+     "label": "材质成分",
+     "control": "material_component",
+     "mode": "compound",
+     "candidates": []
+    },
+    {
+     "label": "版型分类",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "其他",
+       "value": "其他"
+      },
+      {
+       "disabled": false,
+       "label": "收腰型",
+       "value": "收腰型"
+      },
+      {
+       "disabled": false,
+       "label": "标准",
+       "value": "标准"
+      },
+      {
+       "disabled": false,
+       "label": "蝙蝠型",
+       "value": "蝙蝠型"
+      },
+      {
+       "disabled": false,
+       "label": "裙摆型",
+       "value": "裙摆型"
+      },
+      {
+       "disabled": false,
+       "label": "高腰型",
+       "value": "高腰型"
+      },
+      {
+       "disabled": false,
+       "label": "修身型",
+       "value": "修身型"
+      },
+      {
+       "disabled": false,
+       "label": "直筒型",
+       "value": "直筒型"
+      },
+      {
+       "disabled": false,
+       "label": "宽松型",
+       "value": "宽松型"
+      },
+      {
+       "disabled": false,
+       "label": "假两件",
+       "value": "假两件"
+      },
+      {
+       "disabled": false,
+       "label": "两件套",
+       "value": "两件套"
+      },
+      {
+       "disabled": false,
+       "label": "oversize",
+       "value": "oversize"
+      }
+     ]
+    },
+    {
+     "label": "风格",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "cleanfit",
+       "value": "cleanfit"
+      },
+      {
+       "disabled": false,
+       "label": "中古风",
+       "value": "中古风"
+      },
+      {
+       "disabled": false,
+       "label": "中式",
+       "value": "中式"
+      },
+      {
+       "disabled": false,
+       "label": "中性风",
+       "value": "中性风"
+      },
+      {
+       "disabled": false,
+       "label": "休闲风",
+       "value": "休闲风"
+      },
+      {
+       "disabled": false,
+       "label": "优雅风",
+       "value": "优雅风"
+      },
+      {
+       "disabled": false,
+       "label": "侠客风",
+       "value": "侠客风"
+      },
+      {
+       "disabled": false,
+       "label": "公主风",
+       "value": "公主风"
+      },
+      {
+       "disabled": false,
+       "label": "其他",
+       "value": "其他"
+      },
+      {
+       "disabled": false,
+       "label": "军旅风",
+       "value": "军旅风"
+      },
+      {
+       "disabled": false,
+       "label": "卡通风",
+       "value": "卡通风"
+      },
+      {
+       "disabled": false,
+       "label": "古典风",
+       "value": "古典风"
+      }
+     ]
+    },
+    {
+     "label": "面料",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "亚麻",
+       "value": "亚麻"
+      },
+      {
+       "disabled": false,
+       "label": "全棉",
+       "value": "全棉"
+      },
+      {
+       "disabled": false,
+       "label": "天丝棉",
+       "value": "天丝棉"
+      },
+      {
+       "disabled": false,
+       "label": "莱赛尔",
+       "value": "莱赛尔"
+      },
+      {
+       "disabled": false,
+       "label": "柞蚕丝",
+       "value": "柞蚕丝"
+      },
+      {
+       "disabled": false,
+       "label": "桑蚕丝",
+       "value": "桑蚕丝"
+      },
+      {
+       "disabled": false,
+       "label": "棉涤",
+       "value": "棉涤"
+      },
+      {
+       "disabled": false,
+       "label": "棉麻",
+       "value": "棉麻"
+      },
+      {
+       "disabled": false,
+       "label": "氨纶",
+       "value": "氨纶"
+      },
+      {
+       "disabled": false,
+       "label": "丝光棉",
+       "value": "丝光棉"
+      },
+      {
+       "disabled": false,
+       "label": "涤棉",
+       "value": "涤棉"
+      },
+      {
+       "disabled": false,
+       "label": "涤纶",
+       "value": "涤纶"
+      }
+     ]
+    },
+    {
+     "label": "上市年份季节",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "2025年春季",
+       "value": "2025年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年夏季",
+       "value": "2025年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年秋季",
+       "value": "2025年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年冬季",
+       "value": "2025年冬季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年春季",
+       "value": "2026年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年夏季",
+       "value": "2026年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年秋季",
+       "value": "2026年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年冬季",
+       "value": "2026年冬季"
+      }
+     ]
+    },
+    {
+     "label": "袖型",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "A字袖",
+       "value": "A字袖"
+      },
+      {
+       "disabled": false,
+       "label": "可脱卸袖",
+       "value": "可脱卸袖"
+      },
+      {
+       "disabled": false,
+       "label": "大摆袖",
+       "value": "大摆袖"
+      },
+      {
+       "disabled": false,
+       "label": "宫廷袖",
+       "value": "宫廷袖"
+      },
+      {
+       "disabled": false,
+       "label": "收口袖",
+       "value": "收口袖"
+      },
+      {
+       "disabled": false,
+       "label": "散口袖",
+       "value": "散口袖"
+      },
+      {
+       "disabled": false,
+       "label": "无袖",
+       "value": "无袖"
+      },
+      {
+       "disabled": false,
+       "label": "松紧袖",
+       "value": "松紧袖"
+      },
+      {
+       "disabled": false,
+       "label": "正肩袖",
+       "value": "正肩袖"
+      },
+      {
+       "disabled": false,
+       "label": "法国袖",
+       "value": "法国袖"
+      },
+      {
+       "disabled": false,
+       "label": "皱褶袖",
+       "value": "皱褶袖"
+      },
+      {
+       "disabled": false,
+       "label": "短袖",
+       "value": "短袖"
+      }
+     ]
+    },
+    {
+     "label": "适用性别",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "女士",
+       "value": "女士"
+      },
+      {
+       "disabled": false,
+       "label": "男士",
+       "value": "男士"
+      },
+      {
+       "disabled": false,
+       "label": "男女通用",
+       "value": "男女通用"
+      }
+     ]
+    }
+   ],
+   "representative": {
+    "pid": "1078405067198",
+    "title": "魏凡舒【红酒庄园】蕾丝短袖t恤女士2026夏收腰系带修身显瘦上衣",
+    "sku_count": 4,
+    "price": "379.00"
+   },
+   "pids": [
+    "1053612696433",
+    "1051994896541",
+    "1078405067198",
+    "1086072503614",
+    "1078713043383",
+    "1042717805617",
+    "1053184712796",
+    "1040115507898",
+    "1050567865037",
+    "1068686466747",
+    "738905428319",
+    "1072353795765",
+    "713301784089",
+    "1069961773311",
+    "1071335399162",
+    "1077115359894",
+    "1082148701824",
+    "1079283354470",
+    "1051957594840",
+    "1032571931969",
+    "1053647880445",
+    "924001780669"
+   ],
+   "cat_id": "50000671",
+   "picked_path": "女装/女士精品>T恤",
+   "brand_required_page": false,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝详情",
+    "宝贝标题",
+    "材质成分",
+    "版型分类",
+    "风格",
+    "面料",
+    "上市年份季节",
+    "袖型",
+    "适用性别",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式"
+   ],
+   "sku_variant_live": "A/B-标准销售属性"
+  },
+  "皮衣": {
+   "count": 21,
+   "kb_leaf": null,
+   "kb_matched": false,
+   "representative": {
+    "pid": "1068433627878",
+    "title": "魏凡舒【落樱时雨】轻奢高级感羊皮风衣女士2026秋季收腰皮衣外套",
+    "sku_count": 3,
+    "price": "1999.00"
+   },
+   "pids": [
+    "1068433627878",
+    "1075395134644",
+    "1082189585862",
+    "1075246284951",
+    "1081728152508",
+    "1077958102706",
+    "1079004237862",
+    "1074882903793",
+    "1080525359249",
+    "1070299101700",
+    "1074523079284",
+    "1069219206031",
+    "1009048538138",
+    "1060932456148",
+    "1074683494239",
+    "1081331614795",
+    "1069462355510",
+    "1073553595796",
+    "1071238528936",
+    "1080759169226",
+    "1076039006590"
+   ],
+   "cat_id": "50008904",
+   "picked_path": "女装/女士精品>皮衣",
+   "brand_required_page": true,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝详情",
+    "宝贝标题",
+    "面料",
+    "衣长类型",
+    "上市年份季节",
+    "品牌",
+    "是否商场同款",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式"
+   ],
+   "sku_variant_live": "A/B-标准销售属性"
+  },
+  "打底衫": {
+   "count": 19,
+   "kb_leaf": null,
+   "kb_matched": false,
+   "representative": {
+    "pid": "1087458650588",
+    "title": "魏凡舒 【暮色金棕】美式复古牛仔外套女2026新款秋鹅绒保暖上衣",
+    "sku_count": 2,
+    "price": "1999.00"
+   },
+   "pids": [
+    "1087401496928",
+    "1038029400119",
+    "1087458650588",
+    "1081336762096",
+    "1085762128320",
+    "1083080579512",
+    "1077503360278",
+    "1067863819308",
+    "877370993010",
+    "1074648510134",
+    "1081060041972",
+    "909082979823",
+    "811344862207",
+    "1068935474865",
+    "918895539842",
+    "1083140395836",
+    "1076765165285",
+    "1075213919868",
+    "1074559043070"
+   ],
+   "cat_id": "",
+   "picked_path": "女装/女士精品>裤子>打底裤",
+   "brand_required_page": false,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝详情",
+    "宝贝标题",
+    "材质成份",
+    "适用人群",
+    "上市年份季节",
+    "是否商场同款",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式"
+   ],
+   "sku_variant_live": null,
+   "note_live": "探测词「打底」命中叶子=裤子>打底裤(catId 50007068)非上衣；打底衫无独立叶子"
+  },
+  "吊带背心": {
+   "count": 18,
+   "kb_leaf": null,
+   "kb_matched": false,
+   "representative": {
+    "pid": "1083157843765",
+    "title": "魏凡舒【月光星辰】轻奢老钱风双面穿马甲女外搭无袖立领背心马夹",
+    "sku_count": 3,
+    "price": "5299.00"
+   },
+   "pids": [
+    "1056397957474",
+    "1030705018555",
+    "918406896092",
+    "794703359895",
+    "1083157843765",
+    "1069464951553",
+    "1076530949319",
+    "1046151330407",
+    "1055935936650",
+    "983020591442",
+    "1081064171978",
+    "1077113843582",
+    "1083933058273",
+    "1054378514184",
+    "888446252478",
+    "1072934733179",
+    "1052782255130",
+    "1052031814767"
+   ],
+   "cat_id": "121412004",
+   "picked_path": "女装/女士精品>背心吊带",
+   "brand_required_page": false,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝详情",
+    "宝贝标题",
+    "材质成分",
+    "穿着方式",
+    "款式",
+    "面料",
+    "上市年份季节",
+    "是否含胸垫",
+    "适用性别",
+    "衣长类型",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式"
+   ],
+   "sku_variant_live": "A/B-标准销售属性"
+  },
+  "蕾丝衫/雪纺衫": {
+   "count": 13,
+   "kb_leaf": null,
+   "kb_matched": false,
+   "representative": {
+    "pid": "1057620194391",
+    "title": "魏凡舒【日光岛屿】设计感挂脖白色上衣女2026夏季仙气雪纺蕾丝衫",
+    "sku_count": 4,
+    "price": "499.00"
+   },
+   "pids": [
+    "1057620194391",
+    "1090465227407",
+    "1069963949013",
+    "1056884715424",
+    "1092906320405",
+    "1073919233911",
+    "1091366426233",
+    "1071577751001",
+    "1041744406421",
+    "1069931585258",
+    "1047202076839",
+    "1069959501856",
+    "1085116749696"
+   ],
+   "cat_id": "162116",
+   "sku_variant_live": null,
+   "picked_path": "女装/女士精品>蕾丝衫/雪纺衫",
+   "brand_required_page": false,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝详情",
+    "宝贝标题",
+    "材质成分",
+    "版型分类",
+    "风格",
+    "面料",
+    "上市年份季节",
+    "适用性别",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式"
+   ]
+  },
+  "针织开衫": {
+   "count": 13,
+   "kb_leaf": null,
+   "kb_matched": false,
+   "representative": {
+    "pid": "1080060052229",
+    "title": "魏凡舒【纯欲天菜】白色开衫外套女士蕾丝拼接针织衫修身显瘦毛衣",
+    "sku_count": 4,
+    "price": "599.00"
+   },
+   "pids": [
+    "1083575379256",
+    "1082793639078",
+    "1078437311093",
+    "772207624361",
+    "1077414335784",
+    "1080060052229",
+    "1082466663175",
+    "1028755549592",
+    "1081088706643",
+    "1075436302320",
+    "1085293754226",
+    "1041111273034",
+    "1075197527905"
+   ],
+   "cat_id": "",
+   "sku_variant_live": null
+  },
+  "休闲裤": {
+   "count": 12,
+   "kb_leaf": null,
+   "kb_matched": false,
+   "representative": {
+    "pid": "1075497299972",
+    "title": "魏凡舒【都市暗影】黑色休闲裤女2026早秋高腰显高垂感提臀微喇裤",
+    "sku_count": 4,
+    "price": "479.00"
+   },
+   "pids": [
+    "1080724567125",
+    "1075497299972",
+    "1081842621302",
+    "1088529109882",
+    "1093197592563",
+    "1086028867595",
+    "1075356869710",
+    "1082789595409",
+    "1084222750666",
+    "1080325701392",
+    "721068249485",
+    "771321108353"
+   ],
+   "cat_id": "162201",
+   "picked_path": "女装/女士精品>裤子>休闲裤",
+   "brand_required_page": false,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝详情",
+    "宝贝标题",
+    "材质成分",
+    "风格",
+    "裤型",
+    "面料",
+    "上市年份季节",
+    "腰型",
+    "适用人群",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式"
+   ],
+   "sku_variant_live": "A/B-标准销售属性"
+  },
+  "衬衫": {
+   "count": 11,
+   "kb_leaf": null,
+   "kb_matched": false,
+   "representative": {
+    "pid": "1081667632614",
+    "title": "魏凡舒【 风音入梦】白色蕾丝衬衫女花边娃娃领秋季雪纺长袖上衣",
+    "sku_count": 3,
+    "price": "399.00"
+   },
+   "pids": [
+    "1068106599799",
+    "1081707476590",
+    "1087435660811",
+    "1082706181716",
+    "730281203198",
+    "1057833684557",
+    "1081667632614",
+    "820952211446",
+    "1078278674395",
+    "1076791841260",
+    "1076350790021"
+   ],
+   "cat_id": "162104",
+   "picked_path": "女装/女士精品>衬衫",
+   "brand_required_page": false,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝详情",
+    "宝贝标题",
+    "材质成分",
+    "风格",
+    "面料",
+    "上市年份季节",
+    "适用性别",
+    "袖长",
+    "版型分类",
+    "功能",
+    "袖型",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式"
+   ],
+   "sku_variant_live": "A/B-标准销售属性"
+  },
+  "短外套": {
+   "count": 11,
+   "kb_leaf": "短外套",
+   "kb_matched": true,
+   "required_fields": [
+    {
+     "label": "材质成分",
+     "control": "material_component",
+     "mode": "compound",
+     "candidates": []
+    },
+    {
+     "label": "风格",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "cleanfit",
+       "value": "cleanfit"
+      },
+      {
+       "disabled": false,
+       "label": "中古风",
+       "value": "中古风"
+      },
+      {
+       "disabled": false,
+       "label": "中式",
+       "value": "中式"
+      },
+      {
+       "disabled": false,
+       "label": "中性风",
+       "value": "中性风"
+      },
+      {
+       "disabled": false,
+       "label": "休闲风",
+       "value": "休闲风"
+      },
+      {
+       "disabled": false,
+       "label": "优雅风",
+       "value": "优雅风"
+      },
+      {
+       "disabled": false,
+       "label": "侠客风",
+       "value": "侠客风"
+      },
+      {
+       "disabled": false,
+       "label": "公主风",
+       "value": "公主风"
+      },
+      {
+       "disabled": false,
+       "label": "其他",
+       "value": "其他"
+      },
+      {
+       "disabled": false,
+       "label": "军旅风",
+       "value": "军旅风"
+      },
+      {
+       "disabled": false,
+       "label": "卡通风",
+       "value": "卡通风"
+      },
+      {
+       "disabled": false,
+       "label": "原创设计",
+       "value": "原创设计"
+      }
+     ]
+    },
+    {
+     "label": "上市年份季节",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "2025年春季",
+       "value": "2025年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年夏季",
+       "value": "2025年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年秋季",
+       "value": "2025年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年冬季",
+       "value": "2025年冬季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年春季",
+       "value": "2026年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年夏季",
+       "value": "2026年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年秋季",
+       "value": "2026年秋季"
+      }
+     ]
+    },
+    {
+     "label": "适用性别",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "女",
+       "value": "女"
+      },
+      {
+       "disabled": false,
+       "label": "男",
+       "value": "男"
+      },
+      {
+       "disabled": false,
+       "label": "男女通用",
+       "value": "男女通用"
+      }
+     ]
+    }
+   ],
+   "representative": {
+    "pid": "1082564443960",
+    "title": "魏凡舒【风起墨尔本】卡其色长款风衣女款2026新款秋季收腰外套",
+    "sku_count": 3,
+    "price": "1284.29"
+   },
+   "pids": [
+    "884183336107",
+    "1082564443960",
+    "1075697246009",
+    "980534565097",
+    "1087609555535",
+    "944239789920",
+    "1023825088899",
+    "1073915753741",
+    "1015148595585",
+    "1092917756722",
+    "990677502581"
+   ],
+   "cat_id": "50011277",
+   "picked_path": "女装/女士精品>短外套",
+   "brand_required_page": false,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝详情",
+    "宝贝标题",
+    "材质成分",
+    "风格",
+    "上市年份季节",
+    "适用性别",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式"
+   ],
+   "sku_variant_live": "A/B-标准销售属性"
+  },
+  "毛呢外套": {
+   "count": 9,
+   "kb_leaf": "毛呢外套",
+   "kb_matched": true,
+   "required_fields": [
+    {
+     "label": "材质成分",
+     "control": "material_component",
+     "mode": "compound",
+     "candidates": []
+    },
+    {
+     "label": "衣长",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "超短款",
+       "value": "超短款"
+      },
+      {
+       "disabled": false,
+       "label": "短款",
+       "value": "短款"
+      },
+      {
+       "disabled": false,
+       "label": "常规",
+       "value": "常规"
+      },
+      {
+       "disabled": false,
+       "label": "中长款",
+       "value": "中长款"
+      },
+      {
+       "disabled": false,
+       "label": "长款",
+       "value": "长款"
+      }
+     ]
+    },
+    {
+     "label": "上市年份季节",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "2025年春季",
+       "value": "2025年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年夏季",
+       "value": "2025年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年秋季",
+       "value": "2025年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年冬季",
+       "value": "2025年冬季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年春季",
+       "value": "2026年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年夏季",
+       "value": "2026年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年秋季",
+       "value": "2026年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年冬季",
+       "value": "2026年冬季"
+      }
+     ]
+    },
+    {
+     "label": "风格",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "cleanfit",
+       "value": "cleanfit"
+      },
+      {
+       "disabled": false,
+       "label": "中古风",
+       "value": "中古风"
+      },
+      {
+       "disabled": false,
+       "label": "中式",
+       "value": "中式"
+      },
+      {
+       "disabled": false,
+       "label": "中性风",
+       "value": "中性风"
+      },
+      {
+       "disabled": false,
+       "label": "休闲风",
+       "value": "休闲风"
+      },
+      {
+       "disabled": false,
+       "label": "优雅风",
+       "value": "优雅风"
+      },
+      {
+       "disabled": false,
+       "label": "侠客风",
+       "value": "侠客风"
+      },
+      {
+       "disabled": false,
+       "label": "公主风",
+       "value": "公主风"
+      },
+      {
+       "disabled": false,
+       "label": "军旅风",
+       "value": "军旅风"
+      },
+      {
+       "disabled": false,
+       "label": "卡通风",
+       "value": "卡通风"
+      },
+      {
+       "disabled": false,
+       "label": "古典风",
+       "value": "古典风"
+      },
+      {
+       "disabled": false,
+       "label": "可爱风",
+       "value": "可爱风"
+      }
+     ]
+    },
+    {
+     "label": "厚薄",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "加厚",
+       "value": "加厚"
+      },
+      {
+       "disabled": false,
+       "label": "加绒",
+       "value": "加绒"
+      },
+      {
+       "disabled": false,
+       "label": "薄款",
+       "value": "薄款"
+      },
+      {
+       "disabled": false,
+       "label": "厚款",
+       "value": "厚款"
+      },
+      {
+       "disabled": false,
+       "label": "常规",
+       "value": "常规"
+      },
+      {
+       "disabled": false,
+       "label": "超薄",
+       "value": "超薄"
+      }
+     ]
+    },
+    {
+     "label": "领型设计",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "无领",
+       "value": "无领"
+      },
+      {
+       "disabled": false,
+       "label": "毛领",
+       "value": "毛领"
+      },
+      {
+       "disabled": false,
+       "label": "立领",
+       "value": "立领"
+      },
+      {
+       "disabled": false,
+       "label": "翻领",
+       "value": "翻领"
+      },
+      {
+       "disabled": false,
+       "label": "花边领",
+       "value": "花边领"
+      },
+      {
+       "disabled": false,
+       "label": "西装领",
+       "value": "西装领"
+      },
+      {
+       "disabled": false,
+       "label": "娃娃领",
+       "value": "娃娃领"
+      },
+      {
+       "disabled": false,
+       "label": "可脱卸帽",
+       "value": "可脱卸帽"
+      },
+      {
+       "disabled": false,
+       "label": "堆堆领",
+       "value": "堆堆领"
+      },
+      {
+       "disabled": false,
+       "label": "一字领",
+       "value": "一字领"
+      },
+      {
+       "disabled": false,
+       "label": "荷叶领",
+       "value": "荷叶领"
+      },
+      {
+       "disabled": false,
+       "label": "POLO领",
+       "value": "POLO领"
+      }
+     ]
+    },
+    {
+     "label": "是否带帽子",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "否",
+       "value": "否"
+      },
+      {
+       "disabled": false,
+       "label": "是",
+       "value": "是"
+      }
+     ]
+    },
+    {
+     "label": "适用对象",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "中年",
+       "value": "中年"
+      },
+      {
+       "disabled": false,
+       "label": "儿童",
+       "value": "儿童"
+      },
+      {
+       "disabled": false,
+       "label": "老年",
+       "value": "老年"
+      },
+      {
+       "disabled": false,
+       "label": "青年",
+       "value": "青年"
+      }
+     ]
+    },
+    {
+     "label": "适用性别",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "女",
+       "value": "女"
+      },
+      {
+       "disabled": false,
+       "label": "男",
+       "value": "男"
+      },
+      {
+       "disabled": false,
+       "label": "男女通用",
+       "value": "男女通用"
+      }
+     ]
+    },
+    {
+     "label": "是否商场同款",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "商场同款(线上线下都销售)",
+       "value": "商场同款(线上线下都销售)"
+      },
+      {
+       "disabled": false,
+       "label": "纯电商(只在线上销售)",
+       "value": "纯电商(只在线上销售)"
+      },
+      {
+       "disabled": false,
+       "label": "纯线下(只在线下O2O销售)",
+       "value": "纯线下(只在线下O2O销售)"
+      }
+     ]
+    }
+   ],
+   "representative": {
+    "pid": "833327356171",
+    "title": "魏凡舒【雨中巴黎】中长款风衣外套女2026新款秋季小个子气质大衣",
+    "sku_count": 4,
+    "price": "799.00"
+   },
+   "pids": [
+    "833327356171",
+    "1074316642604",
+    "1083950462017",
+    "1091297537929",
+    "1081063554539",
+    "1084212978583",
+    "1092910428350",
+    "1077109003247",
+    "1090759234645"
+   ],
+   "cat_id": "50013194",
+   "picked_path": "女装/女士精品>毛呢外套",
+   "brand_required_page": false,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝详情",
+    "宝贝标题",
+    "材质成分",
+    "衣长",
+    "上市年份季节",
+    "风格",
+    "厚薄",
+    "领型设计",
+    "是否带帽子",
+    "适用对象",
+    "适用性别",
+    "是否商场同款",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式"
+   ],
+   "sku_variant_live": "A/B-标准销售属性"
+  },
+  "旗袍": {
+   "count": 7,
+   "kb_leaf": null,
+   "kb_matched": false,
+   "representative": {
+    "pid": "924615989534",
+    "title": "魏凡舒【江山如画】新中式上衣女2026夏季显瘦刺绣不规则旗袍小衫",
+    "sku_count": 4,
+    "price": "399.00"
+   },
+   "pids": [
+    "927062027045",
+    "1047479861328",
+    "1069247890472",
+    "924615989534",
+    "1053652424004",
+    "1070929352625",
+    "782353982395"
+   ],
+   "cat_id": "50005065",
+   "picked_path": "女装/女士精品>婚纱/旗袍/礼服>旗袍",
+   "brand_required_page": false,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝标题",
+    "材质成分",
+    "风格",
+    "面料",
+    "旗袍款式",
+    "上市年份季节",
+    "适用场合",
+    "图案",
+    "适用季节",
+    "适用人群",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式",
+    "宝贝详情"
+   ],
+   "sku_variant_live": "混合(销售属性+自定义)"
+  },
+  "短裤": {
+   "count": 7,
+   "kb_leaf": null,
+   "kb_matched": false,
+   "representative": {
+    "pid": "818693353398",
+    "title": "魏凡舒【玉兰疏影】黑色短裤女款2026新款夏季高级感绣花休闲裤子",
+    "sku_count": 8,
+    "price": "9999.00"
+   },
+   "pids": [
+    "818693353398",
+    "1077730058151",
+    "1073546215062",
+    "733863623413",
+    "1087380772749",
+    "1081051915493",
+    "1068074027179"
+   ],
+   "cat_id": "202174802",
+   "picked_path": "女装/女士精品>裤子>短裤",
+   "brand_required_page": true,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝标题",
+    "材质成分",
+    "风格",
+    "面料",
+    "品牌",
+    "适用人群",
+    "腰型",
+    "上市年份季节",
+    "是否商场同款",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式",
+    "宝贝详情"
+   ],
+   "sku_variant_live": "C-创建规格"
+  },
+  "配饰(围巾手套)": {
+   "count": 5,
+   "kb_leaf": null,
+   "kb_matched": false,
+   "representative": {
+    "pid": "1086398129541",
+    "title": "魏凡舒 【人间妲己】轻奢狐狸毛围巾女士2026新款秋休闲保暖围脖",
+    "sku_count": 2,
+    "price": "499.00"
+   },
+   "pids": [
+    "1081663888462",
+    "1092923624121",
+    "1076438861821",
+    "1085302521701",
+    "1086398129541"
+   ],
+   "cat_id": "",
+   "sku_variant_live": null
+  },
+  "连体衣/裤": {
+   "count": 4,
+   "kb_leaf": "连体衣/裤",
+   "kb_matched": true,
+   "required_fields": [
+    {
+     "label": "上市年份季节",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "2025年春季",
+       "value": "2025年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年夏季",
+       "value": "2025年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年秋季",
+       "value": "2025年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年冬季",
+       "value": "2025年冬季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年春季",
+       "value": "2026年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年夏季",
+       "value": "2026年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年秋季",
+       "value": "2026年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年冬季",
+       "value": "2026年冬季"
+      }
+     ]
+    },
+    {
+     "label": "成分含量",
+     "control": "material_component",
+     "mode": "compound",
+     "candidates": []
+    },
+    {
+     "label": "腰型",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "低腰",
+       "value": "低腰"
+      },
+      {
+       "disabled": false,
+       "label": "中腰",
+       "value": "中腰"
+      },
+      {
+       "disabled": false,
+       "label": "高腰",
+       "value": "高腰"
+      }
+     ]
+    },
+    {
+     "label": "裤长",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "长裤",
+       "value": "长裤"
+      },
+      {
+       "disabled": false,
+       "label": "短裤",
+       "value": "短裤"
+      },
+      {
+       "disabled": false,
+       "label": "五分裤",
+       "value": "五分裤"
+      },
+      {
+       "disabled": false,
+       "label": "九分裤",
+       "value": "九分裤"
+      },
+      {
+       "disabled": false,
+       "label": "七分裤/九分裤",
+       "value": "七分裤/九分裤"
+      }
+     ]
+    },
+    {
+     "label": "面料",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "其他",
+       "value": "其他"
+      },
+      {
+       "disabled": false,
+       "label": "聚酯纤维",
+       "value": "聚酯纤维"
+      },
+      {
+       "disabled": false,
+       "label": "100%棉",
+       "value": "100%棉"
+      },
+      {
+       "disabled": false,
+       "label": "莱赛尔",
+       "value": "莱赛尔"
+      },
+      {
+       "disabled": false,
+       "label": "亚麻",
+       "value": "亚麻"
+      },
+      {
+       "disabled": false,
+       "label": "氨纶",
+       "value": "氨纶"
+      },
+      {
+       "disabled": false,
+       "label": "汉麻",
+       "value": "汉麻"
+      },
+      {
+       "disabled": false,
+       "label": "竹纤维",
+       "value": "竹纤维"
+      },
+      {
+       "disabled": false,
+       "label": "棉布",
+       "value": "棉布"
+      },
+      {
+       "disabled": false,
+       "label": "灯芯绒",
+       "value": "灯芯绒"
+      },
+      {
+       "disabled": false,
+       "label": "棉混纺布",
+       "value": "棉混纺布"
+      },
+      {
+       "disabled": false,
+       "label": "金属丝布",
+       "value": "金属丝布"
+      }
+     ]
+    }
+   ],
+   "representative": {
+    "pid": "1054370378314",
+    "title": "魏凡舒【舒朗漫步】高级感白色连体裤女2026夏季新款阔腿连身长裤",
+    "sku_count": 4,
+    "price": "799.00"
+   },
+   "pids": [
+    "1054370378314",
+    "870592117386",
+    "1087968013403",
+    "1052068045764"
+   ],
+   "cat_id": "201247207",
+   "picked_path": "女装/女士精品>连体衣/裤",
+   "brand_required_page": false,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝标题",
+    "裤型",
+    "风格",
+    "腰型",
+    "成分含量",
+    "面料",
+    "上市年份季节",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式",
+    "宝贝详情"
+   ],
+   "sku_variant_live": "A/B-标准销售属性"
+  },
+  "羊绒大衣": {
+   "count": 3,
+   "kb_leaf": "羊绒大衣",
+   "kb_matched": true,
+   "required_fields": [
+    {
+     "label": "材质成分",
+     "control": "material_component",
+     "mode": "compound",
+     "candidates": []
+    },
+    {
+     "label": "衣长",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "超短款",
+       "value": "超短款"
+      },
+      {
+       "disabled": false,
+       "label": "短款",
+       "value": "短款"
+      },
+      {
+       "disabled": false,
+       "label": "常规",
+       "value": "常规"
+      },
+      {
+       "disabled": false,
+       "label": "中长款",
+       "value": "中长款"
+      },
+      {
+       "disabled": false,
+       "label": "长款",
+       "value": "长款"
+      }
+     ]
+    },
+    {
+     "label": "风格",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "cleanfit",
+       "value": "cleanfit"
+      },
+      {
+       "disabled": false,
+       "label": "中古风",
+       "value": "中古风"
+      },
+      {
+       "disabled": false,
+       "label": "中式",
+       "value": "中式"
+      },
+      {
+       "disabled": false,
+       "label": "中性风",
+       "value": "中性风"
+      },
+      {
+       "disabled": false,
+       "label": "休闲风",
+       "value": "休闲风"
+      },
+      {
+       "disabled": false,
+       "label": "优雅风",
+       "value": "优雅风"
+      },
+      {
+       "disabled": false,
+       "label": "侠客风",
+       "value": "侠客风"
+      },
+      {
+       "disabled": false,
+       "label": "公主风",
+       "value": "公主风"
+      },
+      {
+       "disabled": false,
+       "label": "军旅风",
+       "value": "军旅风"
+      },
+      {
+       "disabled": false,
+       "label": "卡通风",
+       "value": "卡通风"
+      },
+      {
+       "disabled": false,
+       "label": "古典风",
+       "value": "古典风"
+      },
+      {
+       "disabled": false,
+       "label": "可爱风",
+       "value": "可爱风"
+      }
+     ]
+    },
+    {
+     "label": "厚薄",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "厚款",
+       "value": "厚款"
+      },
+      {
+       "disabled": false,
+       "label": "常规",
+       "value": "常规"
+      },
+      {
+       "disabled": false,
+       "label": "薄款",
+       "value": "薄款"
+      },
+      {
+       "disabled": false,
+       "label": "超薄",
+       "value": "超薄"
+      }
+     ]
+    },
+    {
+     "label": "面料",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "PU",
+       "value": "PU"
+      },
+      {
+       "disabled": false,
+       "label": "丝绒",
+       "value": "丝绒"
+      },
+      {
+       "disabled": false,
+       "label": "人造革",
+       "value": "人造革"
+      },
+      {
+       "disabled": false,
+       "label": "仿兔毛",
+       "value": "仿兔毛"
+      },
+      {
+       "disabled": false,
+       "label": "仿毛料（TR)",
+       "value": "仿毛料（TR)"
+      },
+      {
+       "disabled": false,
+       "label": "仿皮",
+       "value": "仿皮"
+      },
+      {
+       "disabled": false,
+       "label": "仿真丝",
+       "value": "仿真丝"
+      },
+      {
+       "disabled": false,
+       "label": "其他",
+       "value": "其他"
+      },
+      {
+       "disabled": false,
+       "label": "化纤混纺",
+       "value": "化纤混纺"
+      },
+      {
+       "disabled": false,
+       "label": "千岛呢",
+       "value": "千岛呢"
+      },
+      {
+       "disabled": false,
+       "label": "双面呢",
+       "value": "双面呢"
+      },
+      {
+       "disabled": false,
+       "label": "呢子",
+       "value": "呢子"
+      }
+     ]
+    },
+    {
+     "label": "是否带帽子",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "否",
+       "value": "否"
+      },
+      {
+       "disabled": false,
+       "label": "是",
+       "value": "是"
+      }
+     ]
+    },
+    {
+     "label": "适用性别",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "女",
+       "value": "女"
+      },
+      {
+       "disabled": false,
+       "label": "男女通用",
+       "value": "男女通用"
+      }
+     ]
+    },
+    {
+     "label": "上市年份季节",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "2025年春季",
+       "value": "2025年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年夏季",
+       "value": "2025年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年秋季",
+       "value": "2025年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年冬季",
+       "value": "2025年冬季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年春季",
+       "value": "2026年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年夏季",
+       "value": "2026年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年秋季",
+       "value": "2026年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年冬季",
+       "value": "2026年冬季"
+      }
+     ]
+    },
+    {
+     "label": "是否商场同款",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "商场同款(线上线下都销售)",
+       "value": "商场同款(线上线下都销售)"
+      },
+      {
+       "disabled": false,
+       "label": "天猫独家(只在天猫销售)",
+       "value": "天猫独家(只在天猫销售)"
+      },
+      {
+       "disabled": false,
+       "label": "纯电商(只在线上销售)",
+       "value": "纯电商(只在线上销售)"
+      },
+      {
+       "disabled": false,
+       "label": "纯线下(只在线下O2O销售)",
+       "value": "纯线下(只在线下O2O销售)"
+      }
+     ]
+    }
+   ],
+   "representative": {
+    "pid": "1083585491193",
+    "title": "魏凡舒【无垠静奢】荷叶袖斗篷外套千金风保暖立领双面羊绒大衣女",
+    "sku_count": 6,
+    "price": "3399.00"
+   },
+   "pids": [
+    "1083585491193",
+    "1085332673266",
+    "1089861855852"
+   ],
+   "cat_id": "202056012",
+   "picked_path": "女装/女士精品>羊绒大衣",
+   "brand_required_page": false,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝详情",
+    "宝贝标题",
+    "材质成分",
+    "衣长",
+    "风格",
+    "厚薄",
+    "面料",
+    "是否带帽子",
+    "适用性别",
+    "上市年份季节",
+    "是否商场同款",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式"
+   ],
+   "sku_variant_live": "A/B-标准销售属性"
+  },
+  "马丁靴/靴类": {
+   "count": 2,
+   "kb_leaf": null,
+   "kb_matched": false,
+   "representative": {
+    "pid": "733566377200",
+    "title": "魏凡舒【爱豆马丁靴】2026年秋冬新款小个子高帮厚底真皮马丁靴女",
+    "sku_count": 10,
+    "price": "799.00"
+   },
+   "pids": [
+    "733566377200",
+    "733714256296"
+   ],
+   "cat_id": "",
+   "sku_variant_live": null
+  },
+  "棒球夹克": {
+   "count": 2,
+   "kb_leaf": "棒球夹克",
+   "kb_matched": true,
+   "required_fields": [
+    {
+     "label": "材质成分",
+     "control": "material_component",
+     "mode": "compound",
+     "candidates": []
+    },
+    {
+     "label": "品牌",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "&OTHER STORIES",
+       "value": "&OTHER STORIES"
+      },
+      {
+       "disabled": false,
+       "label": "0001",
+       "value": "0001"
+      },
+      {
+       "disabled": false,
+       "label": "10 ROUN",
+       "value": "10 ROUN"
+      },
+      {
+       "disabled": false,
+       "label": "13 DE MARZO",
+       "value": "13 DE MARZO"
+      },
+      {
+       "disabled": false,
+       "label": "13DEMARZO",
+       "value": "13DEMARZO"
+      },
+      {
+       "disabled": false,
+       "label": "1436",
+       "value": "1436"
+      },
+      {
+       "disabled": false,
+       "label": "1807",
+       "value": "1807"
+      },
+      {
+       "disabled": false,
+       "label": "1996不讨喜",
+       "value": "1996不讨喜"
+      },
+      {
+       "disabled": false,
+       "label": "1C00M4",
+       "value": "1C00M4"
+      },
+      {
+       "disabled": false,
+       "label": "23and",
+       "value": "23and"
+      },
+      {
+       "disabled": false,
+       "label": "23区",
+       "value": "23区"
+      },
+      {
+       "disabled": false,
+       "label": "2Jymp",
+       "value": "2Jymp"
+      }
+     ]
+    },
+    {
+     "label": "适用性别",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "女",
+       "value": "女"
+      },
+      {
+       "disabled": false,
+       "label": "男",
+       "value": "男"
+      },
+      {
+       "disabled": false,
+       "label": "男女通用",
+       "value": "男女通用"
+      }
+     ]
+    },
+    {
+     "label": "风格",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "cleanfit",
+       "value": "cleanfit"
+      },
+      {
+       "disabled": false,
+       "label": "中古风",
+       "value": "中古风"
+      },
+      {
+       "disabled": false,
+       "label": "中式",
+       "value": "中式"
+      },
+      {
+       "disabled": false,
+       "label": "中性风",
+       "value": "中性风"
+      },
+      {
+       "disabled": false,
+       "label": "休闲风",
+       "value": "休闲风"
+      },
+      {
+       "disabled": false,
+       "label": "优雅风",
+       "value": "优雅风"
+      },
+      {
+       "disabled": false,
+       "label": "侠客风",
+       "value": "侠客风"
+      },
+      {
+       "disabled": false,
+       "label": "公主风",
+       "value": "公主风"
+      },
+      {
+       "disabled": false,
+       "label": "其他",
+       "value": "其他"
+      },
+      {
+       "disabled": false,
+       "label": "军旅风",
+       "value": "军旅风"
+      },
+      {
+       "disabled": false,
+       "label": "卡通风",
+       "value": "卡通风"
+      },
+      {
+       "disabled": false,
+       "label": "原创设计",
+       "value": "原创设计"
+      }
+     ]
+    },
+    {
+     "label": "上市年份季节",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "2025年春季",
+       "value": "2025年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年夏季",
+       "value": "2025年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年秋季",
+       "value": "2025年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年冬季",
+       "value": "2025年冬季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年春季",
+       "value": "2026年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年夏季",
+       "value": "2026年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年秋季",
+       "value": "2026年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年冬季",
+       "value": "2026年冬季"
+      }
+     ]
+    }
+   ],
+   "representative": {
+    "pid": "1091033030018",
+    "title": "魏凡舒【野性千金】豹纹棒球服女早秋短款美式复古辣妹风夹克外套",
+    "sku_count": 4,
+    "price": "699.00"
+   },
+   "pids": [
+    "1091033030018",
+    "1083389024420"
+   ],
+   "cat_id": "",
+   "sku_variant_live": null
+  },
+  "卫裤": {
+   "count": 1,
+   "kb_leaf": "卫裤",
+   "kb_matched": true,
+   "required_fields": [
+    {
+     "label": "材质成分",
+     "control": "material_component",
+     "mode": "compound",
+     "candidates": []
+    },
+    {
+     "label": "上市年份季节",
+     "control": "select",
+     "mode": "single",
+     "candidates": [
+      {
+       "disabled": false,
+       "label": "2025年春季",
+       "value": "2025年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年夏季",
+       "value": "2025年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年秋季",
+       "value": "2025年秋季"
+      },
+      {
+       "disabled": false,
+       "label": "2025年冬季",
+       "value": "2025年冬季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年春季",
+       "value": "2026年春季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年夏季",
+       "value": "2026年夏季"
+      },
+      {
+       "disabled": false,
+       "label": "2026年秋季",
+       "value": "2026年秋季"
+      }
+     ]
+    }
+   ],
+   "representative": {
+    "pid": "1086301748205",
+    "title": "魏凡舒 【云舒阔影】松紧腰休闲卫裤女士2026新款秋冬加绒直筒裤",
+    "sku_count": 28,
+    "price": "299.00"
+   },
+   "pids": [
+    "1086301748205"
+   ],
+   "cat_id": "201412701",
+   "picked_path": "女装/女士精品>卫裤",
+   "brand_required_page": false,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝标题",
+    "材质成分",
+    "面料",
+    "上市年份季节",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式",
+    "宝贝详情"
+   ],
+   "sku_variant_live": "A/B-标准销售属性"
+  },
+  "羽绒服": {
+   "count": 1,
+   "kb_leaf": null,
+   "kb_matched": false,
+   "representative": {
+    "pid": "1077974914487",
+    "title": "魏凡舒【魔方轻羽】黑色鹅绒羽绒服女士针织拼接外套休闲通勤上衣",
+    "sku_count": 15,
+    "price": "999.00"
+   },
+   "pids": [
+    "1077974914487"
+   ],
+   "cat_id": "50008899",
+   "picked_path": "女装/女士精品>羽绒服",
+   "brand_required_page": true,
+   "live_required_dom": [
+    "当前类目",
+    "1:1主图",
+    "宝贝详情",
+    "宝贝标题",
+    "品牌",
+    "衣长类型",
+    "功能",
+    "上市年份季节",
+    "连帽设计",
+    "绒子含量",
+    "填充物",
+    "是否商场同款",
+    "一口价",
+    "总库存",
+    "上架时间",
+    "发货时间",
+    "提取方式"
+   ],
+   "sku_variant_live": "A/B-标准销售属性"
+  },
+  "个护其他": {
+   "count": 1,
+   "kb_leaf": null,
+   "kb_matched": false,
+   "representative": {
+    "pid": "1074691798331",
+    "title": "魏凡舒100%纯棉洗脸洗脸巾一次性加厚珍珠纹干湿两用抽取式棉柔巾",
+    "sku_count": 2,
+    "price": "55.90"
+   },
+   "pids": [
+    "1074691798331"
+   ],
+   "cat_id": "",
+   "sku_variant_live": null
+  }
+ },
+ "probe_notes": {
+  "套装": "catId=123216004 时尚套装；SKU 走 C 变体创建规格抽屉（已破解）",
+  "短裤": "catId=202174802；同为 C 变体",
+  "针织开衫": "淘宝无此叶子；并入毛针织衫发布",
+  "打底衫": "淘宝无此叶子；发布时按识图/邻近类目（蕾丝衫/T恤/毛针织衫）落",
+  "棒球夹克": "类目选择页确认按钮恒 disabled（疑似类目受限），2 品人工处理",
+  "旗袍": "catId=50005065 婚纱/旗袍/礼服>旗袍；混合规格（销售属性+自定义并存）",
+  "毛针织衫": "catId=50000697；A 变体已由 10 单实测验证",
+  "连衣裙": "catId=50010850",
+  "半身裙": "catId=1623；A 变体已验证",
+  "牛仔裤": "catId=162205",
+  "皮草": "catId=50008905；品牌必填",
+  "皮衣": "catId=50008904；品牌必填",
+  "T恤": "catId=50000671",
+  "吊带背心": "catId=121412004 背心吊带",
+  "蕾丝衫": "catId=162116 蕾丝衫/雪纺衫",
+  "衬衫": "catId=162104；B 变体已验证",
+  "短外套": "catId=50011277；B 变体已验证",
+  "休闲裤": "catId=162201 裤子>休闲裤",
+  "连体衣/裤": "catId=201247207",
+  "毛呢外套": "catId=50013194",
+  "羊绒大衣": "catId=202056012",
+  "卫裤": "catId=201412701",
+  "羽绒服": "catId=50008899；品牌必填"
+ }
+}

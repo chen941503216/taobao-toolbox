@@ -1040,3 +1040,26 @@ async def test_size_table_never_clicks_through_a_popup_that_wont_close(tmp_path,
     with pytest.raises(RuntimeError, match='尺寸表残留 2 个空格'):
         await _size_sf(tmp_path, page).fill_size_table()
     assert (1, 1) not in page.clicks                          # 盖着的格子一次都没点
+
+
+# ── 2026-11-10：「宝贝发布异常 / 当前登录账号发生变化」页以前认不出 → 按登录异常停批 ──────
+class _GuardPage:
+    def __init__(self, body, url='https://upload.taobao.com/auction/publish/edit.htm?itemId=1'):
+        self.url, self.body = url, body
+
+    async def title(self):
+        return '商品发布'
+
+    async def evaluate(self, js, *a):
+        return self.body if 'innerText' in js else None
+
+
+async def test_guard_page_stops_on_account_changed_page():
+    from task_runner.executor_base import AttentionRequired
+    from task_runner.executors.taobao_list_real import guard_page
+    page = _GuardPage('宝贝发布异常\n当前登录账号发生变化，请尝试刷新页面或切换成正确的商家账号进行发布')
+    with pytest.raises(AttentionRequired) as ei:
+        await guard_page(page)
+    assert ei.value.kind == 'login_expired' and '账号' in ei.value.detail
+    await guard_page(_GuardPage('销售信息 颜色分类 尺码'))          # 正常页不拦
+

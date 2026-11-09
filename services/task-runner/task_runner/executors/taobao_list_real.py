@@ -219,6 +219,9 @@ class SubmitOutcomeUnknown(RuntimeError):
     """
 
 
+ACCOUNT_CHANGED_RE = re.compile(r'当前登录账号发生变化|切换成正确的商家账号')
+
+
 async def guard_page(page) -> None:
     """每次打开页面后调用：登录过期 / 风控 → 人工介入；验证码 → 人工介入。
 
@@ -233,6 +236,16 @@ async def guard_page(page) -> None:
         raise AttentionRequired('login_expired', '页面跳转到登录页：请在浏览器窗口完成登录后继续')
     if state == 'risk_control':
         raise AttentionRequired('risk_control', '页面触发风控/验证：请在浏览器窗口人工完成后继续')
+    # 平台的账号异常页（2026-11-10 一号机实测）：URL 还是发布/编辑页，正文是「宝贝发布异常 /
+    # 当前登录账号发生变化，请尝试刷新页面或切换成正确的商家账号」。以前认不出，后面报
+    # 「无 创建/编辑规格 按钮」当普通失败、整批接着撞——按登录状态异常停批交人工。
+    try:
+        body = await page.evaluate("() => ((document.body && document.body.innerText) || '').slice(0, 3000)")
+    except Exception:
+        body = ''
+    if body and ACCOUNT_CHANGED_RE.search(body):
+        raise AttentionRequired('login_expired', '平台提示「当前登录账号发生变化」（宝贝发布异常）：'
+                                                 '请在浏览器窗口确认登录的是正确的商家账号后再继续，不要刷新硬闯')
     try:
         hit = await page.evaluate(CAPTCHA_JS)
     except Exception:

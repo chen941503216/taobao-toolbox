@@ -927,3 +927,79 @@ async def test_poll_returns_early_and_times_out(monkeypatch):
         return None
     assert await T.poll(never, 1.0, 0.25) is None
     assert abs(sum(slept) - 1.0) < 1e-9
+
+
+# ── 2026-11-09：尺寸表新模板 64 格，旧上限 60 → 每品残留 4 格，SKU 提交被拒 ─────────
+class _SizeTablePage:
+    """假尺寸表：rows×cols 个输入，empty 为空格集合；stuck 里的格子打不进值。"""
+
+    def __init__(self, rows=8, cols=8, stuck=()):
+        self.empty = {(r, c) for r in range(rows) for c in range(cols)}
+        self.stuck, self.cur, self.typed = set(stuck), None, []
+        outer = self
+
+        class _Mouse:
+            async def click(self, x, y):
+                outer.cur = (int(y), int(x))
+
+        class _Kb:
+            async def type(self, text, delay=0):
+                outer.typed.append((outer.cur, text))
+                if outer.cur not in outer.stuck:
+                    outer.empty.discard(outer.cur)
+
+            async def press(self, key):
+                return None
+        self.mouse, self.keyboard = _Mouse(), _Kb()
+
+    async def evaluate(self, js, *args):
+        if 'heightIdx, blanks' in js:
+            return {'heightIdx': 1, 'blanks': [{'ri': r, 'ci': c} for r, c in sorted(self.empty)]}
+        if 'res({ri' in js:
+            if not self.empty:
+                return None
+            r, c = min(self.empty)
+            return {'ri': r, 'ci': c, 'x': c, 'y': r}
+        if 'reduce((n, tr)' in js:
+            return len(self.empty)
+        if ".next-error').length" in js:
+            return 0
+        raise AssertionError(js[:60])
+
+    async def screenshot(self, path):
+        return None
+
+
+def _size_sf(tmp_path, page):
+    from task_runner.executors.taobao_list_real import SkuFiller
+    d = tmp_path / '品'
+    d.mkdir(exist_ok=True)
+    (d / '商品信息.json').write_text(json.dumps({'product_id': '1', 'skus': []}), encoding='utf-8')
+    return SkuFiller(page, d, '9', tmp_path, lambda *_: None)
+
+
+async def test_size_table_fills_all_64_cells(tmp_path, monkeypatch):
+    import task_runner.executors.taobao_list_real as real
+
+    async def nap(*_a, **_k):
+        return None
+    monkeypatch.setattr(real, '_sleep', nap)
+    page = _SizeTablePage(rows=8, cols=8)
+    sf = _size_sf(tmp_path, page)
+    r = await sf.fill_size_table()
+    assert r['filled'] == 64 and r['blanks_left'] == 0 and not page.empty
+    assert ((0, 0), '120') in page.typed and ((1, 1), '45') in page.typed   # 身高列 120+10n，其余 40+5n
+    assert any(n['field'] == '尺寸表' and '64' in n['value'] for n in sf.notes)
+
+
+async def test_size_table_stuck_cell_stops_before_submit(tmp_path, monkeypatch):
+    import task_runner.executors.taobao_list_real as real
+
+    async def nap(*_a, **_k):
+        return None
+    monkeypatch.setattr(real, '_sleep', nap)
+    page = _SizeTablePage(rows=2, cols=4, stuck={(1, 2)})
+    sf = _size_sf(tmp_path, page)
+    with pytest.raises(RuntimeError, match='尺寸表残留 2 个空格'):
+        await sf.fill_size_table()
+    assert sum(1 for cell, _ in page.typed if cell == (1, 2)) == 3      # 同一格最多试 3 次，不死循环

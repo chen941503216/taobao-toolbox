@@ -75,6 +75,7 @@ PLACEHOLDER_OPTION = re.compile(r'^(请选择|请输入|暂不可选择|暂无|�
 MAX_MAIN_IMAGES = 5
 
 # 步骤号（商品维度 seq = idx*STRIDE + 步号）
+SIZE_TABLE_MAX_CELLS = 400   # 尺寸表最多填多少格（2026-11-09：原写死 60，新模板 64 格）
 SEQ_STRIDE = 100
 SUB_OPEN, SUB_FILL, SUB_SUBMIT, SUB_SKU, SUB_FAIL = 1, 2, 3, 4, 99
 
@@ -4049,10 +4050,20 @@ class SkuFiller:
             }
             return null;
         }"""
+        # 2026-11-09：上限原为 60，新尺寸表模板空格 64 个 → 每品残留 4 格，SKU 提交被拒
+        # （「商品尺寸表必填项未填 / 填写错误」，90s 超时，卡门裙/纸片人/双子星）。
+        # 上限放到 SIZE_TABLE_MAX_CELLS；同一格连填 3 次仍是空 → 该格不收值，停手不死循环。
         filled_n = 0
-        for _ in range(60):
+        last_cell, same = None, 0
+        for _ in range(SIZE_TABLE_MAX_CELLS):
             b = await page.evaluate(FIRST_BLANK_JS, hcol)
             if not b:
+                break
+            cell = (b['ri'], b['ci'])
+            same = same + 1 if cell == last_cell else 0
+            last_cell = cell
+            if same >= 3:
+                self.log(2, f'尺寸表第 {b["ri"] + 1} 行第 {b["ci"] + 1} 格连填 3 次仍为空，停手')
                 break
             base, step = (120, 10) if b['ci'] == hcol else (40, 5)
             v = base + b['ri'] * step
@@ -4087,6 +4098,10 @@ class SkuFiller:
             }
             return -1;
         }""")
+        if left:
+            # 带空格提交必被拒（90s 超时、看不出原因）→ 提交前就停，台账写清楚
+            await self.shot('size_table_left')
+            raise RuntimeError(f'尺寸表残留 {left} 个空格（已填 {filled_n} 格），未提交')
         if filled_n:
             # §4.5 硬规则：占位值必须登记「待替换」，检查页据此不许直接通过（2026-11-08 补：以前只打日志）
             self.notes.append(make_note('默认规则', '尺寸表', f'占位 {filled_n} 格',

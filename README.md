@@ -19,6 +19,7 @@
 | `services/security/`、`packages/contracts/python/` | 日志脱敏、外发地址白名单、常量（原样带过来） |
 | `docs/跑批说明.md` | 给 ZCode 的跑批说明（含 11-07 起的问题记录和改动记录） |
 | `tools/cutover_from_old_repo.sh` | 从旧仓库切过来时复制台账 |
+| `tools/failure_report.py` | 从本机台账汇总失败的品（按错误归类、附截图路径），`--issue` 发到 GitHub Issues |
 
 **不在仓库里的**（`.gitignore` 已排除）：台账和状态表 `scripts/*.jsonl`、`.venv/`。
 素材在 `~/Downloads/素材412`（`MATERIAL_ROOT` 可改），截图在系统临时目录 `publish-real/shots/`。
@@ -40,6 +41,9 @@ cd ~/taobao-autolist
 # 预传 → 发布（每批 ≤5 品；第一品先单跑确认 DONE）
 .venv/bin/python scripts/preupload.py --names 【片段1】 【片段2】
 ONLY=【片段1】,【片段2】 SHIP_REGION=浙江/湖州 .venv/bin/python scripts/publish_real.py
+
+# 跑完一批：把失败的品汇总成一条 GitHub Issue（两台电脑的问题都集中在本仓库的 Issues 里）
+MACHINE=一号机 .venv/bin/python tools/failure_report.py --issue
 
 # 结果不明（台账 submitting/unknown）：先去千牛仓库查，再对账
 .venv/bin/python scripts/pipeline.py reconcile 【片段】 <宝贝ID|absent>

@@ -244,8 +244,10 @@ async def guard_page(page) -> None:
     except Exception:
         body = ''
     if body and ACCOUNT_CHANGED_RE.search(body):
+        # 11-10 实测：宝贝已被删除（不在本店仓库）时编辑页也是这一页，不一定是登录问题
         raise AttentionRequired('login_expired', '平台提示「当前登录账号发生变化」（宝贝发布异常）：'
-                                                 '请在浏览器窗口确认登录的是正确的商家账号后再继续，不要刷新硬闯')
+                                                 '可能是登录账号不对，也可能是这个宝贝已不在本店仓库（被删除）——'
+                                                 '请人工确认（登录状态 / 仓库里搜这个宝贝）后再继续，不要刷新硬闯')
     try:
         hit = await page.evaluate(CAPTCHA_JS)
     except Exception:
@@ -3894,11 +3896,15 @@ class SkuFiller:
             for v in need_s:
                 committed = False
                 for att in range(4):
+                    # 2026-11-10 真页探查：尺码区每行一个**单选**下拉框。旧写法总点第一个框、再
+                    # Cmd+A/Backspace 清掉重打 → 每填一个新尺码就把上一个盖掉，只剩 1 个尺码，
+                    # 确认创建后叉乘表 = 颜色数×1（2色×6码只 2 行）。改为只填**空**框，没有空框就加行。
                     xy = await page.evaluate(
                         "() => { const d = document.querySelector('.sku-decouple-drawer-container');"
                         " if (!d) return null;"
                         " for (const i of d.querySelectorAll('.next-select input')) {"
-                        " if (!i.offsetParent || i.getBoundingClientRect().width < 50) continue;"
+                        " if (!i.offsetParent || i.getBoundingClientRect().width < 50 || i.value) continue;"
+                        " i.scrollIntoView({block: 'center'});"
                         " const r = i.getBoundingClientRect();"
                         " return {x: r.x + r.width/2, y: r.y + r.height/2}; }"
                         " return null; }")
@@ -3916,9 +3922,7 @@ class SkuFiller:
                         break
                     await page.mouse.click(xy['x'], xy['y'])
                     await _sleep(0.6)
-                    await page.keyboard.press('ControlOrMeta+a')
-                    await page.keyboard.press('Backspace')
-                    await _sleep(0.3)
+                    # 目标是空框，不再 Cmd+A/Backspace（那一步正是把上一个尺码删掉的元凶）
                     await page.keyboard.type(v, delay=60)
                     for _ in range(10):
                         await _sleep(0.6)
@@ -3949,19 +3953,21 @@ class SkuFiller:
                 if not committed:
                     raise RuntimeError(f'尺码抽屉填失败 [{v}]')
 
-        # 终值核对（颜色用 DOM 读取；尺码用直接填入的 ok 计数——已提交值变 chip
-        # 后 next-select input 只剩最后一个，DOM 读不全）
+        # 终值核对：颜色、尺码都按 DOM 读（旧注释说「尺码 DOM 只剩最后一个」，其实是上面
+        # 覆盖 bug 造成的；每行一个单选框，读出来就是全部已选尺码）。少了就不确认创建。
         fc = await self.drawer_dim_values('color')
         fs = await self.drawer_dim_values('size')
-        self.log(2, f'抽屉终值 色{fc} 码{fs}（尺码以填入 ok 计数为准）')
+        self.log(2, f'抽屉终值 色{fc} 码{fs}')
         if not all(c in fc for c in self.want_colors):
             raise RuntimeError(f'颜色不全 {fc}')
-        # 尺码：直填循环中全部 ok 即通过（不再依赖 drawer_dim_values DOM 回读）
+        miss_s = [v for v in self.want_sizes if not any(h == v or h.startswith(v) for h in fs)]
+        if miss_s:
+            raise RuntimeError(f'尺码不全：缺 {miss_s}（抽屉里 {fs}），未确认创建')
         if not await self.drawer_confirm():
             raise RuntimeError('确认创建失败')
         await _sleep(2)
         rows = await page.evaluate(ROWS_JS)
-        self.log(2, f'生成行 {len(rows)}')
+        self.log(2, f'生成行 {len(rows)}（应有 {len(self.want_colors) * len(self.want_sizes)}；大表只渲染一屏，以后面全表验证为准）')
 
     async def _scan_table(self, visit: Callable[[], Any], page_step: int = 300) -> bool:
         """逐屏遍历 SKU 表：每屏调用一次 visit()（读/填当前挂载的行）。

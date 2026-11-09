@@ -1063,3 +1063,15 @@ async def test_guard_page_stops_on_account_changed_page():
     assert ei.value.kind == 'login_expired' and '账号' in ei.value.detail
     await guard_page(_GuardPage('销售信息 颜色分类 尺码'))          # 正常页不拦
 
+
+# ── 2026-11-10：套装抽屉尺码互相覆盖（2色×6码只生成 2 行）。真页验证修复后 12/12 ─────
+def test_set_drawer_size_loop_targets_empty_slot_and_never_backspaces():
+    import inspect
+    from task_runner.executors.taobao_list_real import SkuFiller
+    src = inspect.getsource(SkuFiller.set_props_drawer)
+    loop = src[src.index('if need_s:'):src.index('# 终值核对')]
+    assert '|| i.value) continue' in loop                 # 只点空框，已填的跳过
+    assert "press('Backspace')" not in loop               # 不再清框（就是它删掉了上一个尺码）
+    assert 'icon-add' in loop                              # 没有空框就加行
+    assert '尺码不全' in src                               # 确认创建前核对尺码齐不齐
+

@@ -1189,3 +1189,36 @@ def test_submit_stops_on_long_split_and_unclicked_is_not_unknown():
     assert '长图分割' in LONG_SPLIT_JS and '确认全部分割' in LONG_SPLIT_JS
     assert '[^\n]' not in LONG_SPLIT_JS        # 正则里不能是真换行（11-10 继承人/亚瑟：JS 语法错，详情步骤崩）
     assert 'LONG_SPLIT_JS' in inspect.getsource(RealPublisher.fill_detail)      # 选完详情图就查，早停
+
+
+# ── 2026-11-10：详情超长图（高/宽>2）跳过并备注（用户定），回读不计入应有张数 ───────────
+def _fake_jpeg(path, w, h):
+    import struct
+    sof = b'\xff\xc0' + struct.pack('>HBHHB', 11, 8, h, w, 1) + b'\x01\x11\x00'
+    path.write_bytes(b'\xff\xd8\xff\xe0' + struct.pack('>H', 16) + b'JFIF\x00' + b'\x00' * 9 + sof + b'\xff\xd9')
+
+
+def _fake_png(path, w, h):
+    import struct
+    path.write_bytes(b'\x89PNG\r\n\x1a\n' + struct.pack('>I', 13) + b'IHDR' + struct.pack('>II', w, h) + b'\x08\x02\x00\x00\x00')
+
+
+def test_image_size_and_detail_too_tall(tmp_path):
+    from task_runner.executors.taobao_list_real import detail_too_tall, image_size
+    _fake_jpeg(tmp_path / 'a.jpg', 1200, 4079)
+    _fake_jpeg(tmp_path / 'b.jpg', 1200, 2400)          # 正好 2 倍：不算超长
+    _fake_png(tmp_path / 'c.jpg', 750, 1600)
+    assert image_size(tmp_path / 'a.jpg') == (1200, 4079) and image_size(tmp_path / 'c.jpg') == (750, 1600)
+    assert detail_too_tall(tmp_path / 'a.jpg') and not detail_too_tall(tmp_path / 'b.jpg')
+    assert detail_too_tall(tmp_path / 'c.jpg')
+    (tmp_path / 'x.jpg').write_bytes(b'junk')
+    assert image_size(tmp_path / 'x.jpg') is None and not detail_too_tall(tmp_path / 'x.jpg')
+
+
+def test_fill_detail_skips_tall_keeps_numbering():
+    import inspect
+    from task_runner.executors.taobao_list_real import RealPublisher, SkuFiller
+    src = inspect.getsource(RealPublisher.fill_detail)
+    assert 'detail_too_tall' in src and 'for j, src in keep:' in src and "image_name(self.info, 'detail', j)" in src
+    assert "self.note('默认规则', '详情图'" in src
+    assert 'detail_too_tall' in inspect.getsource(SkuFiller.verify_saved)      # 回读应有张数扣掉超长图

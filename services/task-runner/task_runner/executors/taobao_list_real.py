@@ -694,6 +694,46 @@ LONG_SPLIT_JS = """
 """
 
 
+def image_size(path: Path) -> Optional[Tuple[int, int]]:
+    """读 JPEG/PNG 文件头取 (宽, 高)，不依赖第三方库；读不出 → None。"""
+    import struct
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(26)
+            if head[:8] == b'\x89PNG\r\n\x1a\n':
+                w, h = struct.unpack('>II', head[16:24])
+                return w, h
+            if head[:3] != b'\xff\xd8\xff':
+                return None
+            f.seek(2)
+            while True:
+                b = f.read(1)
+                while b and b != b'\xff':
+                    b = f.read(1)
+                while b == b'\xff':
+                    b = f.read(1)
+                if not b:
+                    return None
+                if b[0] in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    f.read(3)
+                    h, w = struct.unpack('>HH', f.read(4))
+                    return w, h
+                ln = struct.unpack('>H', f.read(2))[0]
+                f.seek(ln - 2, 1)
+    except (OSError, struct.error):
+        return None
+
+
+# 详情图高/宽上限（平台「宝贝详情单张图片尺寸【高/宽≤2】」，超过就弹「长图分割」挡住提交）。
+# 用户 2026-11-10 定：超长图**不分割、不上传**，跳过并登记备注，人工检查时在后台补。
+DETAIL_MAX_RATIO = 2.0
+
+
+def detail_too_tall(path: Path) -> bool:
+    wh = image_size(path)
+    return bool(wh and wh[0] and wh[1] / wh[0] > DETAIL_MAX_RATIO)
+
+
 def sniff_image(head: bytes) -> str:
     """按文件头认图片格式：jpeg / png / webp / gif / ''（认不出）。"""
     if head[:3] == b'\xff\xd8\xff':
@@ -1738,8 +1778,19 @@ class RealPublisher:
         if not imgs:
             self.log(14, '无详情图素材，跳过（提交后平台用主图自动填充）')
             return {'skipped': 'no-material'}
+        # 编号按全部详情图算（与预传名 {编码}_detail_{NNN} 一致），超长图跳过但不改别的图的编号
+        indexed = list(enumerate(imgs[:100], 1))
+        tall = [(j, p) for j, p in indexed if detail_too_tall(p)]
+        keep = [(j, p) for j, p in indexed if not detail_too_tall(p)]
+        if tall:
+            self.note('默认规则', '详情图', f'跳过 {len(tall)} 张超长图',
+                      f'高/宽>2（平台要求分割），按规则不分割不上传：{"、".join(p.name for _, p in tall)}'
+                      '——人工检查时在后台补')
+        if not keep:
+            self.log(14, '详情图全是超长图，跳过（提交后平台用主图自动填充）')
+            return {'skipped': 'all-too-tall', 'too_tall': len(tall)}
         page = self.page
-        n_upload = min(100, len(imgs))
+        n_upload = len(keep)
         # 1) 清空预填详情（AI 识图会预填一组图，混入会串味）——找不到按钮则跳过
         cleared = await page.evaluate("""
             () => {
@@ -1797,7 +1848,7 @@ class RealPublisher:
         staging.mkdir(parents=True, exist_ok=True)
         code = image_code(self.info)
         staged = []
-        for j, src in enumerate(imgs[:100], 1):
+        for j, src in keep:
             dest = staging / image_name(self.info, 'detail', j)
             shutil.copyfile(src, dest)
             staged.append(dest)
@@ -3164,6 +3215,9 @@ class SkuFiller:
         have_detail = len(list((self.folder / '详情图').glob('*.jpg'))) \
             if (self.folder / '详情图').is_dir() else 0
         expect_detail, _ = expected_image_count(self.info, 'detail', have_detail)  # 采集记录优先
+        if (self.folder / '详情图').is_dir():   # 超长图按规则跳过（2026-11-10），不计入应有张数
+            n_tall = sum(1 for p in sorted((self.folder / '详情图').glob('*.jpg'))[:100] if detail_too_tall(p))
+            expect_detail = max(expect_detail - n_tall, 0)
         rows_ok = (rows_seen == len(self.data) and not d['bad'] and not d['miss'] and not d['extra'])
         # 套装（C 变体）规格在抽屉里建，页面上没有 A/B 的「主色 / 请选择尺码」输入框，读出来恒为空
         # （2026-11-10 羊毛灯芯绒：行 12/12 全对却报 colors,sizes ❌）。C 变体改由逐行比对判定：

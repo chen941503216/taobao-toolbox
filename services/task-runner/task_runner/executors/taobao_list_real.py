@@ -751,6 +751,21 @@ LONG_SPLIT_JS = """
 """
 
 
+# 打开着的图片裁剪浮层（.img-crop-footer 所在的 next-overlay-wrapper）。11-09 一号机 14 品、11-10 二号机
+# 8 品提交被它拦截 30s。11-09 那 14 品全是详情有超长图（=「长图分割」），二号机那 8 品还没核实。
+# 不管是哪种裁剪层都不点确认（素材原样上传、不做二次处理），只报出浮层文字和按钮，停下不提交。
+IMG_CROP_JS = """
+    () => {
+        const f = [...document.querySelectorAll('.img-crop-footer')].find(e => e.offsetParent !== null);
+        if (!f) return null;
+        const w = f.closest('.next-overlay-wrapper') || f.parentElement;
+        const text = (w.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+        const btns = [...w.querySelectorAll('button')].filter(b => b.offsetParent).map(b => (b.textContent || '').trim()).slice(0, 4);
+        return text + (btns.length ? '［按钮：' + btns.join('/') + '］' : '');
+    }
+"""
+
+
 def image_size(path: Path) -> Optional[Tuple[int, int]]:
     """读 JPEG/PNG 文件头取 (宽, 高)，不依赖第三方库；读不出 → None。"""
     import struct
@@ -2131,6 +2146,10 @@ class RealPublisher:
         if split:   # 早点停，别填到提交才发现
             await self.shot('long_split_dialog')
             raise RuntimeError(f'详情有超长图（高/宽>2），平台弹出「长图分割」对话框：{split}，未提交')
+        crop = await page.evaluate(IMG_CROP_JS)
+        if crop:
+            await self.shot('img_crop_dialog')
+            raise RuntimeError(f'选完详情图后弹出图片裁剪浮层（img-crop）：{crop}，未提交（按规则不裁剪素材）')
         await _sleep(4)
         # 8) 验证：弹窗关闭 + 详情模块入图
         closed = await page.evaluate("() => !document.querySelector('[class*=\"select_image\"]')")
@@ -2961,6 +2980,10 @@ class RealPublisher:
             if blocker:
                 await self.shot('long_split_dialog')
                 raise RuntimeError(f'详情有超长图（高/宽>2），平台弹出「长图分割」对话框：{blocker}，未提交')
+            crop = await page.evaluate(IMG_CROP_JS)
+            if crop:
+                await self.shot('img_crop_dialog')
+                raise RuntimeError(f'提交前有图片裁剪浮层（img-crop）挡着提交按钮：{crop}，未提交（按规则不裁剪素材）')
             btn = page.locator("button:has-text('提交宝贝信息')").first
             await btn.scroll_into_view_if_needed()
             await _sleep(0.5)
@@ -2976,7 +2999,15 @@ class RealPublisher:
                 if first_click and 'performing click action' not in str(e):
                     self.submit_clicked = False
                     await self.shot('submit_blocked')
-                    raise RuntimeError(f'提交按钮被遮挡、没点上（未提交）：{str(e).splitlines()[0][:80]}') from e
+                    by = ''
+                    try:
+                        by = await page.evaluate(IMG_CROP_JS) or ''
+                    except Exception:  # noqa: BLE001 —— 诊断信息拿不到不掩盖原错误
+                        pass
+                    m = re.search(r'<div class="([^"]+)">…</div> from .{0,80}?intercepts pointer events', str(e))
+                    who = by or (m.group(1) if m else '')
+                    raise RuntimeError(f'提交按钮被遮挡、没点上（未提交）：{str(e).splitlines()[0][:80]}'
+                                       + (f'；挡住的是 {who}' if who else '')) from e
                 raise
 
             resubmits = 0

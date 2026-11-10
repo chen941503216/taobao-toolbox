@@ -1293,3 +1293,15 @@ def test_scan_products_all_empty_y_says_why(tmp_path):
     (d / '商品信息.json').write_text(json.dumps({'title': 'x', 'attributes': ''}), encoding='utf-8')
     with pytest.raises(RuntimeError, match='1 品因类目属性为空'):
         scan_products(tmp_path, None, {})
+
+
+# ── 2026-11-10 二号机：img-crop 浮层拦提交（8 品）→ 提交前/选完详情图就查，报浮层文字，不点确认 ──
+def test_img_crop_guard_before_submit_and_after_detail():
+    import inspect
+    from task_runner.executors.taobao_list_real import IMG_CROP_JS
+    sub = inspect.getsource(_real_mod.RealPublisher.submit)
+    assert sub.index('IMG_CROP_JS') < sub.index('before_submit_click()')     # 先查浮层，再落「提交中」
+    assert 'IMG_CROP_JS' in inspect.getsource(_real_mod.RealPublisher.fill_detail)
+    assert '.img-crop-footer' in IMG_CROP_JS and 'offsetParent' in IMG_CROP_JS
+    assert '.click()' not in IMG_CROP_JS                                       # 只读：不点裁剪确认（素材原样上传）
+    assert '挡住的是' in sub                                                   # 没点上时报出挡住的元素

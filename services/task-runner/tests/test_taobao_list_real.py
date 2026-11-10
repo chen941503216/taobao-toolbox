@@ -933,11 +933,11 @@ async def test_poll_returns_early_and_times_out(monkeypatch):
 class _SizeTablePage:
     """假尺寸表：rows×cols 个输入，empty 为空格集合；stuck 里的格子打不进值。"""
 
-    def __init__(self, rows=8, cols=8, stuck=(), covered=(), popup_sticky=False):
+    def __init__(self, rows=8, cols=8, stuck=(), covered=(), popup_sticky=False, focus_ok=True, cover_by='SKU智能助手上线!'):
         self.empty = {(r, c) for r in range(rows) for c in range(cols)}
         self.stuck, self.cur, self.typed = set(stuck), None, []
         self.covered, self.popup, self.sticky, self.dismissed = set(covered), bool(covered), popup_sticky, 0
-        self.clicks = []
+        self.clicks, self.focused, self.focus_ok, self.cover_by = [], [], focus_ok, cover_by
         outer = self
 
         class _Mouse:
@@ -970,7 +970,13 @@ class _SizeTablePage:
                 return None
             r, c = min(self.empty)
             cov = self.popup and (r, c) in self.covered
-            return {'ri': r, 'ci': c, 'x': c, 'y': r, 'covered': cov, 'by': 'SKU智能助手上线!' if cov else ''}
+            return {'ri': r, 'ci': c, 'x': c, 'y': r, 'covered': cov, 'by': self.cover_by if cov else ''}
+        if 'activeElement === inp' in js:          # FOCUS_CELL_JS：聚焦盖住的格（不点击）
+            cell = tuple(args[0])
+            self.focused.append(cell)
+            if self.focus_ok:
+                self.cur = cell
+            return self.focus_ok
         if 'reduce((n, tr)' in js:
             return len(self.empty)
         if ".next-error').length" in js:
@@ -1031,15 +1037,43 @@ async def test_size_table_dismisses_guide_popup_then_fills_covered_cells(tmp_pat
 
 
 async def test_size_table_never_clicks_through_a_popup_that_wont_close(tmp_path, monkeypatch):
+    """关不掉的浮层：盖着的格一次都不点；聚焦也失败 → 同格 3 次后停手，提交前报残留。"""
     import task_runner.executors.taobao_list_real as real
 
     async def nap(*_a, **_k):
         return None
     monkeypatch.setattr(real, '_sleep', nap)
-    page = _SizeTablePage(rows=2, cols=3, covered={(1, 1)}, popup_sticky=True)
+    page = _SizeTablePage(rows=2, cols=3, covered={(1, 1)}, popup_sticky=True, focus_ok=False)
     with pytest.raises(RuntimeError, match='尺寸表残留 2 个空格'):
         await _size_sf(tmp_path, page).fill_size_table()
     assert (1, 1) not in page.clicks                          # 盖着的格子一次都没点
+    assert not any(cell == (1, 1) for cell, _ in page.typed)  # 聚焦没成功就不打字
+
+
+async def test_size_table_focus_types_cells_under_preview_float(tmp_path, monkeypatch):
+    """三号机 11-10 蓝色妖姬（Issue #4）：腰围列被「预览效果」浮窗 / next-loading-wrap 盖住、清障无效
+    → 不点击，JS 聚焦后键盘输入，全表填满。"""
+    import task_runner.executors.taobao_list_real as real
+
+    async def nap(*_a, **_k):
+        return None
+    monkeypatch.setattr(real, '_sleep', nap)
+    covered = {(r, 2) for r in range(5)}
+    page = _SizeTablePage(rows=5, cols=3, covered=covered, popup_sticky=True, cover_by='next-loading-wrap')
+    logs = []
+    sf = _size_sf(tmp_path, page)
+    sf._log = lambda *a: logs.append(' '.join(map(str, a)))
+    r = await sf.fill_size_table()
+    assert r['filled'] == 15 and r['blanks_left'] == 0 and r['focus_typed'] == 5
+    assert not covered & set(page.clicks)                     # 盖着的格一次都没点
+    assert ((0, 2), '40') in page.typed and ((4, 2), '60') in page.typed
+    assert any('聚焦输入（不点击）' in m and 'next-loading-wrap' in m for m in logs)
+
+
+def test_focus_cell_js_only_focuses_never_clicks():
+    from task_runner.executors.taobao_list_real import FOCUS_CELL_JS
+    assert '.focus()' in FOCUS_CELL_JS and '.click()' not in FOCUS_CELL_JS
+    assert '商品尺寸表' in FOCUS_CELL_JS and 'inp.value) return false' in FOCUS_CELL_JS
 
 
 # ── 2026-11-10：「宝贝发布异常 / 当前登录账号发生变化」页以前认不出 → 按登录异常停批 ──────

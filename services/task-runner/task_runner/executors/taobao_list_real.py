@@ -682,6 +682,18 @@ async def dismiss_guides(page, log=None) -> int:
     return len(got or [])
 
 
+# 「长图分割」对话框（详情图高/宽>2 时平台弹出，要求分割成多张）。返回提示文字，没有 → None。
+LONG_SPLIT_JS = """
+    () => {
+        const w = [...document.querySelectorAll('.next-overlay-wrapper.opened, .next-dialog, [class*="drawer"]')]
+            .find(e => e.offsetParent !== null && /长图分割/.test(e.innerText || '') && /确认全部分割/.test(e.innerText || ''));
+        if (!w) return null;
+        const m = (w.innerText || '').match(/图片添加失败[^\n]{0,60}/);
+        return m ? m[0] : '长图分割';
+    }
+"""
+
+
 def sniff_image(head: bytes) -> str:
     """按文件头认图片格式：jpeg / png / webp / gif / ''（认不出）。"""
     if head[:3] == b'\xff\xd8\xff':
@@ -2000,6 +2012,11 @@ class RealPublisher:
             await page.keyboard.press('Escape')
             raise RuntimeError('选择器「确定（N）」未出现或未启用')
         self.log(14, f'已确认选择 {confirmed}')
+        await _sleep(1.5)
+        split = await page.evaluate(LONG_SPLIT_JS)
+        if split:   # 早点停，别填到提交才发现
+            await self.shot('long_split_dialog')
+            raise RuntimeError(f'详情有超长图（高/宽>2），平台弹出「长图分割」对话框：{split}，未提交')
         await _sleep(4)
         # 8) 验证：弹窗关闭 + 详情模块入图
         closed = await page.evaluate("() => !document.querySelector('[class*=\"select_image\"]')")
@@ -2809,13 +2826,28 @@ class RealPublisher:
                 return ''
 
             self.log(12, '提交...')
+            # 2026-11-10 风筝：详情有超长图（高/宽>2）时平台弹「长图分割」，盖住提交按钮 30s 点不上
+            blocker = await page.evaluate(LONG_SPLIT_JS)
+            if blocker:
+                await self.shot('long_split_dialog')
+                raise RuntimeError(f'详情有超长图（高/宽>2），平台弹出「长图分割」对话框：{blocker}，未提交')
             btn = page.locator("button:has-text('提交宝贝信息')").first
             await btn.scroll_into_view_if_needed()
             await _sleep(0.5)
+            first_click = not self.submit_clicked
             if not self.submit_clicked and self.before_submit_click is not None:
                 self.before_submit_click()  # 台账「提交中」先落盘再点（进程在点击后被杀也能识别）
             self.submit_clicked = True
-            await btn.click()
+            try:
+                await btn.click()
+            except Exception as e:  # noqa: BLE001
+                # Playwright 只有走到「performing click action」才真点了；之前超时 = 被遮挡/不可点，
+                # 根本没点上（风筝：长图分割层拦了 30s，却被记成「结果不明」）。没点上就不算提交过。
+                if first_click and 'performing click action' not in str(e):
+                    self.submit_clicked = False
+                    await self.shot('submit_blocked')
+                    raise RuntimeError(f'提交按钮被遮挡、没点上（未提交）：{str(e).splitlines()[0][:80]}') from e
+                raise
 
             resubmits = 0
             for i in range(90):

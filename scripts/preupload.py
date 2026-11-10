@@ -38,10 +38,11 @@ for _p in (REPO / 'services' / 'task-runner', REPO / 'services',
            REPO / 'packages' / 'contracts' / 'python'):
     sys.path.insert(0, str(_p))
 
-from task_runner.executors.taobao_list_real import image_code, source_attrs_missing, upload_manifest  # noqa: E402
+from task_runner.executors.taobao_list_real import (  # noqa: E402
+    image_code, source_attrs_missing, upload_manifest, video_skip_reason)
 
 MATERIAL = Path(os.environ.get('MATERIAL_ROOT') or Path.home() / 'Downloads' / '素材412')
-LEDGER = REPO / 'scripts' / 'preupload_ledger.jsonl'
+LEDGER = Path(os.environ.get('PREUPLOAD_LEDGER') or REPO / 'scripts' / 'preupload_ledger.jsonl')  # 没切换的机器指向旧仓库台账
 STAGING = (Path(tempfile.gettempdir()) / 'preupload-staging')
 CDP = 'http://127.0.0.1:19222'
 SUCAI_URL = 'https://myseller.taobao.com/home.htm/sucai-tu/home'
@@ -442,6 +443,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     g.add_argument('--names', nargs='+', help='名称片段（每个须唯一命中素材目录）')
     g.add_argument('--publish-names', action='store_true', help='用 publish_real.py 的 NAMES')
     ap.add_argument('--plan', action='store_true', help='只列要传什么，不开浏览器')
+    ap.add_argument('--no-video', action='store_true', help='只传图，不接着预传主图视频')
     a = ap.parse_args(argv)
     folders = resolve_folders(a.names if a.names else publish_names())
 
@@ -457,6 +459,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             info = {}
         if info and source_attrs_missing(info):
             log(f'{f.name[:30]} 类目属性为空（Y 列），跳过预传')
+        elif info and video_skip_reason(f, info):
+            log(f'{f.name[:30]} {video_skip_reason(f, info)}，跳过预传')
         else:
             keep.append(f)
     folders = keep
@@ -475,8 +479,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             log(f"{p['product'][:30]}（{p['code']}）{kinds} 已在库 {len(p['have'])} 要传 {len(p['todo'])}"
                 f"（{mb:.1f}MB）" + (f" ⚠️ {p['problems']}" if p['problems'] else '')
                 + (f" ⚠️ md5 冲突 {[c['name'] for c in p['conflicts']]}" if p['conflicts'] else ''))
+        if not a.no_video:
+            sys.path.insert(0, str(Path(__file__).parent))
+            import preupload_video
+            log('── 主图视频 ──')
+            preupload_video.main(['--plan', '--names', *[f.name for f in folders]])
         return 0
-    return asyncio.run(run(folders, log))
+    code = asyncio.run(run(folders, log))
+    if code == 0 and not a.no_video:
+        # 2026-11-10：图传完接着预传主图视频（源表「新版视频1」有视频的品）；图片阶段停批（3）就不传视频
+        sys.path.insert(0, str(Path(__file__).parent))
+        import preupload_video
+        log('── 主图视频 ──')
+        code = asyncio.run(preupload_video.run(folders, log))
+    return code
 
 
 if __name__ == '__main__':

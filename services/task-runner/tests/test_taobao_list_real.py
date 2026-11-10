@@ -1107,3 +1107,73 @@ async def test_verify_saved_set_variant_takes_colors_sizes_from_rows(tmp_path):
         out = await sf.verify_saved()
         assert out['checks']['colors'] is want_ok and out['checks']['sizes'] is want_ok, (variant, diff)
     # A/B 读不到色码仍判失败（不放宽）；C 缺一行也判失败
+
+
+# ── 2026-11-10：散类目入矩阵；矩阵键名≠平台叶子名时按探测路径末段匹配 ─────────────────
+def test_match_category_by_picked_path_leaf_and_variant_lookup():
+    from task_runner.executors.taobao_list_real import build_leaf_map, match_category
+    matrix = {'categories': {
+        'T恤': {'cat_id': '50000671', 'picked_path': '女装/女士精品>T恤', 'sku_variant_live': 'A/B'},
+        '吊带背心': {'cat_id': '121412004', 'picked_path': '女装/女士精品>背心吊带', 'sku_variant_live': 'A/B'},
+        '汉服上装': {'kb_leaf': '汉服上装', 'cat_id': '202058815', 'picked_path': '女装/女士精品>汉服>汉服上装',
+                   'sku_variant_live': 'C-创建规格'},
+        '打底衫': {'cat_id': '', 'picked_path': '女装/女士精品>裤子>打底裤'},          # 没 catId 的不认
+    }}
+    hit = match_category({'category_path': '女装/女士精品->背心吊带', 'title': '百搭背心'}, matrix)
+    assert hit['cat_id'] == '121412004'
+    assert match_category({'category_path': '女装/女士精品->裤子->打底裤', 'title': '打底裤'}, matrix) is None
+    lm = build_leaf_map(matrix)
+    assert lm['背心吊带'][0] == 'AB' and lm['汉服上装'][0] == 'C'
+
+
+def test_real_matrix_has_new_leaf_categories():
+    from task_runner.executors.taobao_list_real import build_leaf_map, default_matrix_path
+    m = json.loads(default_matrix_path().read_text(encoding='utf-8'))
+    want = {'风衣': ('50008901', 'AB'), '西装': ('50008897', 'AB'), '马夹': ('50013196', 'AB'),
+            '打底裤': ('50007068', 'AB'), '真丝上装': ('201410704', 'AB'), '卫衣/绒衫': ('50008898', 'AB'),
+            '汉服上装': ('202058815', 'C'), '汉服裤装': ('202059913', 'C'), '腰带/皮带/腰链': ('50009032', 'C'),
+            '围巾/丝巾/披肩': ('50007003', 'C'), '领带': ('121476004', 'C')}
+    lm = build_leaf_map(m)
+    for leaf, (cid, var) in want.items():
+        assert m['categories'][leaf]['cat_id'] == cid and lm[leaf][0] == var, leaf
+
+
+# ── 2026-11-10：抽屉维度标签按数据对齐（汉服裤装默认「裤口+颜色」、尺码没选）─────────────
+class _ChipPage:
+    def __init__(self, chips):
+        self.chips = [dict(t=t, sel=s) for t, s in chips]
+        self.clicks = []
+        outer = self
+
+        class _M:
+            async def click(self, x, y):
+                c = outer.chips[int(x)]
+                outer.clicks.append(c['t'])
+                c['sel'] = not c['sel']
+        self.mouse = _M()
+
+    async def evaluate(self, js, *a):
+        return [dict(t=c['t'], sel=c['sel'], x=i, y=0) for i, c in enumerate(self.chips)]
+
+
+async def test_drawer_align_props(tmp_path, monkeypatch):
+    import task_runner.executors.taobao_list_real as real
+
+    async def nap(*_a, **_k):
+        return None
+    monkeypatch.setattr(real, '_sleep', nap)
+    d = tmp_path / '品'
+    d.mkdir()
+    skus = [{'spec': '颜色:灰;尺码:均码', 'stock': '1', 'code': 'x'}]
+    (d / '商品信息.json').write_text(json.dumps({'product_id': '1', 'skus': skus}), encoding='utf-8')
+    page = _ChipPage([('裤口', True), ('颜色', True), ('尺码', False)])
+    sf = real.SkuFiller(page, d, '', tmp_path, lambda *_: None, variant='C')
+    assert await sf.drawer_align_props() == ['颜色', '尺码']
+    assert page.clicks == ['裤口', '尺码']                        # 先取消多余的，再补选缺的
+    page2 = _ChipPage([('颜色分类', True), ('尺码', True)])           # 套装：已对齐，不点
+    sf2 = real.SkuFiller(page2, d, '', tmp_path, lambda *_: None, variant='C')
+    assert await sf2.drawer_align_props() == ['颜色分类', '尺码'] and page2.clicks == []
+    page3 = _ChipPage([('总长度', True), ('颜色分类', True)])         # 有尺码数据却没有尺码维度 → 不确认创建
+    sf3 = real.SkuFiller(page3, d, '', tmp_path, lambda *_: None, variant='C')
+    with pytest.raises(RuntimeError, match='没有尺码维度'):
+        await sf3.drawer_align_props()

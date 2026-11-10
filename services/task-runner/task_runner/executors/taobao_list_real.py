@@ -867,6 +867,10 @@ def build_leaf_map(matrix: Dict[str, Any]) -> Dict[str, Tuple[str, bool]]:
         leaf = c.get('kb_leaf') or cname
         leaf2var[leaf] = ('C' if str(c.get('sku_variant_live', '')).startswith('C') else 'AB',
                           bool(c.get('brand_required_page')))
+        # 平台叶子名（类目路径末段）也能查到同一个变体（与 match_category 的路径匹配对应）
+        pleaf = str(c.get('picked_path') or '').split('>')[-1].strip()
+        if pleaf and c.get('cat_id'):
+            leaf2var.setdefault(pleaf, leaf2var[leaf])
     return leaf2var
 
 
@@ -876,6 +880,11 @@ def match_category(info: Dict[str, Any], matrix: Dict[str, Any]) -> Optional[Dic
     leaf = str(info.get('category_path') or '').split('->')[-1].strip()
     if leaf in cats:
         return cats[leaf]
+    # 2026-11-10：矩阵键名与平台叶子名不同的（键「吊带背心」、平台叶子「背心吊带」）按探测时记下的
+    # 类目路径末段精确匹配；只认有 catId 的条目
+    for c in cats.values():
+        if c.get('cat_id') and str(c.get('picked_path') or '').split('>')[-1].strip() == leaf:
+            return c
     hay = f"{info.get('category_path', '')}/{info.get('title', '')}"
     for cname, c in cats.items():
         if cname and cname in hay:
@@ -3880,6 +3889,43 @@ class SkuFiller:
         await _sleep(4)
         return True
 
+    async def drawer_align_props(self) -> List[str]:
+        """抽屉「属性 N/M」那排维度标签按数据对齐（2026-11-10 真页探查）：各类目默认选中的维度不同——
+        套装「颜色分类+尺码」、汉服上装「颜色+尺码」、汉服裤装「裤口+颜色」（尺码没选）、腰带「总长度+颜色分类」。
+        多选了没数据的维度 → 确认创建过不去；少选了尺码 → 尺码框根本不出现。
+        规则：只留颜色维度（颜色分类/颜色）和有尺码时的尺码维度（尺码/尺寸）；先取消多余的，再补选缺的
+        （同时最多选 2 个）。没有这排标签的抽屉不动。返回最终选中的维度名。"""
+        page = self.page
+        chips_js = """() => {
+            const d = document.querySelector('.sku-decouple-drawer-container') ||
+                      document.querySelector('.sku-decouple-drawer, [class*="decouple-drawer"]');
+            if (!d) return null;
+            return [...d.querySelectorAll('.multi-sale-props .prop-item')].filter(e => e.offsetParent).map(e => {
+                const r = e.getBoundingClientRect();
+                return {t: (e.textContent || '').trim(), sel: e.classList.contains('selected'),
+                        x: r.x + r.width / 2, y: r.y + r.height / 2};
+            });
+        }"""
+        chips = await page.evaluate(chips_js)
+        if not chips:
+            return []
+        names = [c['t'] for c in chips]
+        color = next((n for n in ('颜色分类', '颜色') if n in names), None)
+        size = next((n for n in ('尺码', '尺寸') if n in names), None) if self.want_sizes else None
+        want = {n for n in (color, size) if n}
+        if self.want_sizes and not size:
+            raise RuntimeError(f'抽屉里没有尺码维度可选（只有 {names}），未确认创建')
+        for phase in ('off', 'on'):
+            for c in await page.evaluate(chips_js) or []:
+                if (phase == 'off' and c['sel'] and c['t'] not in want) or (phase == 'on' and not c['sel'] and c['t'] in want):
+                    await page.mouse.click(c['x'], c['y'])
+                    await _sleep(1.0)
+        final = [c['t'] for c in (await page.evaluate(chips_js) or []) if c['sel']]
+        self.log(2, f'规格维度 {names} → 选中 {final}')
+        if set(final) != want:
+            raise RuntimeError(f'规格维度没对齐：要 {sorted(want)}，现在选中 {final}，未确认创建')
+        return final
+
     async def set_props_drawer(self) -> None:
         page = self.page
         if not await self.open_drawer():
@@ -3887,6 +3933,7 @@ class SkuFiller:
         mode = await self.drawer_mode_standard()
         self.log(2, f'模式: {mode}')
         await _sleep(1)
+        await self.drawer_align_props()
         # 现有维度值（编辑规格场景可能已有部分）
         cur_c = await self.drawer_dim_values('color')
         cur_s = await self.drawer_dim_values('size')

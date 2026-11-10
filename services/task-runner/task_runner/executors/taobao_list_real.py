@@ -688,7 +688,7 @@ LONG_SPLIT_JS = """
         const w = [...document.querySelectorAll('.next-overlay-wrapper.opened, .next-dialog, [class*="drawer"]')]
             .find(e => e.offsetParent !== null && /长图分割/.test(e.innerText || '') && /确认全部分割/.test(e.innerText || ''));
         if (!w) return null;
-        const m = (w.innerText || '').match(/图片添加失败[^\n]{0,60}/);
+        const m = (w.innerText || '').match(/图片添加失败[^\\n]{0,60}/);
         return m ? m[0] : '长图分割';
     }
 """

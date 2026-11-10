@@ -1187,4 +1187,5 @@ def test_submit_stops_on_long_split_and_unclicked_is_not_unknown():
     assert src.index('LONG_SPLIT_JS') < src.index('before_submit_click()')       # 先查对话框，再落「提交中」
     assert "'performing click action' not in str(e)" in src and 'self.submit_clicked = False' in src
     assert '长图分割' in LONG_SPLIT_JS and '确认全部分割' in LONG_SPLIT_JS
+    assert '[^\n]' not in LONG_SPLIT_JS        # 正则里不能是真换行（11-10 继承人/亚瑟：JS 语法错，详情步骤崩）
     assert 'LONG_SPLIT_JS' in inspect.getsource(RealPublisher.fill_detail)      # 选完详情图就查，早停

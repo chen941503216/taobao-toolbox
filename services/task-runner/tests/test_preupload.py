@@ -349,3 +349,21 @@ async def test_collector_dl_sends_browser_ua_and_refuses_webp(tmp_path):
     assert 'Safari' in s.headers['User-Agent'] and 'image/jpeg' in s.headers['Accept']
     s = _Session(_JPEG)
     assert await m.dl(s, 'https://x/a.jpg', out, sem) is True and out.read_bytes()[:3] == b'\xff\xd8\xff'
+
+
+# ── 2026-11-10：collect_detail 被 import 就开跑（无守卫）；源表可用 HLG_XLSX；WebP 不存 ─────
+def _load_collect_detail(name):
+    path = Path(__file__).resolve().parents[3] / 'scripts' / 'collect_detail.py'
+    spec = importlib.util.spec_from_file_location(name, path)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)          # 不应开跑采集（有 __main__ 守卫）
+    return m
+
+
+async def test_collect_detail_import_is_safe_and_refuses_webp(tmp_path):
+    m = _load_collect_detail('collect_detail_t1')
+    assert callable(m.main) and callable(m.dl)
+    sem = asyncio.Semaphore(1)
+    out = tmp_path / '01.jpg'
+    assert await m.dl(_Session(_WEBP), sem, 'https://x/a.jpg', out, m.IMG_HEADERS, 5000) is False and not out.exists()
+    assert await m.dl(_Session(_JPEG), sem, 'https://x/a.jpg', out, m.IMG_HEADERS, 5000) is True

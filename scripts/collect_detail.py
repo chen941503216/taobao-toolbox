@@ -7,10 +7,12 @@
   视频: CC 列 cloud.video.taobao.com 裸链，须带 UA+Referer（实测 490→200）
 
 按资产缺失增量补齐：详情图已存在则不重开装修页；单品根目录支持。
-用法: .venv/bin/python scripts/collect_detail.py [N] [--only 宝贝ID]
+用法: .venv/bin/python scripts/collect_detail.py [N] [--only 宝贝ID[,宝贝ID...]]
   N=前 N 品（默认 5 试跑）；台账 scripts/detail_ledger.jsonl。
+  源表默认 412 品那份；新导出表用 HLG_XLSX=路径 指定（2026-11-10）。
+  前提：Chrome（CDP 19222）里已在 HERLAND 会话打开任一商品的装修页（partEdit）。
 """
-import asyncio, json, re, sys, zipfile
+import asyncio, json, os, re, sys, zipfile
 from pathlib import Path
 from typing import Optional
 from xml.etree import ElementTree as ET
@@ -29,7 +31,7 @@ VIDEO_HEADERS = {"User-Agent": UA, "Referer": "https://sell.publish.tmall.com/"}
 
 def load_groups():
     """hlg 导出表 → {宝贝ID: 首行列dict}（含 I标题/BI竖图/BJ透明图/CC视频）。"""
-    xlsx = Path.home() / "Downloads/hlg_export_4561412_261102155232_1_8364.xlsx"
+    xlsx = Path(os.environ.get("HLG_XLSX") or Path.home() / "Downloads/hlg_export_4561412_261102155232_1_8364.xlsx")
     ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
     z = zipfile.ZipFile(xlsx)
     shared = ["".join(t.text or "" for t in si.findall(".//m:t", ns))
@@ -95,6 +97,10 @@ async def dl(http, sem, url: str, dest: Path, headers, min_bytes: int) -> bool:
             async with http.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=60)) as r:
                 if r.status == 200:
                     b = await r.read()
+                    # 2026-11-10：CDN 曾按 UA 回 WebP（主图 56 品被拒）。图片按文件头核对，WebP/GIF 不存
+                    if min_bytes < 100000 and (b[:4] == b"RIFF" and b[8:12] == b"WEBP" or b[:6] in (b"GIF87a", b"GIF89a")):
+                        print(f"  ⚠ 不是 JPG/PNG，不保存：{dest.parent.name}/{dest.name}", flush=True)
+                        return False
                     if len(b) > min_bytes:
                         dest.write_bytes(b)
                         return True
@@ -140,9 +146,12 @@ async def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     limit = int(args[0]) if args and args[0].isdigit() else 5
     only = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else None
+    only_set = {x.strip() for x in only.split(",") if x.strip()} if only else None
 
     groups = load_groups()
-    todo = [(pid, g) for pid, g in groups.items() if (not only or pid == only)][:limit]
+    todo = [(pid, g) for pid, g in groups.items() if (not only_set or pid in only_set)]
+    if not only_set:
+        todo = todo[:limit]
     print(f"目标 {len(todo)} 品", flush=True)
     if not todo:
         return
@@ -206,4 +215,5 @@ async def main():
             await tab.close()
     print(f"\n计: ok={stats['ok']} fail={stats['fail']} 台账: {LEDGER}")
 
-asyncio.run(main())
+if __name__ == "__main__":   # 2026-11-10：以前没守卫，被 import 就会开跑采集
+    asyncio.run(main())

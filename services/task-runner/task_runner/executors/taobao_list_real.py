@@ -3123,10 +3123,15 @@ class SkuFiller:
         have_detail = len(list((self.folder / '详情图').glob('*.jpg'))) \
             if (self.folder / '详情图').is_dir() else 0
         expect_detail, _ = expected_image_count(self.info, 'detail', have_detail)  # 采集记录优先
+        rows_ok = (rows_seen == len(self.data) and not d['bad'] and not d['miss'] and not d['extra'])
+        # 套装（C 变体）规格在抽屉里建，页面上没有 A/B 的「主色 / 请选择尺码」输入框，读出来恒为空
+        # （2026-11-10 羊毛灯芯绒：行 12/12 全对却报 colors,sizes ❌）。C 变体改由逐行比对判定：
+        # 每个（色,码）都在、没有多余行 ⇔ 色、码集合与信息表一致。
+        from_rows = self.variant == 'C' and not colors and not sizes
         checks = {
-            'colors': set(colors) == set(self.want_colors),
-            'sizes': set(sizes) == set(self.want_sizes),
-            'rows': (rows_seen == len(self.data) and not d['bad'] and not d['miss'] and not d['extra']),
+            'colors': rows_ok if from_rows else set(colors) == set(self.want_colors),
+            'sizes': rows_ok if from_rows else set(sizes) == set(self.want_sizes),
+            'rows': rows_ok,
             'detail': r['detail'] >= (expect_detail or 1),
             'long_img': bool(r['longimg']),
         }
@@ -3136,6 +3141,7 @@ class SkuFiller:
             checks['stock_mode'] = bool(sm) and stock_mode in str(sm.get('value') or '')
         ok = all(checks.values())
         out = {'ok': ok, 'checks': checks, 'colors': colors, 'sizes': sizes, 'rows': rows_seen,
+               'colors_sizes_from': 'rows' if from_rows else 'inputs',
                'rows_mounted': r['rows'], 'want_rows': len(self.data), 'rows_bad': d['bad'][:5], 'rows_miss': d['miss'][:5],
                'rows_extra': d['extra'][:5], 'detail_imgs': r['detail'],
                'detail_expect': expect_detail, 'long_img': r['longimg'],

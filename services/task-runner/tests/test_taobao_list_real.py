@@ -1075,3 +1075,35 @@ def test_set_drawer_size_loop_targets_empty_slot_and_never_backspaces():
     assert 'icon-add' in loop                              # 没有空框就加行
     assert '尺码不全' in src                               # 确认创建前核对尺码齐不齐
 
+
+
+# ── 2026-11-10：套装回读色/码恒为 0（页面没有 A/B 的主色/尺码输入框）→ 按逐行比对判定 ─────
+async def test_verify_saved_set_variant_takes_colors_sizes_from_rows(tmp_path):
+    from task_runner.executors.taobao_list_real import SkuFiller
+    d = tmp_path / '品'
+    d.mkdir()
+    skus = [{'spec': f'颜色分类:{c};尺码:{s}', 'stock': '1', 'code': 'x'} for c in ('上衣', '裤子') for s in ('S', 'M')]
+    (d / '商品信息.json').write_text(json.dumps({'product_id': '1', 'skus': skus}), encoding='utf-8')
+
+    class _P:
+        async def evaluate(self, js, *a):
+            return {'rows': 4, 'detail': 3, 'longimg': True, 'sku_img_entries': 0, 'sku_img_filled': 0}
+
+    async def nothing(*a, **k):
+        return None
+
+    async def no_vals(*a, **k):
+        return []
+
+    for variant, diff, want_ok in (('C', {'ok': 4, 'bad': [], 'miss': [], 'extra': []}, True),
+                                   ('C', {'ok': 3, 'bad': [], 'miss': [('裤子', 'M')], 'extra': []}, False),
+                                   ('AB', {'ok': 4, 'bad': [], 'miss': [], 'extra': []}, False)):
+        sf = SkuFiller(_P(), d, '9', tmp_path, lambda *_: None, variant=variant)
+        sf.open_edit, sf.vals = nothing, no_vals
+
+        async def va(sf=sf, diff=diff):
+            sf.last_table_diff = diff
+        sf.verify_all = va
+        out = await sf.verify_saved()
+        assert out['checks']['colors'] is want_ok and out['checks']['sizes'] is want_ok, (variant, diff)
+    # A/B 读不到色码仍判失败（不放宽）；C 缺一行也判失败

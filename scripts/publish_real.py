@@ -20,7 +20,7 @@ for _p in (REPO / 'services' / 'task-runner', REPO / 'services',
 from playwright.async_api import async_playwright
 from task_runner.executors.taobao_list_real import (  # noqa: E402
     EDIT_URL, LEDGER_UNRESOLVED, timing_summary, AttentionRequired, RealPublisher, SkuFiller, SubmitOutcomeUnknown,
-    build_leaf_map, guard_page, match_category, parse_region)
+    SKIP_NO_ATTRS, build_leaf_map, guard_page, match_category, parse_region, source_attrs_missing)
 
 MATERIAL = Path(os.environ.get('MATERIAL_ROOT') or Path.home() / 'Downloads' / '素材412')
 MATRIX = json.loads((REPO / 'scripts' / 'category_matrix.json').read_text(encoding='utf-8'))
@@ -122,6 +122,16 @@ async def main():
                     f'跳过——先对账：pipeline.py reconcile <名称> <item_id|absent> ═══')
                 results[name] = 'UNKNOWN(需对账)'
                 continue
+            if not prior:
+                try:
+                    _info = json.loads((folder / '商品信息.json').read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    _info = {}
+                if _info and source_attrs_missing(_info):
+                    # 11-10 用户定：Y 列（类目属性）为空的新品先跳过，不猜着填必填属性；不记台账（不算失败）
+                    log(f'\n═══ [{i}/{len(folders)}] {name} {SKIP_NO_ATTRS} ═══')
+                    results[name] = 'SKIP(类目属性空)'
+                    continue
             mode = '编辑补齐' if prior else '真发'
             log(f'\n═══ {mode} [{i}/{len(folders)}] {name} ═══')
             # started：每品开始的墙钟时间（提速阶段 0：和上一品结束时间相减 = 品间空档）

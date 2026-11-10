@@ -422,6 +422,55 @@ def make_note(source: str, field: str, value: str, detail: str = '') -> Dict[str
     return {'source': source, 'field': field, 'value': str(value), 'detail': detail}
 
 
+_W_PART = re.compile(r'\s*(.+?)\s*(\d+(?:\.\d+)?)\s*%')
+
+
+def material_from_w(raw: Any) -> str:
+    """W 列材质「莱赛尔纤维(莱赛尔)38.1% 聚酯纤维26.9%」→ Y 列写法「莱赛尔纤维(莱赛尔) 38.1、聚酯纤维 26.9」。
+    每段都得是「名称+百分比」，有一段解析不了就返回 ''（不猜）。"""
+    text = str(raw or '').strip()
+    if not text:
+        return ''
+    parts = re.findall(r'.+?\d+(?:\.\d+)?\s*%', text)
+    if not parts or ''.join(parts).replace(' ', '') != text.replace(' ', ''):
+        return ''
+    out = []
+    for part in parts:
+        m = _W_PART.fullmatch(part)
+        if not m or not m.group(1).strip():
+            return ''
+        out.append(f'{m.group(1).strip()} {m.group(2)}')
+    return '、'.join(out)
+
+
+def title_option(options: List[str], title: str) -> str:
+    """候选项里和标题对得上的那个（「弯刀裤」↔ 标题含「弯刀」）；先比全称，再比去掉末尾「裤/型/款/风/式」的
+    词根（至少 2 字）。对不上返回 ''。页面里 pick_first_option 的 JS 用同一规则。"""
+    t = re.sub(r'\s+', '', title or '')
+    if not t:
+        return ''
+    for o in options:
+        if len(o) >= 2 and o in t:
+            return o
+    for o in options:
+        core = re.sub(r'(裤|型|款|风|式)$', '', o)
+        if len(core) >= 2 and core in t:
+            return o
+    return ''
+
+
+SKIP_NO_ATTRS = '类目属性为空（信息表 Y 列），跳过：不靠猜填必填属性（用户 11-10 定）'
+
+
+def source_attrs_missing(info: Dict[str, Any]) -> bool:
+    """信息表 Y 列（类目属性）一项有值的都没有 → True。2026-11-10 三号机近期新品导出表 Y 列为空
+    （新品属性还没同步到导出工具），用户定：这种品先跳过，不按标题/第一个选项猜着填必填属性。"""
+    for part in str(info.get('attributes') or '').split('，'):
+        if '：' in part and part.split('：', 1)[1].strip():
+            return False
+    return True
+
+
 def parse_attrs(info: Dict[str, Any], notes: Optional[List[Dict[str, str]]] = None) -> Dict[str, str]:
     """信息表 attributes → {字段: 值}。只收有值的项；不再注入任何默认值（A.6）。"""
     pairs: Dict[str, str] = {}
@@ -431,6 +480,14 @@ def parse_attrs(info: Dict[str, Any], notes: Optional[List[Dict[str, str]]] = No
             k, v = k.strip(), v.strip()
             if k and v:
                 pairs[k] = v
+    # 2026-11-10 三号机：新品任务表 Y 列（类目属性）全空，材质只在 W 列（material，
+    # 「聚酯纤维26.9% 桑蚕丝3.8%」写法）。Y 列没有材质成分 → 用 W 列，转成 Y 列写法。
+    if not pairs.get('材质成分'):
+        w = material_from_w(info.get('material'))
+        if w:
+            pairs['材质成分'] = w
+            if notes is not None:
+                notes.append(make_note('源数据', '材质成分', w, '类目属性（Y 列）无材质成分，取信息表「材质」列（W 列）'))
     # 面料空 → 从材质成分首个成分推导（如"醋酸纤维 90、聚酯纤维 10"→醋酸纤维），登记「推导」
     if not pairs.get('面料') and pairs.get('材质成分'):
         first = re.split(r'[、,，]', pairs['材质成分'])[0]
@@ -1002,6 +1059,9 @@ def scan_products(material_root: Path, products: Optional[List[str]],
         except (OSError, ValueError) as exc:
             skipped.append({'folder': d.name, 'reason': f'商品信息.json 不可读: {exc}'})
             continue
+        if source_attrs_missing(info):
+            skipped.append({'folder': d.name, 'reason': SKIP_NO_ATTRS})
+            continue
         cat = match_category(info, matrix)
         leaf = str(info.get('category_path') or '').split('->')[-1].strip()
         variant, brand_required = leaf_map.get(
@@ -1014,8 +1074,10 @@ def scan_products(material_root: Path, products: Optional[List[str]],
             'sku_count': len(info.get('skus') or []), 'img34_count': len(img34),
         })
     if not out:
+        no_attrs = sum(1 for x in skipped if x['reason'] == SKIP_NO_ATTRS)
         raise RuntimeError(f'素材根目录下没有可用商品（需含 商品信息.json 的文件夹）: {material_root}'
-                           + (f'；过滤条件 {products} 无命中' if products else ''))
+                           + (f'；过滤条件 {products} 无命中' if products else '')
+                           + (f'；{no_attrs} 品因类目属性为空（Y 列）跳过' if no_attrs else ''))
     return {'material_root': str(material_root), 'products': out, 'skipped': skipped}
 
 
@@ -1049,6 +1111,7 @@ class RealPublisher:
         self.before_submit_click: Optional[Callable[[], None]] = None
         self.timings: List[Dict[str, Any]] = []   # 分步计时（instrument_timings 写入）
         self.submit_clicked = False
+        self.last_pick_by_title = False   # pick_first_option 这次是否按标题关键词选中
 
     def log(self, step: int, msg: str) -> None:
         self._log(f'[{step}] {msg}')
@@ -2623,15 +2686,18 @@ class RealPublisher:
         等占位项）。返回选中的文字，没选上返回 ''。"""
         page = self.page
         pos = await page.evaluate(FIND_CTRL, label_keys(key))
-        if not pos or pos['kind'] != 'sel':
+        # kind='inp' 也可能是可输入下拉（next-select-auto-complete，休闲裤「裤型/腰型」，
+        # 2026-11-10 三号机木瓜）：点进输入框就弹候选；普通文本框点了不弹，下面拿不到选项返回 ''
+        if not pos:
             return ''
+        title = str(self.info.get('title') or '')
         try:
             await page.keyboard.press('Escape')
             await _sleep(0.3)
             await page.mouse.click(pos['x'], pos['y'])
             await _sleep(1.2)
             got = await page.evaluate("""
-                () => {
+                (title) => {
                     const els = [...document.querySelectorAll('.next-overlay-wrapper.opened, .next-select-popup-wrap')]
                         .filter(e => e.getBoundingClientRect().height > 30 && e.offsetParent !== null);
                     if (!els.length) return '';
@@ -2642,13 +2708,24 @@ class RealPublisher:
                         k.children.length === 0 && k.offsetParent && k.tagName !== 'INPUT' &&
                         (k.textContent || '').trim() && !ph.test((k.textContent || '').trim()));
                     if (!leaves.length) return '';
-                    leaves[0].click();
-                    return (leaves[0].textContent || '').trim().slice(0, 30);
+                    // 先找和标题对得上的（与 Python title_option 同规则），对不上才取第一个
+                    const t = (title || '').replace(/\\s+/g, '');
+                    const txt = k => (k.textContent || '').trim();
+                    let pick = t ? leaves.find(k => txt(k).length >= 2 && t.includes(txt(k))) : null;
+                    if (!pick && t) pick = leaves.find(k => { const c = txt(k).replace(/(裤|型|款|风|式)$/, '');
+                                                            return c.length >= 2 && t.includes(c); });
+                    const hit = !!pick;
+                    pick = pick || leaves[0];
+                    pick.click();
+                    return (hit ? 'T:' : 'F:') + txt(pick).slice(0, 30);
                 }
-            """)
+            """, title)
             await page.keyboard.press('Escape')
             await _sleep(0.5)
-            return got or ''
+            if not got:
+                return ''
+            self.last_pick_by_title = got.startswith('T:')
+            return got[2:]
         except Exception:
             await page.keyboard.press('Escape')
             return ''
@@ -2836,10 +2913,12 @@ class RealPublisher:
             if want:
                 r = await self.fill_attr(key, want)
             if r is not True and r != 'multi':
+                self.last_pick_by_title = False
                 picked = await self.pick_first_option(key)
                 if picked:
-                    why = (f'信息表值「{want}」页面无此选项，选第一个真实选项' if want
-                           else '必填但信息表为空，选第一个真实选项')
+                    how = '按标题关键词选' if self.last_pick_by_title else '选第一个真实选项'
+                    why = (f'信息表值「{want}」页面无此选项，{how}' if want
+                           else f'必填但信息表为空，{how}')
                     self.note('默认规则', key, picked, why)
             await _sleep(0.3)
 
@@ -5154,6 +5233,7 @@ async def run_real_pipeline(executor: Executor, ctx: RunContext) -> Dict[str, An
 
 __all__ = [
     'RealPublisher', 'SkuFiller', 'run_real_pipeline', 'scan_products', 'parse_attrs', 'parse_skus',
+    'source_attrs_missing', 'SKIP_NO_ATTRS',
     'match_category', 'inject_required_defaults', 'build_leaf_map', 'default_matrix_path',
     'prune_volatile_checkpoints', 'ensure_browser', 'close_browser', 'truncate_width',
     'ledger_path', 'ledger_key', 'ledger_load', 'ledger_append', 'ledger_seed_plan',

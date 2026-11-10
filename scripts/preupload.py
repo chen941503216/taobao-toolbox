@@ -38,7 +38,7 @@ for _p in (REPO / 'services' / 'task-runner', REPO / 'services',
            REPO / 'packages' / 'contracts' / 'python'):
     sys.path.insert(0, str(_p))
 
-from task_runner.executors.taobao_list_real import image_code, upload_manifest  # noqa: E402
+from task_runner.executors.taobao_list_real import image_code, source_attrs_missing, upload_manifest  # noqa: E402
 
 MATERIAL = Path(os.environ.get('MATERIAL_ROOT') or Path.home() / 'Downloads' / '素材412')
 LEDGER = REPO / 'scripts' / 'preupload_ledger.jsonl'
@@ -447,6 +447,22 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     def log(msg: str):
         print(msg, flush=True)
+
+    # 11-10 用户定：Y 列（类目属性）为空的新品不发，图也不预传（publish_real 同样跳过）
+    keep = []
+    for f in folders:
+        try:
+            info = json.loads((f / '商品信息.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            info = {}
+        if info and source_attrs_missing(info):
+            log(f'{f.name[:30]} 类目属性为空（Y 列），跳过预传')
+        else:
+            keep.append(f)
+    folders = keep
+    if not folders:
+        log('没有要预传的品')
+        return 0
 
     if a.plan:
         done = load_ledger()

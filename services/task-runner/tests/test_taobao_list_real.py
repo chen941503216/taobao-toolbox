@@ -1222,3 +1222,74 @@ def test_fill_detail_skips_tall_keeps_numbering():
     assert 'detail_too_tall' in src and 'for j, src in keep:' in src and "image_name(self.info, 'detail', j)" in src
     assert "self.note('默认规则', '详情图'" in src
     assert 'detail_too_tall' in inspect.getsource(SkuFiller.verify_saved)      # 回读应有张数扣掉超长图
+
+
+# ── 2026-11-10 三号机木瓜：Y 列空 → 材质取 W 列；可输入下拉按标题关键词选 ──
+from task_runner.executors.taobao_list_real import material_from_w, title_option  # noqa: E402
+
+
+def test_material_from_w_converts_to_y_format():
+    assert material_from_w('苎麻100.0%') == '苎麻 100.0'
+    assert material_from_w('聚酰胺纤维(锦纶)47% 羊毛33% 改性聚丙烯腈纤维(改性腈纶)20%') == \
+        '聚酰胺纤维(锦纶) 47、羊毛 33、改性聚丙烯腈纤维(改性腈纶) 20'
+    assert material_from_w('') == '' and material_from_w(None) == ''
+    assert material_from_w('聚酯纤维 其他') == ''            # 没百分比：不猜
+    assert material_from_w('棉60% 其他材质') == ''           # 有一段解析不了：整条不用
+
+
+def test_parse_attrs_uses_w_material_when_y_empty():
+    notes = []
+    a = parse_attrs({'attributes': '', 'material': '聚酯纤维60% 棉40%'}, notes)
+    assert a['材质成分'] == '聚酯纤维 60、棉 40'
+    assert a['面料'] == '聚酯纤维'                           # 面料照旧从材质成分第一项推导
+    assert [(n['source'], n['field']) for n in notes] == [('源数据', '材质成分'), ('推导', '面料')]
+
+
+def test_parse_attrs_prefers_y_material_over_w():
+    a = parse_attrs({'attributes': '材质成分：苎麻 100.0', 'material': '棉100%'})
+    assert a['材质成分'] == '苎麻 100.0'
+
+
+def test_title_option_matches_title_keyword():
+    opts = ['伞兵裤', '低档垮裤', '弯刀裤', '阔腿裤', '直筒裤']
+    assert title_option(opts, 'HERLAND崔婶儿【木瓜】松弛高级感休闲裤女秋冬宽松百搭弯刀长裤') == '弯刀裤'
+    assert title_option(['中低腰', '高腰'], '高腰阔腿裤') == '高腰'
+    assert title_option(opts, '松弛休闲长裤') == ''          # 对不上：调用方退回第一个
+
+
+def test_pick_first_option_js_mirrors_title_option():
+    import inspect
+    src = inspect.getsource(_real_mod.RealPublisher.pick_first_option)
+    assert "kind'] != 'sel'" not in src                     # 可输入下拉（kind=inp）也要能选
+    assert '(裤|型|款|风|式)$' in src and "evaluate" in src
+
+
+# ── 2026-11-10 用户定：Y 列（类目属性）为空的新品跳过 ──
+from task_runner.executors.taobao_list_real import SKIP_NO_ATTRS, scan_products, source_attrs_missing  # noqa: E402
+
+
+def test_source_attrs_missing():
+    assert source_attrs_missing({'attributes': ''})
+    assert source_attrs_missing({})
+    assert source_attrs_missing({'attributes': '风格：，面料：'})          # 只有键没有值也算空
+    assert not source_attrs_missing({'attributes': '风格：休闲，面料：'})
+    assert source_attrs_missing({'attributes': '', 'material': '棉100%'})  # W 列有材质也不算有类目属性
+
+
+def test_scan_products_skips_empty_y(tmp_path):
+    for name, attrs in (('HERLAND【有属性】休闲裤', '风格：休闲'), ('HERLAND【新品】休闲裤', '')):
+        d = tmp_path / name
+        (d / '3:4主图').mkdir(parents=True)
+        (d / '商品信息.json').write_text(json.dumps(
+            {'title': name, 'attributes': attrs, 'category_path': '女装->休闲裤'}, ensure_ascii=False), encoding='utf-8')
+    r = scan_products(tmp_path, None, {})
+    assert [p['name'] for p in r['products']] == ['HERLAND【有属性】休闲裤']
+    assert r['skipped'] == [{'folder': 'HERLAND【新品】休闲裤', 'reason': SKIP_NO_ATTRS}]
+
+
+def test_scan_products_all_empty_y_says_why(tmp_path):
+    d = tmp_path / 'HERLAND【新品】休闲裤'
+    d.mkdir()
+    (d / '商品信息.json').write_text(json.dumps({'title': 'x', 'attributes': ''}), encoding='utf-8')
+    with pytest.raises(RuntimeError, match='1 品因类目属性为空'):
+        scan_products(tmp_path, None, {})

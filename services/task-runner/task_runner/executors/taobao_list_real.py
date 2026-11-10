@@ -462,6 +462,13 @@ def title_option(options: List[str], title: str) -> str:
 SKIP_NO_ATTRS = '类目属性为空（信息表 Y 列），跳过：不靠猜填必填属性（用户 11-10 定）'
 
 
+def video_skip_reason(folder: Path, info: Dict[str, Any]) -> str:
+    """源表有主图视频但缺文件/不合规 → 跳过原因（整个链接不发，用户 11-10 定）；可发返回 ''。"""
+    from task_runner.executors.taobao_video import SKIP_VIDEO_BLOCKED, video_status
+    st, why = video_status(folder, info)
+    return SKIP_VIDEO_BLOCKED.format(why=why) if st == 'blocked' else ''
+
+
 def source_attrs_missing(info: Dict[str, Any]) -> bool:
     """信息表 Y 列（类目属性）一项有值的都没有 → True。2026-11-10 三号机近期新品导出表 Y 列为空
     （新品属性还没同步到导出工具），用户定：这种品先跳过，不按标题/第一个选项猜着填必填属性。"""
@@ -883,7 +890,9 @@ def exact_title_card(frame, stem: str):
 # 预传的图在子文件夹「自动上架」，选择器默认「全部图片」网格只显示根目录——必须按名字搜。
 
 def preupload_ledger_path() -> Path:
-    return Path(__file__).resolve().parents[4] / 'scripts' / 'preupload_ledger.jsonl'
+    import os
+    env = os.environ.get('PREUPLOAD_LEDGER')   # 没切换的机器指向旧仓库台账（同 preupload.py）
+    return Path(env) if env else Path(__file__).resolve().parents[4] / 'scripts' / 'preupload_ledger.jsonl'
 
 
 def preuploaded_names(path: Optional[Path] = None) -> set:
@@ -1076,6 +1085,10 @@ def scan_products(material_root: Path, products: Optional[List[str]],
             continue
         if source_attrs_missing(info):
             skipped.append({'folder': d.name, 'reason': SKIP_NO_ATTRS})
+            continue
+        v_skip = video_skip_reason(d, info)
+        if v_skip:
+            skipped.append({'folder': d.name, 'reason': v_skip})
             continue
         cat = match_category(info, matrix)
         leaf = str(info.get('category_path') or '').split('->')[-1].strip()
@@ -1825,6 +1838,22 @@ class RealPublisher:
         self.log(6, '3:4→1:1 裁剪已触发（无确认弹层）')
 
     # ═════════ 导购标题（label 遍历 + 打字；30 字符上限）═════════
+    async def fill_video(self) -> Dict[str, Any]:
+        """主图视频（2026-11-10 用户定，规则见 taobao_video 模块头）：源表「新版视频1」有视频才填，
+        块里已有视频不动；库里按名字点取，没有就现场上传。填不上抛错（不带视频发 = 违背一一对应）。"""
+        from task_runner.executors import taobao_video as tv
+        try:
+            r = await tv.fill_video(self.page, self.folder, self.info, self.out / 'video_staging',
+                                    lambda m: self.log(6, m))
+        except Exception:
+            await self.shot('video_fail')
+            raise
+        k = r.get('kind')
+        if k is not None and not k.get('ok'):
+            kind = str((self.info.get('video') or {}).get('kind') or '')
+            self.note('源数据', '商品视频类型', kind, f"没设成「{kind}」（页面现为「{k.get('now') or '?'}」），人工检查时改")
+        return r
+
     async def fill_guide_title(self) -> None:
         guide = truncate_width(str(self.info.get('guide_title') or ''), 30)
         if not guide:
@@ -3340,6 +3369,12 @@ class SkuFiller:
             'detail': r['detail'] >= (expect_detail or 1),
             'long_img': bool(r['longimg']),
         }
+        # 主图视频（2026-11-10）：源表有视频 → 保存后块里必须至少 1 个
+        from task_runner.executors import taobao_video as tv
+        v_state = None
+        if tv.video_status(self.folder, self.info)[0] == 'ok':
+            v_state = await tv.block_state(page)
+            checks['video'] = bool(v_state and v_state['filled'] >= 1)
         sm = None
         if stock_mode:
             sm = await read_stock_mode(page)
@@ -3351,12 +3386,14 @@ class SkuFiller:
                'rows_extra': d['extra'][:5], 'detail_imgs': r['detail'],
                'detail_expect': expect_detail, 'long_img': r['longimg'],
                'stock_mode': (sm or {}).get('value') if stock_mode else None,
-               'sku_img_entries': r['sku_img_entries'], 'sku_img_filled': r['sku_img_filled']}
+               'sku_img_entries': r['sku_img_entries'], 'sku_img_filled': r['sku_img_filled'],
+               'video_filled': (v_state or {}).get('filled')}
         failed = [k for k, v in checks.items() if not v]
         self.log(7, f"回读验证 {'✅' if ok else '❌ ' + ','.join(failed)}: 色{len(colors)} 码{len(sizes)} "
                     f"行{rows_seen}/{len(self.data)}(错{len(d['bad'])} 缺{len(d['miss'])} 多{len(d['extra'])}) "
                     f"详情{r['detail']}/{expect_detail}图 长图{'有' if r['longimg'] else '无'}"
-                    + (f" 扣减={out['stock_mode']}" if stock_mode else ''))
+                    + (f" 扣减={out['stock_mode']}" if stock_mode else '')
+                    + (f" 视频{v_state['filled'] if v_state else '?'}个" if 'video' in checks else ''))
         return out
 
     async def open_edit(self) -> None:
@@ -4872,7 +4909,7 @@ instrument_timings(RealPublisher, [
     'open_publish_by_catid', 'upload_images_34', 'upload_images_11', 'upload_vertical',
     'fill_images_11', 'fill_long_image', 'fill_title', 'fill_guide_title', 'fill_attributes',
     'fill_brand', 'fill_price_stock', 'fill_logistics', 'set_warehouse', 'fill_detail',
-    'fill_stock_mode', 'fix_required_fields', 'submit', '_upload_card_images'])
+    'fill_stock_mode', 'fix_required_fields', 'submit', '_upload_card_images', 'fill_video'])
 instrument_timings(SkuFiller, [
     'run', 'open_edit', 'set_props_drawer', 'fill_rows', 'fill_sku_parameters', 'fill_size_table',
     'fill_sku_images', 'presubmit_dialogs', 'submit', 'verify_saved', 'verify_all'])
@@ -5134,12 +5171,14 @@ async def run_real_pipeline(executor: Executor, ctx: RunContext) -> Dict[str, An
                 async def _fill(cc: RunContext) -> Dict[str, Any]:
                     await pub.fill_title()
                     await pub.fill_images_11()
+                    r_video = await pub.fill_video()
                     await pub.fill_guide_title()
                     r = await pub.fill_attributes()
                     r['price_stock'] = await pub.fill_price_stock()
                     r['logistics'] = await pub.fill_logistics()
                     await pub.set_warehouse()
                     r['detail'] = await pub.fill_detail()
+                    r['video'] = r_video
                     r['notes'] = list(pub.notes)  # 非信息表来的值（推导/默认规则），检查页必看
                     return r
 
@@ -5264,7 +5303,7 @@ async def run_real_pipeline(executor: Executor, ctx: RunContext) -> Dict[str, An
 
 __all__ = [
     'RealPublisher', 'SkuFiller', 'run_real_pipeline', 'scan_products', 'parse_attrs', 'parse_skus',
-    'source_attrs_missing', 'SKIP_NO_ATTRS',
+    'source_attrs_missing', 'SKIP_NO_ATTRS', 'video_skip_reason',
     'match_category', 'inject_required_defaults', 'build_leaf_map', 'default_matrix_path',
     'prune_volatile_checkpoints', 'ensure_browser', 'close_browser', 'truncate_width',
     'ledger_path', 'ledger_key', 'ledger_load', 'ledger_append', 'ledger_seed_plan',

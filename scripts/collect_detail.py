@@ -1,10 +1,10 @@
-"""素材补采三合一（详情图 + 竖图/透明图 + 视频）→ 素材412/<品>/。
+"""素材补采（详情图 + 竖图/透明图）→ 素材412/<品>/。
 
 链路（只读 + CDN 直下，不碰任何编辑控件）：
   详情图: partEdit 装修页 #sell-field-descRepublicOfSell img（DOM 序=详情序）
           → 剔 .svg/tfs → 去缩略后缀 → 裸链直下（750px 全尺寸 JPEG）
   竖图/透明图: hlg 导出表 BI/BJ 列裸链直下（800×1200 全尺寸）
-  视频: CC 列 cloud.video.taobao.com 裸链，须带 UA+Referer（实测 490→200）
+  视频: 2026-11-10 起不在这里下，改用 scripts/collect_video.py（按宝贝ID一一对应 + 合规检查）
 
 按资产缺失增量补齐：详情图已存在则不重开装修页；单品根目录支持。
 用法: .venv/bin/python scripts/collect_detail.py [N] [--only 宝贝ID[,宝贝ID...]]
@@ -77,10 +77,30 @@ def record(rec):
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-def find_material_folder(title: str) -> Path:
-    """按标题前 20 字匹配既有素材目录（batch_hlg 同规则）；无则按标题建目录。"""
+def find_material_folder(title: str, pid: str = "") -> Path:
+    """先按宝贝ID（商品信息.json 的 product_id）找素材目录；没有再按标题前 20 字找，仍无则按标题建目录。
+
+    2026-11-10：只按标题前 20 字会认错——【老肩巨猾】长裙/背心前 20 字相同，长裙的详情图/竖图/
+    透明图/视频/导购标题全写进了背心目录。按标题回退时，跳过已登记成别的宝贝ID的目录。"""
+    if pid:
+        for d in sorted(MATERIAL.iterdir()):
+            f = d / "商品信息.json"
+            if d.is_dir() and f.is_file():
+                try:
+                    if str(json.loads(f.read_text(encoding="utf-8")).get("product_id") or "") == pid:
+                        return d
+                except ValueError:
+                    pass
     t = title.replace(" ", "")
     for d in sorted(MATERIAL.iterdir()):
+        f = d / "商品信息.json"
+        if pid and f.is_file():
+            try:
+                other = str(json.loads(f.read_text(encoding="utf-8")).get("product_id") or "")
+            except ValueError:
+                other = ""
+            if other and other != pid:
+                continue
         if d.is_dir() and t[:20] in d.name.replace(" ", ""):
             return d
     safe = re.sub(r'[\\/:*?"<>|]', '', title)[:40]
@@ -172,19 +192,18 @@ async def main():
                 title = str(g.get("I") or pid).replace(" ", "")
                 print(f"\n[{i+1}/{len(todo)}] {pid} {title[:28]}", flush=True)
                 try:
-                    folder = find_material_folder(title)
+                    folder = find_material_folder(title, pid)
                     # ① 详情图（装修页，重资产）——只在缺时访问
                     need_page = not (folder / "详情图").is_dir() or not any((folder / "详情图").iterdir())
                     if need_page:
                         await tab.goto(EDIT.format(pid=pid), wait_until="domcontentloaded", timeout=30000)
                         await asyncio.sleep(8)
                     n_detail = await fetch_details(http, sem, tab, pid, folder)
-                    # ② 竖图/透明图/视频（xlsx 裸链，缺啥补啥）
+                    # ② 竖图/透明图（xlsx 裸链，缺啥补啥；视频见 collect_video.py）
                     assets = {}
                     for col, name, headers, min_b in (
                         ("BI", "竖图.jpg", IMG_HEADERS, 5000),
                         ("BJ", "透明图.png", IMG_HEADERS, 5000),
-                        ("CC", "视频.mp4", VIDEO_HEADERS, 100000),
                     ):
                         url = str(g.get(col) or "").split(",")[0].strip()
                         if url and await dl(http, sem, url, folder / name, headers, min_b):

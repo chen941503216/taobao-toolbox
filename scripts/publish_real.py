@@ -20,11 +20,12 @@ for _p in (REPO / 'services' / 'task-runner', REPO / 'services',
 from playwright.async_api import async_playwright
 from task_runner.executors.taobao_list_real import (  # noqa: E402
     EDIT_URL, LEDGER_UNRESOLVED, timing_summary, AttentionRequired, RealPublisher, SkuFiller, SubmitOutcomeUnknown,
-    SKIP_NO_ATTRS, build_leaf_map, guard_page, match_category, parse_region, source_attrs_missing)
+    SKIP_NO_ATTRS, build_leaf_map, guard_page, match_category, parse_region, source_attrs_missing,
+    video_skip_reason)
 
 MATERIAL = Path(os.environ.get('MATERIAL_ROOT') or Path.home() / 'Downloads' / '素材412')
 MATRIX = json.loads((REPO / 'scripts' / 'category_matrix.json').read_text(encoding='utf-8'))
-LEDGER = REPO / 'scripts' / 'publish_ledger.jsonl'
+LEDGER = Path(os.environ.get('PUBLISH_LEDGER') or REPO / 'scripts' / 'publish_ledger.jsonl')  # 没切换的机器指向旧仓库台账
 CDP = 'http://127.0.0.1:19222'
 REGION = parse_region(os.environ.get('SHIP_REGION'))  # 发货地设置项（A.6），不设=默认 浙江/湖州，必回读核验
 NAMES = [
@@ -132,6 +133,13 @@ async def main():
                     log(f'\n═══ [{i}/{len(folders)}] {name} {SKIP_NO_ATTRS} ═══')
                     results[name] = 'SKIP(类目属性空)'
                     continue
+            # 11-10 用户定：源表有主图视频但缺文件/不合规 → 整个链接不发（新发、编辑补齐都不动），不记台账
+            _vinfo = json.loads((folder / '商品信息.json').read_text(encoding='utf-8'))
+            _vskip = video_skip_reason(folder, _vinfo)
+            if _vskip:
+                log(f'\n═══ [{i}/{len(folders)}] {name} {_vskip} ═══')
+                results[name] = 'SKIP(视频)'
+                continue
             mode = '编辑补齐' if prior else '真发'
             log(f'\n═══ {mode} [{i}/{len(folders)}] {name} ═══')
             # started：每品开始的墙钟时间（提速阶段 0：和上一品结束时间相减 = 品间空档）
@@ -173,6 +181,7 @@ async def main():
                         await pub.fill_long_image()     # 宝贝长图：卡空才补（2026-11-07 前编辑分支从没补过）
                     except Exception as e:
                         log(f'  ⚠️ 宝贝长图跳过: {type(e).__name__} {str(e)[:60]}')
+                    rec['video'] = await pub.fill_video()   # 主图视频：已有不动；填不上整品失败（11-10）
                     await pub.fill_attributes()
                     await pub.fill_detail()
                     sf = SkuFiller(tab, folder, item_id, out, log, variant=variant, dry=False)
@@ -200,6 +209,7 @@ async def main():
                 await pub.open_publish_by_catid()   # 类目+三卡图
                 await pub.fill_title()
                 await pub.fill_images_11()          # 已填自动跳过
+                rec['video'] = await pub.fill_video()   # 主图视频（源表有才填；填不上不提交）
                 await pub.fill_guide_title()
                 await pub.fill_attributes()
                 await pub.fill_price_stock()
@@ -266,7 +276,7 @@ async def main():
     log('\n' + '=' * 60)
     for k, v in results.items():
         log(f'  {k[:28]:30s} {v}')
-    ok = sum(1 for v in results.values() if v.startswith('OK'))
+    ok = sum(1 for v in results.values() if v.startswith(('OK', 'DONE')))   # 结果写的是 DONE，旧计数恒为 0
     log(f'计: ok={ok}/{len(results)}（详情见 {LEDGER}）')
 
 

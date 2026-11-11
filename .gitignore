@@ -4,6 +4,7 @@ browser_profile/
 # 本机配置与产物
 settings.json
 tests/out/
+logs/
 *.local.xls
 
 # Python

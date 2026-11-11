@@ -29,6 +29,7 @@ FIELD_VOCAB = {
     "均码": ["均码"],
 }
 _FLAT_VARIANTS = {v: k for k, vs in FIELD_VOCAB.items() for v in vs}
+_NUMERIC_FIELDS = set(FIELD_VOCAB) - {"尺寸", "均码"}
 
 SIZE_ALIASES = {
     "XXL": "2XL", "XXXL": "3XL", "XXXXL": "4XL", "XXXXXL": "5XL",
@@ -127,23 +128,21 @@ class Chart:
 
 
 def _check_trends(chart: Chart) -> None:
-    """逐列趋势检查：数值列应随尺码非降；破坏者标记可疑。"""
+    """先逐格检查已知数值字段，再对足够长的数值列检查趋势。"""
     n = len(chart.rows)
-    if n < 3:
-        return
     for j in range(1, len(chart.headers)):
         parsed = [parse_number(r[j]) for r in chart.rows]
         ok_idx = [i for i, p in enumerate(parsed) if p is not None]
-        if len(ok_idx) < max(3, n // 2):
-            continue  # 非数值列（如纯文本）不检查
+        enough_numbers = len(ok_idx) >= max(3, n // 2)
+        if chart.headers[j] not in _NUMERIC_FIELDS and not enough_numbers:
+            continue  # 自定义纯文本列保持原文，不按数字标红
         # 列内混有解析失败的单元格 → 标记这些
         for i, p in enumerate(parsed):
             if p is None and chart.rows[i][j]:
                 chart.suspects.add((i, j))
+        if not enough_numbers:
+            continue
         seq = [(i, parsed[i]) for i in ok_idx]
-
-        def lo(p):
-            return p[0] if isinstance(p, tuple) else p
 
         def hi(p):
             return p[1] if isinstance(p, tuple) else p

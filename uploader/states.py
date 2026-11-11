@@ -1,5 +1,19 @@
 # -*- coding: utf-8 -*-
 """上传状态与异常分类。"""
+from dataclasses import dataclass, field
+
+
+@dataclass
+class UploadResult:
+    message: str
+    saved: bool = False
+    page: object = field(default=None, repr=False)
+    path: str = ''
+    expected_chart: object = field(default=None, repr=False)
+    edit_url: str = ''
+    product_id: str = ''
+    verification_token: str = field(default='', repr=False)
+    owner_thread: int = field(default=0, repr=False)
 
 
 class UploadError(Exception):

@@ -11,6 +11,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Callable, Optional
+from urllib.parse import urlsplit
 
 from .states import LoginExpiredError
 
@@ -60,8 +61,19 @@ def _launch_options() -> dict:
     }
 
 
+def _is_list_page(page):
+    url = urlsplit(page.url or '')
+    return url.hostname == 'myseller.taobao.com' and url.path.rstrip('/') == '/home.htm/SellManage/on_sale'
+
+
+def _on_context_closed(context):
+    global _context
+    if _context is context:
+        _context = None
+
+
 def get_page():
-    """获取（或创建）持久会话中的第一个页面。
+    """获取商品列表页；没有则新建，绝不复用可能待保存的编辑页。
 
     profile 被占用（浏览器已在运行）时，通过 CDP 附着到既有浏览器。
     """
@@ -70,6 +82,11 @@ def get_page():
         if _context is None:
             from playwright.sync_api import sync_playwright
 
+            if _playwright is not None:
+                try:
+                    _playwright.stop()
+                except Exception:
+                    pass
             _playwright = sync_playwright().start()
             fresh = False
             try:
@@ -85,11 +102,13 @@ def get_page():
                 except Exception:
                     _context = _playwright.chromium.launch_persistent_context(**_launch_options())
                     fresh = True
+            _context.on('close', _on_context_closed)
             if fresh:
                 _restore_cookies()
-        if not _context.pages:
-            return _context.new_page()
-        return _context.pages[0]
+        for page in _context.pages:
+            if not page.is_closed() and _is_list_page(page):
+                return page
+        return _context.new_page()
 
 
 def ensure_session(status_cb: Optional[Callable[[str], None]] = None):
@@ -121,19 +140,12 @@ def ensure_session(status_cb: Optional[Callable[[str], None]] = None):
 
 
 def close_stray_tabs() -> None:
-    """清理杂散标签（about:blank、遗留的编辑页），只保留一个商品列表页。
-
-    编辑页在新标签打开，多次运行会堆积；每次任务开始前清一次。
-    """
+    """只清理空白标签。编辑页可能尚未保存，不能按域名批量关闭。"""
     if _context is None:
         return
-    pages = list(_context.pages)
-    keep = [p for p in pages if "myseller.taobao.com" in (p.url or "")]
-    stray = [p for p in pages if p not in keep]
-    for i, p in enumerate(keep):
-        if i > 0:  # 多个列表页只留第一个
-            stray.append(p)
-    for p in stray:
+    for p in list(_context.pages):
+        if p.url != 'about:blank':
+            continue
         try:
             p.close()
         except Exception:

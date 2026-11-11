@@ -21,7 +21,9 @@ from typing import Callable, Optional
 
 from . import browser
 from .states import (CaptchaBlockedError, LoginExpiredError, ProductNotFoundError,
-                     TemplateRejectedError, UploadError)
+                     TemplateRejectedError, UploadError, UploadResult)
+from .verification import (chart_from_file, confirm_saved, pending_result, product_id,
+                           verify_filled)
 
 LIST_URL = "https://myseller.taobao.com/home.htm/SellManage/on_sale?current=1&pageSize=20"
 TEMPLATE_ERROR_TEXT = "上传文件不符合模板"
@@ -75,6 +77,8 @@ def _dismiss_overlays(page) -> None:
 
 def _find_product_and_open(page, product_name: str, status_cb):
     """列表页搜索商品，返回编辑页的 page（编辑页在新标签页打开）。"""
+    if not browser._is_list_page(page):
+        raise UploadError('搜索必须使用商品列表页，不能导航现有编辑页')
     page.goto(LIST_URL, wait_until="domcontentloaded", timeout=60_000)
     if "login" in page.url:
         raise LoginExpiredError("登录态失效，请在浏览器中扫码登录")
@@ -84,6 +88,7 @@ def _find_product_and_open(page, product_name: str, status_cb):
     _pause(page, 0.8, 2.0)
     # 拟人逐字输入（带随机键入间隔）
     box.click()
+    box.fill('')
     for ch in product_name:
         box.type(ch, delay=random.randint(60, 180))
     _dismiss_overlays(page)  # 引导浮层可能在输入期间弹出，点击前再清一次
@@ -92,22 +97,37 @@ def _find_product_and_open(page, product_name: str, status_cb):
     page.wait_for_load_state("domcontentloaded")
     page.wait_for_timeout(2000)
 
-    row = page.locator("tr", has_text=product_name).first
-    if row.count() == 0:
+    row = page.locator("tr", has_text=product_name)
+    count = row.count()
+    if count == 0:
         raise ProductNotFoundError(f"后台未搜到商品「{product_name}」")
+    if count != 1:
+        raise ProductNotFoundError(f'找到 {count} 个候选商品「{product_name}」，请使用唯一商品标题')
     link = row.get_by_role("link", name="编辑商品")
-    if link.count() == 0:
-        raise ProductNotFoundError(f"找到商品但无「编辑商品」入口：{product_name}")
+    if link.count() != 1:
+        raise ProductNotFoundError(f"商品「编辑商品」入口不唯一或不存在：{product_name}")
+    expected_id = product_id(link.get_attribute('href'))
 
     # 「编辑商品」在新标签页打开
     try:
         with page.context.expect_page(timeout=20_000) as np:
-            link.first.click(force=True)
+            link.click(force=True)
         edit_page = np.value
-    except Exception:
-        edit_page = page  # 兜底：同标签导航
+    except Exception as exc:
+        if 'edit.htm' not in page.url and 'publish.htm' not in page.url:
+            raise UploadError(f'未能打开商品编辑页：{exc}') from exc
+        edit_page = page  # 已确认发生同标签编辑导航
     edit_page.wait_for_load_state("domcontentloaded", timeout=90_000)
+    if expected_id and product_id(edit_page.url) != expected_id:
+        raise UploadError(f'编辑页商品 ID 与候选商品 {expected_id} 不一致或无法核对，停止上传')
+    edit_page.expected_product_id = expected_id
     return edit_page
+
+
+def _verify_product_target(page):
+    expected_id = getattr(page, 'expected_product_id', '')
+    if expected_id and product_id(page.url) != expected_id:
+        raise UploadError(f'发布页商品 ID 与候选商品 {expected_id} 不一致或无法核对，停止上传')
 
 
 def _enable_range_mode(page, chart) -> None:
@@ -149,6 +169,7 @@ def _open_publish_and_upload(page, xls_path: Path, dry_run: bool, status_cb,
     （每个类目允许的列不同；openpyxl 重写的文件会被平台拒收）。
     返回 (上传描述, 文件路径)。
     """
+    expected_chart = chart if chart is not None else (None if dry_run else chart_from_file(xls_path))
     # 跳转链：列表 → upload.taobao.com/.../edit.htm → 重定向 v2 publish.htm。
     # 页面极重，load 事件可能很久；用 domcontentloaded + 轮询 URL + 直接等目标按钮
     deadline = time.time() + 90
@@ -164,6 +185,7 @@ def _open_publish_and_upload(page, xls_path: Path, dry_run: bool, status_cb,
     else:
         raise UploadError(f"点击编辑商品后未跳转到发布页（当前: {(page.url or '')[:80]}）")
     page.wait_for_load_state("domcontentloaded")
+    _verify_product_target(page)
     _dismiss_overlays(page)
     upload_btn = page.locator("button.upload-button")
     try:
@@ -174,8 +196,8 @@ def _open_publish_and_upload(page, xls_path: Path, dry_run: bool, status_cb,
         raise UploadError(
             "该商品类目可能没有「商品尺寸表」模块（如套装类目），无法上传尺码表")
 
-    if chart is not None:
-        _enable_range_mode(page, chart)  # 区间列先开「区间值」开关
+    if expected_chart is not None and not dry_run:
+        _enable_range_mode(page, expected_chart)  # 区间列先开「区间值」开关
 
     _pause(page, 1.2, 3.0, status_cb, "浏览页面")
     upload_btn.scroll_into_view_if_needed()
@@ -209,6 +231,8 @@ def _open_publish_and_upload(page, xls_path: Path, dry_run: bool, status_cb,
             dl.value.save_as(str(tpl_path))
             xls_path, dropped, unmatched = write_surgery(
                 chart, product_name or "尺码表", out_dir, tpl_path)
+            if dropped or unmatched:
+                raise UploadError('官方模板生成丢失字段或尺码，停止上传')
             if dropped:
                 dropped_note = f"；已丢弃字段: {'、'.join(dropped)}"
             if unmatched:
@@ -216,6 +240,7 @@ def _open_publish_and_upload(page, xls_path: Path, dry_run: bool, status_cb,
             _say(status_cb, f"已按类目模板生成 {Path(xls_path).name}{dropped_note}")
 
     _pause(page, 1.5, 3.5, status_cb, "选择文件")
+    _verify_product_target(page)
     file_input.set_input_files(str(xls_path))
     _say(status_cb, "文件已提交，等待平台解析…")
 
@@ -235,17 +260,30 @@ def _open_publish_and_upload(page, xls_path: Path, dry_run: bool, status_cb,
     # 点「确定」关闭弹窗，等表单填充
     _pause(page, 0.8, 2.0)
     ok_btn = dlg.get_by_role("button", name="确定")
-    if ok_btn.count() >= 1:
-        ok_btn.first.click(force=True)
-    page.wait_for_timeout(2500)
+    if ok_btn.count() > 1:
+        raise UploadError('上传弹窗包含多个确定按钮，无法安全继续')
+    if ok_btn.count() == 1 and ok_btn.is_visible():
+        ok_btn.click(force=True)
+    # 受理提示只是解析开始；必须逐字段逐尺码核对实时表单值。
+    deadline = time.time() + 30
+    last_error = None
+    while time.time() < deadline:
+        try:
+            verify_filled(page, expected_chart)
+            break
+        except UploadError as exc:
+            last_error = exc
+        page.wait_for_timeout(500)
+    else:
+        raise UploadError(f'平台已受理，但未验证尺码表填入：{last_error}')
     _say(status_cb, "尺码表已填入页面")
     return ("尺码表已填入页面" + dropped_note, str(xls_path))
 
 
 def upload(product_name: str, xls_path: Path = None, chart=None, out_dir: Path = None,
            dry_run: bool = False, submit: bool = False,
-           status_cb: Optional[Callable[[str], None]] = None) -> str:
-    """上传一个尺码表到商品，成功返回描述。
+           status_cb: Optional[Callable[[str], None]] = None) -> UploadResult:
+    """上传一个尺码表，返回已验证填入或已验证保存的结构化结果。
 
     - xls_path: 直接上传现成文件
     - chart: 传 Chart 对象则先下载该商品类目的官方模板、按类目列重新生成再上传（推荐）
@@ -253,9 +291,15 @@ def upload(product_name: str, xls_path: Path = None, chart=None, out_dir: Path =
     submit=True: 上传后自动点「提交宝贝信息」（默认 False，首次建议手动提交）。
     """
     if chart is None:
+        if xls_path is None and not dry_run:
+            raise UploadError('请提供 Chart 或尺码表文件')
+    expected_chart = chart
+    if xls_path is not None:
         xls_path = Path(xls_path)
         if not xls_path.exists():
             raise UploadError(f"文件不存在: {xls_path}")
+        if chart is None and not dry_run:
+            expected_chart = chart_from_file(xls_path)
 
     page = browser.ensure_session(status_cb)
     browser.close_stray_tabs()
@@ -271,16 +315,36 @@ def upload(product_name: str, xls_path: Path = None, chart=None, out_dir: Path =
             edit_page.close()
         except Exception:
             pass
-        return "dry-run 通过：已定位到上传弹窗（未上传）"
+        return UploadResult('dry-run 通过：已定位到上传弹窗（未上传）')
+    result = pending_result(edit_page, expected_chart, _path, msg + '。请在页面底部点「提交宝贝信息」保存')
     if not submit:
         try:
             edit_page.bring_to_front()
         except Exception:
             pass
-        return msg + "。请在页面底部点「提交宝贝信息」保存"
+        return result
 
-    edit_page.get_by_role("button", name="提交宝贝信息").scroll_into_view_if_needed()
-    edit_page.get_by_role("button", name="提交宝贝信息").click()
-    edit_page.wait_for_timeout(5000)
-    # 提交后一般跳回列表或弹成功提示；出现「不符合模板」以外的问题留给人工
-    return "已上传并提交商品修改" + msg.replace("尺码表已填入页面", "")
+    try:
+        edit_page.get_by_role("button", name="提交宝贝信息").scroll_into_view_if_needed()
+        edit_page.get_by_role("button", name="提交宝贝信息").click()
+    except Exception as exc:
+        error = UploadError(f'自动提交未完成：{exc}；已保留待保存编辑页')
+        error.result = result
+        raise error from exc
+    deadline = time.time() + 30
+    last_error = None
+    while time.time() < deadline:
+        try:
+            return confirm_saved(result)
+        except UploadError as exc:
+            last_error = exc
+        try:
+            if edit_page.is_closed() or edit_page.url != result.edit_url:
+                break
+            edit_page.wait_for_timeout(500)
+        except Exception as exc:
+            last_error = exc
+            break
+    error = UploadError(f'已尝试提交，但未验证保存成功：{last_error}；请保留编辑页人工检查')
+    error.result = result
+    raise error

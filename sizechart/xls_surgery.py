@@ -16,6 +16,34 @@ from .parse_chart import Chart, parse_number
 
 NUMERIC_FMT_CODE = "0_ "
 NUMERIC_FMT_ID = 176  # 自定义 numFmtId 区段
+TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "template" / "崔婶儿尺码表模板.xls"
+
+
+def validate_chart(chart: Chart) -> None:
+    """审核和导出共用的数据校验；不修改用户已核对的内容。"""
+    if len(chart.headers) < 2 or not chart.rows:
+        raise ValueError("尺码表必须包含尺寸、至少一个数据列和一行数据")
+    if chart.headers[0] != "尺寸":
+        raise ValueError("第一列表头必须为「尺寸」")
+    seen_headers = set()
+    for header in chart.headers:
+        if not isinstance(header, str) or not re.fullmatch(r"[\u4e00-\u9fff]{1,4}", header):
+            raise ValueError(f"列头「{header}」不符合规则（仅中文、最多4字）")
+        if header in seen_headers:
+            raise ValueError(f"列头「{header}」重复，请修正后再生成")
+        seen_headers.add(header)
+    seen_sizes = set()
+    for i, row in enumerate(chart.rows, start=1):
+        if len(row) != len(chart.headers):
+            raise ValueError(f"第 {i} 行数据列数与表头不一致")
+        if any(not isinstance(value, str) for value in row):
+            raise ValueError(f"第 {i} 行存在非文本数据，请修正后再生成")
+        size = row[0]
+        if not size.strip() or size != size.strip():
+            raise ValueError(f"第 {i} 行尺码为空或含首尾空白")
+        if size in seen_sizes:
+            raise ValueError(f"尺码「{size}」重复，请修正后再生成")
+        seen_sizes.add(size)
 
 
 def _col_letter(n: int) -> str:
@@ -135,7 +163,12 @@ def _parse_template(sheet_xml: str, sst: SharedStrings):
         if r >= 5:
             am = re.search(r'<c r="A\d+"(?=[^>]*t="s")[^>]*>.*?<v>(\d+)</v>.*?</c>', body, re.S)
             if am:
-                sizes[sst.text_of(int(am.group(1)))] = r
+                size = sst.text_of(int(am.group(1)))
+                if not size.strip():
+                    raise ValueError(f"模板第 {r} 行尺码为空")
+                if size in sizes:
+                    raise ValueError(f"模板尺码「{size}」重复")
+                sizes[size] = r
     return headers, sizes, rows
 
 
@@ -147,22 +180,40 @@ def write_surgery(chart: Chart, product_name: str, out_dir: Optional[Path],
     allow_extra_columns=True：图片有而模板默认列没有的字段，按模板说明
     「可直接新增列头」追加为自定义列（用户实测模板通用、可直接加列）。
     """
+    validate_chart(chart)
     template_path = Path(template_path)
     with zipfile.ZipFile(template_path) as zin:
         entries = {n: zin.read(n) for n in zin.namelist()}
+        zip_infos = zin.infolist()
+        zip_comment = zin.comment
 
     sheet_xml = entries["xl/worksheets/sheet1.xml"].decode("utf-8")
     sst = SharedStrings(entries["xl/sharedStrings.xml"].decode("utf-8"))
     styles_xml = entries["xl/styles.xml"].decode("utf-8")
 
     headers, size_rows, row_matches = _parse_template(sheet_xml, sst)
+    # 固定模板唯一已知重复占位：C/H 都是体重。其他重复模板不能猜测。
+    known_headers = list(zip("ABCDEFGH", ["尺寸", "身高", "体重", "腰围", "臀围", "摆围", "裙长", "体重"]))
+    remove_h = headers == known_headers
+    if remove_h:
+        headers = headers[:-1]
+    if not headers or headers[0] != ("A", "尺寸") or not size_rows:
+        raise ValueError("模板缺少有效的尺寸表头或尺码行")
     cols = [h for _, h in headers]
+    if len(cols) != len(set(cols)):
+        raise ValueError("模板存在重复列头，请使用正确的官方模板")
+    if [col for col, _ in headers] != [_col_letter(i + 1) for i in range(len(headers))]:
+        raise ValueError("模板表头不连续，无法安全写入")
     # 追加图片独有字段为自定义列
     extra = [h for h in chart.headers[1:] if h not in cols] if allow_extra_columns else []
     extra_cols = [_col_letter(len(headers) + 1 + i) for i in range(len(extra))]
     full_headers = headers + list(zip(extra_cols, extra))
     dropped = [h for h in chart.headers[1:] if h not in cols and h not in extra]
     unmatched = [r[0] for r in chart.rows if r[0] and r[0] not in size_rows]
+    if dropped:
+        raise ValueError("模板不支持以下字段：" + "、".join(dropped))
+    if unmatched:
+        raise ValueError("模板不支持以下尺码：" + "、".join(unmatched))
 
     img_col = {h: j for j, h in enumerate(chart.headers)}
     chart_by_size = {r[0]: r for r in chart.rows}
@@ -183,7 +234,10 @@ def write_surgery(chart: Chart, product_name: str, out_dir: Optional[Path],
                 cells.append(am.group(0))
         else:
             row = None  # 第4行列头行：保留原列头单元格
-            cells.append(rm.group(0)[len(re.match(r"<row [^>]*?>", rm.group(0)).group(0)):-len("</row>")])
+            header_xml = rm.group(0)[len(re.match(r"<row [^>]*?>", rm.group(0)).group(0)):-len("</row>")]
+            if remove_h:
+                header_xml = re.sub(r'<c r="H4"[^>]*(?:/>|>.*?</c>)', "", header_xml, flags=re.S)
+            cells.append(header_xml)
         # 模板原有列
         for col, header in headers[1:]:
             v = ""
@@ -221,7 +275,7 @@ def write_surgery(chart: Chart, product_name: str, out_dir: Optional[Path],
     # 更新 dimension 范围
     last_col = _col_letter(n_cols)
     last_row = max(size_rows.values()) if size_rows else 10
-    new_sheet = re.sub(r'<dimension ref="A1:[A-Z]+\d+"/>',
+    new_sheet = re.sub(r'<dimension ref="A1(?::[A-Z]+\d+)?"/>',
                        f'<dimension ref="A1:{last_col}{last_row}"/>', new_sheet)
 
     ref_count = len(re.findall(r't="s"', new_sheet))
@@ -233,6 +287,7 @@ def write_surgery(chart: Chart, product_name: str, out_dir: Optional[Path],
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"{product_name}.xls"
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
-        for name, data in entries.items():
-            zout.writestr(name, data)
+        zout.comment = zip_comment
+        for info in zip_infos:
+            zout.writestr(info, entries[info.filename])
     return out, dropped, unmatched

@@ -13,13 +13,18 @@ from gui.app import App, Task
 
 IMAGE = Path(r"C:\Users\YYMY\.zcode\cli\image-cache\sess_f450e0f2-8e06-4c61-9553-f4ae64e302e3\image-068d524adaea1215e8316619e3bb9548.png")
 
-app = App()
-app.output_dir.set(str(Path.home() / "Downloads"))
-app.skip_preview.set(False)
+def main():
+    app = App()
+    app.output_dir.set(str(Path.home() / "Downloads"))
+    app.skip_preview.set(False)
 
-t = Task(id=1, product="屏风", image=IMAGE)
-app.tasks.append(t)
-app._insert_tree(t)
-app._refresh_summary()
-app.start()   # 自动开跑：识别 → 弹审核窗口（任务栏+预览）
-app.run()
+    t = Task(id=1, product="屏风", image=IMAGE)
+    app.tasks.append(t)
+    app._insert_tree(t)
+    app._refresh_summary()
+    app.start()   # 自动开跑：识别 → 弹审核窗口（任务栏+预览）
+    app.run()
+
+
+if __name__ == "__main__":
+    main()

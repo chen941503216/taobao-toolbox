@@ -34,12 +34,13 @@ def wait_worker(app, seconds: float = 90) -> None:
 def main() -> int:
     import gui.app as app_mod
     from gui.app import App, S_FAIL, S_GEN, S_OK, Task
+    from uploader import UploadResult
 
     captured = {}
 
     def fake_upload(product, **kw):
         captured[product] = kw.get("chart")
-        return "测试桩：已上传"
+        return UploadResult("测试桩：已验证保存", saved=True)
 
     app_mod.upload_file = fake_upload
     app_mod.uploader_ready = lambda: True
@@ -96,8 +97,7 @@ def main() -> int:
     # 审核通过 → 任务栏应变绿（状态=已审核）
     app._rv_approve_next()
     pump(app, 0.5)
-    st = app._rv["state"][t2.id]["status"]
-    assert st == "已审核", f"审核状态: {st}"
+    assert t2.approved, "审核状态应保存在任务中"
 
     # 全部生成（仅本地文件）
     app._rv_generate_all()
@@ -117,7 +117,7 @@ def main() -> int:
     assert b_chart is not None and b_chart.rows[2][6] == "90", "修正值未传到上传模块"
     print("B 批量上传路径: OK（修正值 90 已随 chart 传递，批量含 A 任务）")
 
-    app.root.destroy()
+    app._close()
     print("GUI E2E PASS")
     return 0
 

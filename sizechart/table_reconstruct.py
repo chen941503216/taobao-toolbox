@@ -10,6 +10,7 @@
 from typing import List
 
 from .ocr_engine import OcrItem, run_ocr
+from .parse_chart import normalize_size
 
 # 尺码标签（含常见变体，归一在 parse_chart 做）
 SIZE_RE = None  # 延迟导入 re
@@ -59,8 +60,8 @@ def _looks_like_size(text: str) -> bool:
     import re
     global SIZE_RE
     if SIZE_RE is None:
-        SIZE_RE = re.compile(r"^(均码|F|free|Free|XXX?S|XXX{0,3}L|\dX{0,3}L|X{1,4}[SL])$", re.I)
-    t = text.strip().upper().replace(" ", "")
+        SIZE_RE = re.compile(r"^(均码|[SML]|\dX{0,3}L|X{1,4}[SL]|S-M|M-L|L-XL)$", re.I)
+    t = normalize_size(text)
     return bool(SIZE_RE.match(t)) and len(t) <= 4
 
 

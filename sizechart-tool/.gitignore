@@ -1,0 +1,17 @@
+# 敏感：淘宝登录会话（Cookie）—— 绝不入库
+browser_profile/
+
+# 本机配置与产物
+settings.json
+tests/out/
+logs/
+*.local.xls
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# 系统杂项
+Thumbs.db
+.DS_Store

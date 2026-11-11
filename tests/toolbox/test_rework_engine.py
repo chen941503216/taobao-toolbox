@@ -175,11 +175,17 @@ async def test_resolve_pre_submit_attention_does_not_reuse_older_success(setup):
     engine.prechecker = lambda t:{m:Precheck(m,'ready',fingerprint=('b' if m=='images_11' else 'a')*64) for m in MODULE_ORDER}
     driver.faults.append(Fault('read_current','captcha',module='images_11'))
     await engine.run_batch(tasks(A),plan)
-    with pytest.raises(ValueError, match='期望指纹'):
+    assert store.get_module(A,'images_11')['status'] == 'pending'
+    with pytest.raises(ValueError, match='没有未解决提交意图或待人工模块'):
         engine.resolve(A,'saved','这次尚未提交')
-    result = engine.resolve(A,'not_saved','这次尚未提交')
-    assert result['modules'] == ['images_11']
+    with pytest.raises(ValueError, match='没有未解决提交意图或待人工模块'):
+        engine.resolve(A,'not_saved','这次尚未提交')
     assert store.get_module(A,'video')['status'] == 'done'
+    assert store.get_module(A,'video')['fingerprint'] == 'a'*64
+    await engine.run_batch(tasks(A),plan)
+    assert store.get_module(A,'images_11')['status'] == 'done'
+    assert store.get_module(A,'images_11')['fingerprint'] == 'b'*64
+    assert driver.count('delete',A,'video') == 1
 
 @pytest.mark.asyncio
 async def test_pre_submit_close_error_does_not_stop_other_links(setup):

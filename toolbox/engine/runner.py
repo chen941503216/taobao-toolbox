@@ -53,6 +53,8 @@ class Engine:
         self._submitted_ids = set()
         self._verification_count = 0
         self._unresolved_items = {}
+        self._opened_items = 0
+        self._pacing_due = False
         self._running = False
         self._control_lock = threading.Lock()
 
@@ -209,7 +211,7 @@ class Engine:
         self._set(task, module, status, run_id, **fields)
         await self._emit("module_result", run_id, item_id=task.item_id, module=module, result=status, **fields)
 
-    async def _close(self, run_id, task):
+    async def _close(self, run_id, task, interventions=None):
         try:
             await self.driver.close()
             return True
@@ -217,9 +219,12 @@ class Engine:
             intervention = isinstance(exc, DriverError) and exc.kind in ATTENTION_KINDS
             if intervention:
                 self.stop()
+                if interventions is not None:
+                    interventions.append(exc)
             await self._emit("attention" if intervention else "close_failed", run_id,
                              item_id=task.item_id, action="close", result="attention" if intervention else "failed",
-                             message="关闭编辑页失败：" + str(exc))
+                             message="关闭编辑页失败：" + str(exc),
+                             **({"error_type": exc.kind, "screenshot_path": exc.screenshot_path} if intervention else {}))
             return False
 
     async def _confirm(self, data):
@@ -298,12 +303,13 @@ class Engine:
                 prepared.append((task, checks))
             self._submitted_ids = set()
             self._verification_count = 0
+            self._opened_items = 0
+            self._pacing_due = False
             started = self.clock()
             run_id = self.store.start_run(plan, started_at=started.isoformat(), driver="fake", scope=scope)
             items = []
             status, stopped_reason = "completed", ""
             consecutive = 0
-            processed = 0
             pacing = plan["pacing"]
             try:
                 for task, checks in prepared:
@@ -321,13 +327,12 @@ class Engine:
                     if held:
                         items.append(await self._skip_attention(task, run_id))
                         continue
-                    if processed:
-                        bounds = pacing["batch_gap_seconds"] if processed % pacing["items_per_batch"] == 0 else pacing["gap_seconds"]
-                        action = "batch_gap" if processed % pacing["items_per_batch"] == 0 else "item_gap"
-                        await self._wait(self.random_uniform(*bounds), run_id, action)
                     outcome = await self.run_item(task, plan, run_id, checks)
                     items.append(outcome)
-                    processed += 1
+                    record = next(row for row in self.store.list_run_items(run_id) if row["item_id"] == task.item_id)
+                    if record.get("counted"):
+                        self._opened_items += 1
+                        self._pacing_due = True
                     if outcome.get("stop_batch"):
                         status = "attention" if outcome["status"] == "attention" else "stopped"
                         stopped_reason = outcome.get("reason", "需要人工介入")
@@ -376,6 +381,18 @@ class Engine:
 
     async def run_item(self, task, plan, run_id, checks=None):
         """内部事务入口；调用方应优先使用 run_batch([task]) 持有单实例锁。"""
+        close_interventions = []
+        result = await self._run_item(task, plan, run_id, checks, close_interventions)
+        if close_interventions:
+            error = close_interventions[-1]
+            # 关闭在 finally 中执行；在正常收尾后更新结果，不能吞掉取消或异常。
+            return self._finish_item(task, run_id, "attention",
+                                     result["reason"] + "；关闭编辑页失败：" + str(error), result["attempts"],
+                                     action="close", error_type=error.kind, platform_text=str(error),
+                                     screenshot_path=error.screenshot_path, stop_batch=True)
+        return result
+
+    async def _run_item(self, task, plan, run_id, checks, close_interventions):
         self.store.record_item(run_id, task.item_id, "running", started_at=self.clock().isoformat(), counted=False)
         await self._emit("item_start", run_id, item_id=task.item_id, result="running")
         checks = checks if checks is not None else self._prepare(task, plan)
@@ -409,16 +426,30 @@ class Engine:
                 await self._safe_point(run_id)
                 for module in ready:
                     self._set(task, module, "pending", run_id, reason="本链接尚未提交", attempt=attempt)
-                # 排队、批次等待或重试期间素材可能已被替换；过期预检不能授权删除。
-                action = "material_recheck"
-                fresh = self.prechecker(task)
-                for current in ready:
-                    if fresh[current].status != "ready" or fresh[current].fingerprint != checks[current].fingerprint:
-                        raise DriverError("material_changed", "打开链接前素材发生变化或已不合格，请重新预检：" + "；".join(fresh[current].reasons))
-                current, action = None, "open"
-                record = next(row for row in self.store.list_run_items(run_id) if row["item_id"] == task.item_id)
-                if not record.get("counted") and self.store.daily_count(self.clock().date()) >= plan["pacing"]["daily_limit"]:
-                    return self._finish_item(task, run_id, "pending", "已达到每日链接上限", attempt - 1, stop_batch=True)
+                while True:
+                    # 等待前排除失效素材；等待后再次复查，过期预检不能授权开页。
+                    await self._safe_point(run_id)
+                    action = "material_recheck"
+                    fresh = self.prechecker(task)
+                    for current in ready:
+                        if fresh[current].status != "ready" or fresh[current].fingerprint != checks[current].fingerprint:
+                            raise DriverError("material_changed", "打开链接前素材发生变化或已不合格，请重新预检：" + "；".join(fresh[current].reasons))
+                    current, action = None, "open"
+                    record = next(row for row in self.store.list_run_items(run_id) if row["item_id"] == task.item_id)
+                    pacing = plan["pacing"]
+                    if not record.get("counted") and self.store.daily_count(self.clock().date()) >= pacing["daily_limit"]:
+                        return self._finish_item(task, run_id, "pending", "已达到每日链接上限", attempt - 1, stop_batch=True)
+                    if not self._pacing_due:
+                        break
+                    batch_boundary = self._opened_items % pacing["items_per_batch"] == 0
+                    gap = "batch_gap" if batch_boundary else "item_gap"
+                    bounds = pacing["batch_gap_seconds"] if batch_boundary else pacing["gap_seconds"]
+                    seconds = self.random_uniform(*bounds)
+                    await self._wait(seconds, run_id, gap)
+                    # 同一已开页链接的间隔只消费一次；本次开页失败也不重复等待。
+                    self._pacing_due = False
+                    if seconds <= 0:
+                        break
                 await self.driver.open(task.item_id)
                 if not record.get("counted"):
                     self.store.record_item(run_id, task.item_id, "running", counted=True, opened_at=self.clock().isoformat())
@@ -513,7 +544,9 @@ class Engine:
                     self._verification_count += 1
                 targets = [current] if current else []
                 for module in targets:
-                    await self._result(task, module, "attention" if attention else "failed", run_id,
+                    module_status = ("pending" if error.kind in ATTENTION_KINDS and not submitted
+                                     else "attention" if attention else "failed")
+                    await self._result(task, module, module_status, run_id,
                                        reason=str(error), error_type=error.kind, action=action, attempt=attempt,
                                        screenshot_path=error.screenshot_path, platform_text=str(error))
                 if attention:
@@ -527,7 +560,7 @@ class Engine:
                     return self._finish_item(task, run_id, "failed", str(error), attempt, action=action,
                                              error_type=error.kind, platform_text=str(error), screenshot_path=error.screenshot_path)
             finally:
-                await self._close(run_id, task)
+                await self._close(run_id, task, interventions=None if submitted else close_interventions)
             backoffs = plan["retry"]["backoff_seconds"]
             try:
                 await self._wait(backoffs[min(attempt - 1, len(backoffs) - 1)], run_id, "retry_backoff")

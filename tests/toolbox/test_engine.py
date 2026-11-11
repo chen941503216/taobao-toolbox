@@ -365,10 +365,13 @@ async def test_close_failure_after_submit_does_not_reopen(build):
 
 
 @pytest.mark.asyncio
-async def test_guard_real_driver_without_any_page_call(build):
+@pytest.mark.parametrize("mode", ["dry", "confirm", "auto"])
+async def test_guard_real_driver_without_any_page_call(build, mode):
     engine, driver, plan, _ = build()
     driver.is_fake = False
-    with pytest.raises(NotImplementedError, match="尚未实现"):
+    plan["run_mode"] = mode
+    # 未声明已接入模块的驱动，在任何模式都不能开页。
+    with pytest.raises(ValueError, match="尚未实现"):
         await engine.run_batch(tasks(), plan)
     assert driver.calls == []
 

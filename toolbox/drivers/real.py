@@ -1,0 +1,430 @@
+"""按宝贝 ID 操作编辑副本；只接入尺寸表，所有页面操作都有旧实现来源。
+
+未登记真实验证的模块由引擎放行规则限制为演练。导入和构造不启动浏览器。
+"""
+import functools
+import random
+import tempfile
+import time
+from pathlib import Path
+
+from toolbox.compat import sanitize, setup_legacy_paths
+from toolbox.core.paths import data_dir
+from toolbox.core.validation import validate_item_id
+from toolbox.engine.driver import DriverError
+from toolbox.models import MODULE_ORDER
+
+setup_legacy_paths()
+from sizechart.parse_chart import Chart
+from sizechart.xls_surgery import validate_chart, write_surgery
+from uploader.states import (LoginExpiredError, ProductNotFoundError,
+                             TemplateRejectedError, UploadError)
+from uploader.verification import FORM_READER, product_id
+from task_runner.executor_base import AttentionRequired
+from task_runner.executors.taobao_list_real import (
+    EDIT_URL, guard_page, risk_widget_visible, required_fields_from_errors,
+)
+from .size_chart_verification import pending_result, confirm_saved, verify_filled, read_save_proof
+
+
+def map_error(exc):
+    """映射已有证据，不猜账号异常页到底是错账号还是链接被删除。"""
+    if isinstance(exc, DriverError):
+        return exc
+    message = sanitize(str(exc))
+    if isinstance(exc, AttentionRequired):
+        kind = {'risk_control': 'slider'}.get(exc.kind, exc.kind)
+        if '当前登录账号发生变化' in str(exc):
+            kind = 'account_mismatch'
+        return DriverError(kind, message)
+    if isinstance(exc, LoginExpiredError):
+        return DriverError('login_expired', message)
+    if isinstance(exc, ProductNotFoundError):
+        return DriverError('missing_item', message)
+    if isinstance(exc, TemplateRejectedError):
+        return DriverError('template_rejected', message)
+    if isinstance(exc, TimeoutError) or type(exc).__name__ == 'TimeoutError':
+        return DriverError('timeout', message)
+    return DriverError('add_failed', message)
+
+
+def operation(fn):
+    @functools.wraps(fn)
+    async def wrapped(*args, **kwargs):
+        try:
+            return await fn(*args, **kwargs)
+        except Exception as exc:
+            if isinstance(exc, DriverError):
+                raise
+            raise map_error(exc) from exc
+    return wrapped
+
+
+async def wait_publish_ready(page, clock=time.monotonic):
+    """只读等待；来源 taobao_flow._open_publish_and_upload 的 90s/1500ms 循环。"""
+    deadline = clock() + 90
+    while clock() < deadline:
+        url = page.url or ''
+        if 'publish.htm' in url or 'edit.htm' in url:
+            break
+        await page.wait_for_timeout(1500)
+    else:
+        raise DriverError('timeout', '90 秒内未跳转到发布/编辑页')
+    # 来源：sizechart-tool/uploader/taobao_flow.py::_open_publish_and_upload。
+    await page.wait_for_load_state('domcontentloaded')
+
+
+class RealDriver:
+    is_fake = False
+    implemented_modules = frozenset(('size_chart',))
+
+    def __init__(self, session=None, *, output_dir=None, status_callback=None,
+                 clock=time.monotonic, random_uniform=random.uniform):
+        if session is None:
+            from toolbox.core.browser import BrowserSession
+            session = BrowserSession(status_callback=status_callback)
+        self.session = session
+        self.output_dir = Path(output_dir) if output_dir is not None else data_dir() / 'size-chart-uploads'
+        self.status_callback = status_callback
+        self.clock = clock
+        self.random_uniform = random_uniform
+        self.page = None
+        self.item_id = ''
+        self.expected_chart = None
+        self.pending = None
+        self.upload_path = ''
+        self._submitted = False
+        self._guides_cleared = False
+        self._before_errors = set()
+        self.notes = []
+
+    def _say(self, message):
+        if self.status_callback is not None:
+            self.status_callback(sanitize(message))
+
+    def _module(self, module):
+        if module not in MODULE_ORDER:
+            raise DriverError('not_implemented', '未知模块：' + str(module))
+        if module not in self.implemented_modules:
+            raise DriverError('not_implemented', module + ' 尚未接入真实页面')
+
+    def _target(self):
+        if self.page is None:
+            raise DriverError('add_failed', '没有打开编辑页')
+        # 来源：taobao_flow._verify_product_target；复用 product_id 纯逻辑。
+        # 这是 URL 证据，不声称已核对 DOM 中的宝贝 ID（旧代码无该读取入口）。
+        try:
+            actual = product_id(self.page.url)
+        except UploadError as exc:
+            raise DriverError('target_mismatch', str(exc)) from exc
+        if not self.item_id or actual != self.item_id:
+            raise DriverError('target_mismatch', '编辑页宝贝 ID 与目标不一致或无法核对，停止操作')
+
+    async def _guard(self):
+        # 直接调用原异步页面操作，包含原 CAPTCHA_JS 和账号异常文案。
+        await guard_page(self.page)
+        hit = await risk_widget_visible(self.page)
+        if hit:
+            raise DriverError('captcha', '页面或 iframe 出现验证码/风控元素：请人工处理后继续')
+
+    async def _pause(self, lo, hi):
+        # 来源：taobao_flow._pause；原拟人停顿范围、毫秒取整不变。
+        await self.page.wait_for_timeout(int(self.random_uniform(lo, hi) * 1000))
+
+    @operation
+    async def open(self, item_id):
+        validate_item_id(item_id)
+        if self.page is not None:
+            raise DriverError('add_failed', '已有未关闭编辑页，不能打开另一个链接')
+        self.item_id = item_id
+        self.expected_chart = None
+        self.pending = None
+        self.upload_path = ''
+        self._submitted = False
+        self._guides_cleared = False
+        self._before_errors = set()
+        try:
+            self.page = await self.session.new_page()
+            await self.session.ensure_login(self.page)
+            await self._guard()
+            # 来源：taobao_list_real.SkuFiller.open_edit；同一 EDIT_URL、导航等待与超时。
+            await self.page.goto(EDIT_URL.format(item_id=item_id), wait_until='domcontentloaded', timeout=30000)
+            # 先守卫，避免登录重定向被当作普通就绪超时。
+            await self._guard()
+            await wait_publish_ready(self.page, self.clock)
+            self._target()
+        except BaseException:
+            if self.page is not None:
+                # 来源：taobao_flow.upload 的演练关闭；默认不触发 beforeunload、不保存。
+                try:
+                    await self.page.close()
+                except Exception:
+                    pass  # 保留原人工介入原因；引擎 finally 仍可重试关闭。
+                else:
+                    self.page = None
+            raise
+
+    @operation
+    async def check_page(self):
+        if self.page is None:
+            raise DriverError('add_failed', '没有打开编辑页')
+        await self._guard()
+        self._target()
+        if not self._guides_cleared:
+            await self._dismiss_overlays()
+            self._guides_cleared = True
+
+    async def _dismiss_overlays(self):
+        # 来源：sizechart-tool/uploader/taobao_flow.py::_dismiss_overlays。
+        # 选择器/等待原样保留；每次清障前额外调用既有 guard，绝不清掉已识别风控。
+        page = self.page
+        await page.wait_for_timeout(2000)
+        for _ in range(3):
+            await self._guard()
+            if await page.locator('.next-overlay-wrapper.opened').count() == 0:
+                return
+            close_btns = page.locator(
+                ".next-overlay-wrapper.opened button:has-text('关闭'),"
+                " .next-overlay-wrapper.opened button:has-text('我知道了'),"
+                " .next-overlay-wrapper.opened .next-dialog-close,"
+                " .next-overlay-wrapper.opened .next-overlay-close"
+            )
+            if await close_btns.count() > 0:
+                try:
+                    await close_btns.first.click(timeout=2000, force=True)
+                except Exception:
+                    pass
+            try:
+                await page.keyboard.press('Escape')
+            except Exception:
+                pass
+            await page.wait_for_timeout(800)
+        await self._guard()
+        await page.evaluate("document.querySelectorAll('.next-overlay-wrapper.opened').forEach(e => e.remove())")
+        await page.wait_for_timeout(300)
+
+    async def _entry(self):
+        self._target()
+        await self._guard()
+        # 来源：taobao_flow._open_publish_and_upload；保留等待真实入口 60000ms。
+        button = self.page.locator('button.upload-button')
+        try:
+            await button.wait_for(state='visible', timeout=60000)
+        except Exception as exc:
+            await self._guard()
+            raise DriverError('no_entry', '该商品类目可能没有「商品尺寸表」模块，无法上传尺码表') from exc
+        return button
+
+    @operation
+    async def read_current(self, module):
+        self._module(module)
+        await self._entry()
+        # 来源：verification.verify_filled 的 FORM_READER；留底与比较读同一表单。
+        snapshot = await self.page.evaluate(FORM_READER)
+        if snapshot is None:
+            raise DriverError('mismatch', '商品尺寸表现状无法读取，停止更换')
+        return dict(snapshot, replacement='由上传覆盖（未执行清空页面操作；待真实页面确认）')
+
+    @operation
+    async def delete(self, module):
+        self._module(module)
+        self._target()
+        # 旧尺寸表工具无删除操作；上传覆盖是否完整仍须真实页面确认。
+        self.notes.append('商品尺寸表：由上传覆盖（没有执行清空页面操作）')
+        self._say(self.notes[-1])
+
+    async def _enable_range_mode(self, chart):
+        # 来源：sizechart-tool/uploader/taobao_flow.py::_enable_range_mode；脚本原样搬运。
+        range_fields = []
+        for j, h in enumerate(chart.headers):
+            if j == 0:
+                continue
+            if any('-' in (r[j] if j < len(r) else '') for r in chart.rows):
+                range_fields.append(h)
+        if not range_fields:
+            return
+        await self.page.evaluate("""(fields) => {
+      const btn = document.querySelector('button.upload-button');
+      let box = btn;
+      for (let i = 0; i < 8 && box; i++) {
+        if (box.querySelectorAll('th').length) break;
+        box = box.parentElement;
+      }
+      if (!box) return;
+      box.querySelectorAll('th').forEach(th => {
+        const label = (th.innerText || '').trim();
+        if (fields.some(f => label.includes(f))) {
+          const cb = th.querySelector('input[type=checkbox]');
+          if (cb && !cb.checked) cb.click();
+        }
+      });
+    }""", range_fields)
+
+    @staticmethod
+    def _chart(material):
+        if material.module != 'size_chart' or material.status != 'ready':
+            raise DriverError('add_failed', '尺寸表必须先通过离线预检与人工审核')
+        try:
+            chart = Chart(headers=list(material.payload['headers']),
+                          rows=[list(row) for row in material.payload['rows']])
+            validate_chart(chart)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise DriverError('add_failed', '审核后的尺寸表数据不合格') from exc
+        return chart
+
+    @operation
+    async def add(self, module, material):
+        self._module(module)
+        chart = self._chart(material)
+        page = self.page
+        upload_btn = await self._entry()
+        # 以下页面步骤全部来自 taobao_flow._open_publish_and_upload，顺序/等待不变。
+        await self._enable_range_mode(chart)
+        await self._pause(1.2, 3.0)
+        await upload_btn.scroll_into_view_if_needed()
+        await self._guard()
+        await upload_btn.click(force=True)
+        dlg = page.locator('.next-dialog')
+        await dlg.wait_for(state='visible', timeout=15000)
+        file_input = dlg.locator('input[type=file][accept=".xls,.xlsx"]')
+        await file_input.wait_for(state='attached', timeout=10000)
+        await self._pause(0.8, 2.0)
+        await self._guard()
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as td:
+            async with page.expect_download(timeout=30000) as download_info:
+                await dlg.get_by_text('点此下载模版').click(force=True)
+            template = Path(td) / 'cat_template.xls'
+            download = await download_info.value
+            await download.save_as(str(template))
+            # 纯逻辑直接导入调用，不复制模板手术或数值归一化。
+            xls_path, dropped, unmatched = write_surgery(chart, self.item_id or '尺码表', self.output_dir, template)
+            if dropped or unmatched:
+                raise DriverError('add_failed', '官方模板生成丢失字段或尺码，停止上传')
+        await self._pause(1.5, 3.5)
+        self._target()
+        await self._guard()
+        await file_input.set_input_files(str(xls_path))
+        deadline = self.clock() + 60
+        accepted = False
+        while self.clock() < deadline:
+            await self._guard()
+            if await page.get_by_text('上传文件不符合模板').count() > 0:
+                raise DriverError('template_rejected', '平台报「上传文件不符合模板」')
+            if await page.get_by_text('上传成功').count() > 0 or await page.get_by_text('快马加鞭').count() > 0:
+                accepted = True
+                break
+            await page.wait_for_timeout(1000)
+        if not accepted:
+            raise DriverError('timeout', '60 秒内未收到平台受理提示，请人工查看弹窗')
+        await self._pause(0.8, 2.0)
+        await self._guard()
+        ok_btn = dlg.get_by_role('button', name='确定')
+        count = await ok_btn.count()
+        if count > 1:
+            raise DriverError('add_failed', '上传弹窗包含多个确定按钮，无法安全继续')
+        if count == 1 and await ok_btn.is_visible():
+            await ok_btn.click(force=True)
+        deadline = self.clock() + 30
+        while self.clock() < deadline:
+            await self._guard()
+            try:
+                await verify_filled(page, chart)
+                break
+            except UploadError:
+                pass
+            await page.wait_for_timeout(500)
+        else:
+            raise DriverError('mismatch', '平台已受理，但未验证尺码表填入')
+        self.expected_chart = chart
+        self.upload_path = str(xls_path)
+        self._say('尺码表已填入页面并逐格核对')
+
+    @operation
+    async def verify(self, module, material):
+        self._module(module)
+        self._target()
+        await self._guard()
+        chart = self._chart(material)
+        try:
+            await verify_filled(self.page, chart)
+        except UploadError:
+            return False
+        return True
+
+    async def _mandatory_messages(self):
+        # 来源：taobao_list_real.SkuFiller.submit 的 body 只读操作和错误行解析。
+        body = await self.page.inner_text('body')
+        lines = [line.strip() for line in body.split('\n')
+                 if '不能为空' in line or '为必填项' in line]
+        return {line for line in lines if required_fields_from_errors([line])}
+
+    @operation
+    async def submit(self):
+        self._target()
+        await self._guard()
+        if self._submitted:
+            raise DriverError('unknown', '这个编辑副本已经尝试提交，禁止重复提交')
+        if self.expected_chart is None:
+            raise DriverError('add_failed', '没有已填入且核对过的尺寸表，拒绝提交')
+        # 来源：verification.pending_result；监听在点击前安装，旧提示不算本次保存。
+        self.pending = await pending_result(self.page, self.expected_chart, self.upload_path, '等待本次保存确认')
+        self._before_errors = await self._mandatory_messages()
+        # 来源：taobao_flow.upload(submit=True)，只保留一次点击，绝无补填/重提。
+        button = self.page.get_by_role('button', name='提交宝贝信息')
+        await button.scroll_into_view_if_needed()
+        self._submitted = True
+        try:
+            await button.click()
+        except Exception as exc:
+            raise DriverError('unknown', '已尝试提交但点击结果无法确认，必须回读，禁止重提') from exc
+
+    @operation
+    async def confirm_saved(self):
+        if self.pending is None or not self._submitted:
+            return 'unknown'
+        # 来源：taobao_flow.upload 提交后的 30s/500ms 轮询；原 confirm_saved 的证据判定。
+        deadline = self.clock() + 30
+        while self.clock() < deadline:
+            if self.page is None or self.page.is_closed() or self.page.url != self.pending.edit_url:
+                return 'unknown'
+            await self._guard()
+            try:
+                proof = await read_save_proof(self.page)
+                current_click = (proof and proof.get('token') == self.pending.verification_token
+                                 and proof.get('url') == self.pending.edit_url and proof.get('clicked'))
+                if current_click:
+                    # 只读来源：SkuFiller.submit。与点击前完整错误行比较，不补填、不重提。
+                    new_errors = await self._mandatory_messages() - self._before_errors
+                    if new_errors:
+                        raise DriverError('mandatory_fields', '\n'.join(sorted(new_errors)))
+                    if proof.get('error'):
+                        if required_fields_from_errors([proof['error']]):
+                            raise DriverError('mandatory_fields', proof['error'])
+                        return 'failed'
+                await confirm_saved(self.pending)
+                return 'success'
+            except UploadError:
+                pass
+            await self.page.wait_for_timeout(500)
+        return 'unknown'
+
+    @operation
+    async def readback(self, module, material):
+        self._module(module)
+        await self._entry()
+        return await self.verify(module, material)
+
+    @operation
+    async def close(self):
+        if self.page is not None:
+            # 来源：taobao_flow.upload 演练关闭；只关闭本驱动新建的标签页，不保存。
+            await self.page.close()
+            self.page = None
+
+    async def shutdown(self):
+        """CLI/拥有会话的调用方在批次结束时释放会话，不影响已有 CDP 标签页。"""
+        try:
+            await self.close()
+        finally:
+            await self.session.close()

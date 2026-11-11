@@ -64,3 +64,27 @@ MACHINE=一号机 .venv/bin/python tools/failure_report.py --issue
 
 代码取自 `~/电商工具箱` 2026-11-09 晚的工作区（提交 `d081e8c` + 当天未提交的修复：发货地限定、
 选图失败留证、必填字段对行、WebP 识别）。旧仓库的其他功能（界面、桥、别的执行器）不在这里。
+
+## 开发环境
+
+统一开发环境使用 Python 3.11。在仓库根目录创建虚拟环境并安装根 `requirements.txt`，其中已合并上架侧和尺码表工具的依赖，无需再安装第二份。以下安装命令供新环境使用；已有配置好的 `.venv` 可直接跑测试。
+
+macOS：
+
+```bash
+python3.11 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pytest -q
+```
+
+Windows（PowerShell，已安装 Python 3.11）：
+
+```powershell
+py -3.11 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe -m pytest -q
+```
+
+根目录的一条 pytest 命令会收集 `services/task-runner/tests` 和 `sizechart-tool/tests`，默认测试不启动浏览器、不访问网络。`sizechart-tool/requirements.txt` 保留，尺码表工具仍可按自己的 README 单独安装、运行和测试。
+
+全仓 Python 源码须保持 Python 3.9 语法兼容；统一回归在 Python 3.11 下运行。

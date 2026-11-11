@@ -1,4 +1,4 @@
-"""开发用中文命令行；与后续界面共用离线引擎。"""
+"""开发用中文命令行；与界面共用引擎和真实页面放行规则。"""
 import argparse
 import asyncio
 import json
@@ -9,6 +9,7 @@ from pathlib import Path
 from .compat import sanitize
 from .core.paths import data_dir
 from .core.validation import DEFAULT_MIN_ITEM_ID_DIGITS, validate_min_item_id_digits
+from .engine.driver import DriverError
 from .models import MODULE_LABELS, MODULE_ORDER, STATUS_LABELS, Task
 
 RESULT_LABELS = dict(STATUS_LABELS, ready="可做", completed="已结束", dry="演练完成",
@@ -16,7 +17,7 @@ RESULT_LABELS = dict(STATUS_LABELS, ready="可做", completed="已结束", dry="
                      unknown="结果不明")
 
 def parser():
-    result = argparse.ArgumentParser(prog="python -m toolbox", description="淘宝链接优化工具：阶段 2 离线假驱动")
+    result = argparse.ArgumentParser(prog="python -m toolbox", description="淘宝链接优化工具：假驱动 / 受验证登记限制的真实驱动")
     result.add_argument("--db", type=Path, default=data_dir() / "state.sqlite3", help="状态库路径（所有命令共用）")
     result.add_argument("--min-item-id-digits", type=int, default=DEFAULT_MIN_ITEM_ID_DIGITS,
                         help="宝贝ID最少位数，默认9；所有登记与运行入口共用")
@@ -40,15 +41,20 @@ def parser():
     precheck = sub.add_parser("precheck", help="离线预检并展示每个启用模块的结果")
     precheck.add_argument("--plan", type=Path)
     precheck.add_argument("--ids", nargs="+", help="只检查这些宝贝ID")
-    run = sub.add_parser("run", help="用假驱动运行任务")
+    run = sub.add_parser("run", help="运行任务；真实页面未验证的模块只允许演练")
     run.add_argument("--driver", choices=("fake", "real"), default="fake")
     run.add_argument("--plan", type=Path)
     run.add_argument("--mode", choices=("dry", "confirm", "auto"))
     run.add_argument("--scope", choices=("all", "selected", "failed", "unfinished"), default="all")
     run.add_argument("--ids", nargs="+")
-    run.add_argument("--confirm-auto", action="store_true", help="再次确认自动模式；本阶段只操作假页面")
+    run.add_argument("--confirm-auto", action="store_true", help="再次确认自动模式；仍须通过真实页面验证登记")
     run.add_argument("--scenario", type=Path, help="假驱动故障配置 JSON：initial / faults")
     run.add_argument("--run-dir", type=Path, help="留底和报告目录；默认在状态库旁的 runs")
+    run.add_argument("--browser-connection", choices=("launch", "cdp"), default="launch",
+                     help="真实驱动：独立档案启动 / 接入已有调试浏览器")
+    run.add_argument("--cdp-url", help="cdp 连接地址，例如 http://127.0.0.1:19222")
+    run.add_argument("--browser-channel", choices=("msedge", "chrome"),
+                     help="启动的浏览器；默认 Windows Edge、macOS Chrome")
     sub.add_parser("status", help="读取任务及七个模块状态")
     report = sub.add_parser("report", help="重新导出某次运行的 Excel 报告")
     report.add_argument("--run-id", help="省略则导出最近一次运行")
@@ -94,16 +100,13 @@ def _confirm(evidence):
         print("  {}：核对通过；留底 {}".format(
             MODULE_LABELS[module["module"]], module.get("baseline_path", "")))
     try:
-        answer = input("输入「提交」保存假页面，或回车跳过：").strip()
+        answer = input("输入「提交」保存本链接，或回车跳过：").strip()
     except EOFError:
         answer = ""
     return "submit" if answer in ("提交", "submit") else "skip"
 
 
 def execute(args):
-    # 在建库之前拒绝真实驱动，不启动任何浏览器。
-    if args.command == "run" and args.driver == "real":
-        raise ValueError("真实驱动尚未实现；阶段 2 只能使用 --driver fake")
     validate_min_item_id_digits(args.min_item_id_digits)
     from .state import StateStore
     from .materials import MaterialSettings, import_tasks, precheck_task, scan_root
@@ -153,20 +156,51 @@ def execute(args):
         if errors:
             raise PlanError(errors)
         if plan["run_mode"] == "auto" and not args.confirm_auto:
-            raise ValueError("自动模式需要再次确认：请添加 --confirm-auto（仅操作假页面）")
+            raise ValueError("自动模式需要再次确认：请添加 --confirm-auto")
         if args.scope == "selected" and not args.ids:
             raise ValueError("指定范围需要 --ids 宝贝ID")
         if args.ids and args.scope != "selected":
             raise ValueError("--ids 必须同时使用 --scope selected，避免范围歧义")
         scenario = {}
+        if args.driver == "real" and args.scenario:
+            raise ValueError("--scenario 只适用于假驱动")
         if args.scenario:
             scenario = json.loads(args.scenario.read_text(encoding="utf-8"))
             if not isinstance(scenario, dict) or set(scenario) - {"initial", "faults"}:
                 raise ValueError("假驱动配置只能包含 initial 和 faults")
+        session = None
+        if args.driver == "real":
+            from .core.browser import BrowserSession, BrowserSettings
+            from .drivers.real import RealDriver
+            from .engine.real_gate import guard_driver_plan
+            # 只检查类的能力声明；建库、启动会话和任何页面调用之前拒绝。
+            guard_driver_plan(RealDriver, plan)
+            settings = BrowserSettings(connection=args.browser_connection,
+                                       cdp_url=args.cdp_url, channel=args.browser_channel)
+            session = BrowserSession(settings, status_callback=lambda message: _events({
+                "type": "browser_status", "message": message}))
+            driver = RealDriver(session, output_dir=(args.run_dir or args.db.parent / "runs") / "real",
+                                status_callback=lambda message: _events({"type": "browser_status", "message": message}))
+        else:
+            driver = FakeDriver(**scenario)
         with StateStore(args.db, min_item_id_digits=args.min_item_id_digits) as store:
-            engine = Engine(FakeDriver(**scenario), store, event_callback=_events,
+            engine = Engine(driver, store, event_callback=_events,
                             confirm_callback=_confirm, run_dir=args.run_dir)
-            outcome = asyncio.run(engine.run_batch(plan=plan, scope=args.scope, selected_ids=args.ids))
+            async def run_and_close():
+                completed = None
+                try:
+                    completed = await engine.run_batch(plan=plan, scope=args.scope, selected_ids=args.ids)
+                finally:
+                    if session is not None:
+                        try:
+                            await session.close()
+                        except DriverError as exc:
+                            if completed is not None:
+                                raise DriverError(exc.kind, "{}；运行编号：{}；报告：{}".format(
+                                    exc, completed["run_id"], completed.get("report_path", ""))) from exc
+                            raise
+                return completed
+            outcome = asyncio.run(run_and_close())
         print("运行编号：{}；结果：{}；报告：{}".format(
             outcome["run_id"], RESULT_LABELS.get(outcome["status"], outcome["status"]),
             outcome.get("report_path", "")))
@@ -217,6 +251,6 @@ def main(argv=None):
     args = parser().parse_args(argv)
     try:
         return execute(args)
-    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, DriverError) as exc:
         print("错误：{}".format(sanitize(exc)), file=sys.stderr)
         return 2

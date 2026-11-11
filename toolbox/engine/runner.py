@@ -17,6 +17,7 @@ from toolbox.modules import MODULES
 from toolbox.report import export_report, save_baseline
 from .driver import ATTENTION_KINDS, DriverError
 from .plan import PlanError, default_plan, validate_plan
+from .real_gate import guard_driver_plan
 
 
 class _Stopped(Exception):
@@ -267,8 +268,7 @@ class Engine:
             raise PlanError(errors)
         if scope not in ("all", "selected", "failed", "unfinished"):
             raise ValueError("范围必须是 all、selected、failed 或 unfinished")
-        if not getattr(self.driver, "is_fake", False):
-            raise NotImplementedError("真实驱动尚未实现；本阶段仅允许假驱动")
+        guard_driver_plan(self.driver, plan)
         with self._run_guard():
             tasks = list(self.store.list_tasks() if tasks is None else tasks)
             ids = [task.item_id for task in tasks]
@@ -306,7 +306,8 @@ class Engine:
             self._opened_items = 0
             self._pacing_due = False
             started = self.clock()
-            run_id = self.store.start_run(plan, started_at=started.isoformat(), driver="fake", scope=scope)
+            run_id = self.store.start_run(plan, started_at=started.isoformat(),
+                                         driver="fake" if self.driver.is_fake else "real", scope=scope)
             items = []
             status, stopped_reason = "completed", ""
             consecutive = 0

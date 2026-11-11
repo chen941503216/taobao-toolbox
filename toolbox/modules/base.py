@@ -8,8 +8,8 @@ class Module:
         self.name = name
 
     def precheck(self, task, settings=None):
-        from toolbox.materials import precheck_task
-        return precheck_task(task, settings)[self.name]
+        from toolbox.materials import precheck_module
+        return precheck_module(task, self.name, settings)
 
     async def read_current(self, driver):
         return await driver.read_current(self.name)

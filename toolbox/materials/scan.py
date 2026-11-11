@@ -1,11 +1,14 @@
 """从目录或两列表格创建任务，不访问平台。"""
 import csv
+import io
 import re
 import zipfile
 from pathlib import Path
 from xml.etree.ElementTree import ParseError
 
 from toolbox.models import ScanResult, Task
+from toolbox.core.validation import (DEFAULT_MIN_ITEM_ID_DIGITS, validate_item_id,
+                                     validate_min_item_id_digits)
 
 
 def _deduplicate(result):
@@ -20,7 +23,8 @@ def _deduplicate(result):
     return result
 
 
-def scan_root(root):
+def scan_root(root, *, min_item_id_digits=DEFAULT_MIN_ITEM_ID_DIGITS):
+    validate_min_item_id_digits(min_item_id_digits)
     root = Path(root).expanduser().resolve()
     result = ScanResult()
     if not root.is_dir():
@@ -31,12 +35,19 @@ def scan_root(root):
         for folder in children:
             if not folder.is_dir():
                 continue
-            match = re.match(r"([0-9]+)(.*)", folder.name)
+            match = re.fullmatch(r"([0-9]+)(?:_(.*))?", folder.name)
             if match is None:
                 result.unrecognized.append(str(folder))
+                result.errors.append("目录 {} 无法识别：名称须为 <宝贝ID> 或 <宝贝ID>_<备注>，ID 后只能是结尾或下划线".format(folder))
                 continue
             item_id, note = match.groups()
-            result.tasks.append(Task(item_id, folder, note.lstrip("_")))
+            try:
+                validate_item_id(item_id, min_item_id_digits)
+            except ValueError as exc:
+                result.unrecognized.append(str(folder))
+                result.errors.append("目录 {} 无法识别：{}".format(folder, exc))
+                continue
+            result.tasks.append(Task(item_id, folder, note or ""))
     except OSError as exc:
         result.errors.append("读取素材根目录失败：{}".format(exc))
     return _deduplicate(result)
@@ -44,8 +55,13 @@ def scan_root(root):
 
 def _rows(path):
     if path.suffix.lower() == ".csv":
-        with path.open("r", encoding="utf-8-sig", newline="") as stream:
-            yield from csv.reader(stream)
+        # 完整解码成功之后再产出行，避免后半段解码失败时重复导入前半段。
+        data = path.read_bytes()
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode("gb18030")
+        yield from csv.reader(io.StringIO(text, newline=""))
     elif path.suffix.lower() == ".xlsx":
         from openpyxl import load_workbook
         book = load_workbook(path, read_only=True, data_only=False)
@@ -57,19 +73,33 @@ def _rows(path):
         raise ValueError("任务表仅支持 .csv 或 .xlsx")
 
 
-def import_tasks(path):
+def _blank(value):
+    return value is None or isinstance(value, str) and not value.strip()
+
+
+def _without_empty_tail(row):
+    values = list(row)
+    # 始终保留前两列，空目录仍须产生“素材目录不能为空”的错误。
+    while len(values) > 2 and _blank(values[-1]):
+        values.pop()
+    return values
+
+
+def import_tasks(path, *, min_item_id_digits=DEFAULT_MIN_ITEM_ID_DIGITS):
     """表头为 宝贝ID、素材目录；相对目录以表格所在目录为基准。"""
+    validate_min_item_id_digits(min_item_id_digits)
     path = Path(path).expanduser().resolve()
     result = ScanResult()
     try:
         rows = iter(_rows(path))
         header = next(rows, None)
-        if header is None or list(header) != ["宝贝ID", "素材目录"]:
+        if header is None or _without_empty_tail(header) != ["宝贝ID", "素材目录"]:
             result.errors.append("表格必须只有两列，表头依次为「宝贝ID」「素材目录」")
             return result
         for number, row in enumerate(rows, start=2):
-            if not row or all(value is None or value == "" for value in row):
+            if not row or all(_blank(value) for value in row):
                 continue
+            row = _without_empty_tail(row)
             if len(row) != 2:
                 result.errors.append("第 {} 行必须只有两列".format(number))
                 continue
@@ -79,8 +109,10 @@ def import_tasks(path):
                     result.errors.append("第 {} 行数字型宝贝ID 超过 Excel 的 15 位精度，请核对原ID并以文本重新导入".format(number))
                     continue
                 item_id = str(item_id)
-            if not isinstance(item_id, str) or not re.fullmatch(r"[0-9]+", item_id):
-                result.errors.append("第 {} 行宝贝ID 必须是纯数字；长ID请在表格中存为文本".format(number))
+            try:
+                validate_item_id(item_id, min_item_id_digits)
+            except ValueError as exc:
+                result.errors.append("第 {} 行{}；长ID请在表格中存为文本".format(number, exc))
                 continue
             if not isinstance(directory, str) or not directory.strip():
                 result.errors.append("第 {} 行素材目录不能为空".format(number))

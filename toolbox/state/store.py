@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from toolbox.compat import sanitize
+from toolbox.core.validation import DEFAULT_MIN_ITEM_ID_DIGITS, validate_item_id, validate_min_item_id_digits
 from toolbox.models import MODULE_ORDER, STATUS_LABELS, Task
 
 
@@ -58,8 +59,9 @@ def dump(value):
 class StateStore:
     """公开写方法仅供引擎/工作线程调用；sqlite 自身拒绝跨线程使用。"""
 
-    def __init__(self, path, readonly=False):
+    def __init__(self, path, readonly=False, *, min_item_id_digits=DEFAULT_MIN_ITEM_ID_DIGITS):
         self.path = Path(path)
+        self.min_item_id_digits = validate_min_item_id_digits(min_item_id_digits)
         self.readonly = readonly
         if readonly:
             self.connection = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)
@@ -112,6 +114,12 @@ class StateStore:
                 note_id INTEGER PRIMARY KEY AUTOINCREMENT, time TEXT NOT NULL,
                 item_id TEXT NOT NULL, module TEXT, run_id TEXT, text TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS submission_resolutions (
+                run_id TEXT NOT NULL REFERENCES runs(run_id),
+                item_id TEXT NOT NULL REFERENCES tasks(item_id),
+                outcome TEXT NOT NULL, reason TEXT NOT NULL, resolved_at TEXT NOT NULL,
+                PRIMARY KEY(run_id, item_id)
+            );
             CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
                 BEGIN SELECT RAISE(ABORT, '事件日志只允许追加'); END;
             CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
@@ -145,8 +153,7 @@ class StateStore:
 
     def upsert_task(self, task):
         self._write()
-        if not isinstance(task.item_id, str) or not re.fullmatch(r"[0-9]+", task.item_id):
-            raise ValueError("宝贝ID必须是纯数字字符串")
+        validate_item_id(task.item_id, self.min_item_id_digits)
         now = timestamp()
         with self.connection:
             self.connection.execute(
@@ -176,7 +183,7 @@ class StateStore:
         self._write()
         prior = self.get_module(item_id, module)
         changed = prior["fingerprint"] != fingerprint
-        if changed:
+        if changed and prior["status"] != "attention":
             # 素材变化使旧结果失效；不影响同链接其他模块或历史运行快照。
             self.set_module(item_id, module, "pending", fingerprint=fingerprint,
                             reason="素材内容已变化，需要重新预检")
@@ -251,12 +258,62 @@ class StateStore:
         return [self._unpack(row) for row in self.connection.execute("SELECT * FROM run_modules WHERE run_id=? ORDER BY item_id,module", (run_id,))]
 
     def daily_count(self, day):
-        """每日额度按实际开始的链接计数，重试同链接不重复计数。"""
+        """每日额度只计成功打开编辑页的运行链接，重试不重复计数。"""
         if hasattr(day, "isoformat"):
             day = day.isoformat()
-        rows = self.connection.execute("SELECT fields FROM run_items WHERE substr(started_at,1,10)=?", (str(day)[:10],))
-        # 不依赖可选 JSON1 扩展；已完成断点快照 counted=False 不占尝试名额。
-        return sum(json.loads(row[0]).get("counted") is not False for row in rows)
+        rows = self.connection.execute("SELECT started_at,fields FROM run_items")
+        count = 0
+        for row in rows:
+            fields = json.loads(row["fields"])
+            when = fields.get("opened_at", row["started_at"])
+            if fields.get("counted") is True and when[:10] == str(day)[:10]:
+                count += 1
+        return count
+
+    def submission_history(self, item_id=None):
+        """提交意图及独立人工结论；不改写原运行快照。"""
+        sql = "SELECT * FROM run_items"
+        args = ()
+        if item_id is not None:
+            sql += " WHERE item_id=?"
+            args = (item_id,)
+        rows = self.connection.execute(sql + " ORDER BY rowid", args)
+        resolved = {(r[0], r[1]) for r in self.connection.execute(
+            "SELECT run_id,item_id FROM submission_resolutions")}
+        history = []
+        for row in rows:
+            item = self._unpack(row)
+            if item.get("submission_started"):
+                item["manually_resolved"] = (item["run_id"], item["item_id"]) in resolved
+                history.append(item)
+        return history
+
+    def unresolved_submissions(self):
+        return {item["item_id"]: item for item in self.submission_history()
+                if not item.get("submission_resolved") and not item["manually_resolved"]}
+
+    def apply_manual_action(self, item_id, modules, action, reason, outcome=None, source_run_id=None):
+        """引擎持运行锁调用；状态、人工结论和审计事件原子写入。"""
+        self._write()
+        now = timestamp()
+        status = "done" if outcome == "saved" else "pending"
+        event = safe_data(dict(type=action, item_id=item_id, reason=reason,
+                               outcome=outcome, modules=modules, source_run_id=source_run_id))
+        with self.connection:
+            for module in modules:
+                self._module(module["module"])
+                self.connection.execute(
+                    "UPDATE modules SET status=?,fingerprint=?,fields=?,updated_at=? WHERE item_id=? AND module=?",
+                    (status, module["fingerprint"], dump(safe_data({"reason": reason, "action": action})),
+                     now, item_id, module["module"]))
+            if action == "resolve" and source_run_id is not None:
+                self.connection.execute("INSERT INTO submission_resolutions VALUES(?,?,?,?,?)",
+                                        (source_run_id, item_id, outcome, sanitize(reason), now))
+            self.connection.execute(
+                "INSERT INTO events(time,item_id,action,result,fields) VALUES(?,?,?,?,?)",
+                (now, item_id, action, status, dump(event)))
+        return dict(item_id=item_id, action=action, outcome=outcome, reason=sanitize(reason),
+                    modules=[m["module"] for m in modules], source_run_id=source_run_id)
 
     def record_event(self, event):
         self._write()

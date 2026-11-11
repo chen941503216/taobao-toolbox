@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .compat import sanitize
 from .core.paths import data_dir
+from .core.validation import DEFAULT_MIN_ITEM_ID_DIGITS, validate_min_item_id_digits
 from .models import MODULE_LABELS, MODULE_ORDER, STATUS_LABELS, Task
 
 RESULT_LABELS = dict(STATUS_LABELS, ready="可做", completed="已结束", dry="演练完成",
@@ -17,6 +18,8 @@ RESULT_LABELS = dict(STATUS_LABELS, ready="可做", completed="已结束", dry="
 def parser():
     result = argparse.ArgumentParser(prog="python -m toolbox", description="淘宝链接优化工具：阶段 2 离线假驱动")
     result.add_argument("--db", type=Path, default=data_dir() / "state.sqlite3", help="状态库路径（所有命令共用）")
+    result.add_argument("--min-item-id-digits", type=int, default=DEFAULT_MIN_ITEM_ID_DIGITS,
+                        help="宝贝ID最少位数，默认9；所有登记与运行入口共用")
     sub = result.add_subparsers(dest="command", required=True)
     scan = sub.add_parser("scan", help="扫描素材根目录并登记任务")
     scan.add_argument("root", type=Path)
@@ -26,6 +29,14 @@ def parser():
     add.add_argument("item_id")
     add.add_argument("material_dir", type=Path)
     add.add_argument("--note", default="")
+    resolve = sub.add_parser("resolve", help="登记人工核查结论，解除提交意图或待人工状态")
+    resolve.add_argument("item_id")
+    resolve.add_argument("outcome", choices=("saved", "not_saved"), help="人工确认已保存 / 未保存")
+    resolve.add_argument("--reason", required=True, help="人工核查依据与原因，不能为空")
+    reset = sub.add_parser("reset", help="把指定模块改回待办，强制下次重跑")
+    reset.add_argument("item_id")
+    reset.add_argument("--modules", required=True, help="模块名，多个用逗号分隔")
+    reset.add_argument("--reason", required=True, help="重置原因，不能为空")
     precheck = sub.add_parser("precheck", help="离线预检并展示每个启用模块的结果")
     precheck.add_argument("--plan", type=Path)
     precheck.add_argument("--ids", nargs="+", help="只检查这些宝贝ID")
@@ -64,6 +75,7 @@ def _events(event):
     labels = {"item_start": "开始链接", "module_start": "开始模块", "module_result": "模块结果",
               "waiting": "等待", "attention": "需要人工", "batch_end": "批次结束",
               "item_skipped": "跳过链接", "save_unknown": "保存结果不明",
+              "wait_start": "开始等待", "wait_end": "等待结束", "paused": "已暂停", "resumed": "已继续",
               "callback_error": "界面事件回调异常"}
     kind = event.get("type", "进度")
     message = event.get("message", "")
@@ -92,8 +104,9 @@ def execute(args):
     # 在建库之前拒绝真实驱动，不启动任何浏览器。
     if args.command == "run" and args.driver == "real":
         raise ValueError("真实驱动尚未实现；阶段 2 只能使用 --driver fake")
+    validate_min_item_id_digits(args.min_item_id_digits)
     from .state import StateStore
-    from .materials import import_tasks, precheck_task, scan_root
+    from .materials import MaterialSettings, import_tasks, precheck_task, scan_root
     from .engine.tasks import register_tasks
 
     if args.command == "plan":
@@ -106,14 +119,29 @@ def execute(args):
             tasks = [Task(args.item_id, args.material_dir.resolve(), args.note)]
             issues = False
         else:
-            result = scan_root(args.root) if args.command == "scan" else import_tasks(args.path)
+            result = (scan_root(args.root, min_item_id_digits=args.min_item_id_digits)
+                      if args.command == "scan" else
+                      import_tasks(args.path, min_item_id_digits=args.min_item_id_digits))
             _print_scan(result)
             tasks = result.tasks
             issues = bool(result.unrecognized or result.errors)
-        with StateStore(args.db) as store:
+        with StateStore(args.db, min_item_id_digits=args.min_item_id_digits) as store:
             count = register_tasks(store, tasks)
         print("已登记 {} 个任务；状态库：{}".format(count, args.db))
         return 1 if issues else 0
+    if args.command in ("resolve", "reset"):
+        from .engine import Engine, FakeDriver
+        with StateStore(args.db, min_item_id_digits=args.min_item_id_digits) as store:
+            engine = Engine(FakeDriver(), store)
+            if args.command == "resolve":
+                outcome = engine.resolve(args.item_id, args.outcome, args.reason)
+            else:
+                modules = [module.strip() for module in args.modules.split(",")]
+                outcome = engine.reset(args.item_id, modules, args.reason)
+        print("宝贝 {} 已登记人工处理：{}；模块：{}".format(
+            args.item_id, args.outcome if args.command == "resolve" else "重置待办",
+            "、".join(MODULE_LABELS[module] for module in outcome["modules"])))
+        return 0
     if args.command == "run":
         from .engine import Engine
         from .engine.fake import FakeDriver
@@ -135,7 +163,7 @@ def execute(args):
             scenario = json.loads(args.scenario.read_text(encoding="utf-8"))
             if not isinstance(scenario, dict) or set(scenario) - {"initial", "faults"}:
                 raise ValueError("假驱动配置只能包含 initial 和 faults")
-        with StateStore(args.db) as store:
+        with StateStore(args.db, min_item_id_digits=args.min_item_id_digits) as store:
             engine = Engine(FakeDriver(**scenario), store, event_callback=_events,
                             confirm_callback=_confirm, run_dir=args.run_dir)
             outcome = asyncio.run(engine.run_batch(plan=plan, scope=args.scope, selected_ids=args.ids))
@@ -145,7 +173,7 @@ def execute(args):
         unsuccessful = any(item["status"] in ("invalid", "failed", "attention", "pending")
                            for item in outcome.get("items", []))
         return 0 if outcome["status"] in ("done", "completed", "dry", "skipped") and not unsuccessful else 1
-    with StateStore(args.db, readonly=True) as store:
+    with StateStore(args.db, readonly=True, min_item_id_digits=args.min_item_id_digits) as store:
         if args.command == "status":
             for task in store.list_tasks():
                 print(sanitize("{} {}".format(task.item_id, task.note)))
@@ -163,7 +191,7 @@ def execute(args):
             invalid = False
             for task in tasks:
                 print("宝贝 {}".format(task.item_id))
-                checks = precheck_task(task)
+                checks = precheck_task(task, MaterialSettings(min_item_id_digits=args.min_item_id_digits))
                 for module in MODULE_ORDER:
                     if not plan["modules"][module]["enabled"]:
                         continue

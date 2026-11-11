@@ -1,5 +1,5 @@
 """任务写入入口；阶段 3 应在常驻引擎线程调用。"""
-import re
+from toolbox.core.validation import validate_item_id
 
 
 def register_tasks(store, tasks):
@@ -7,8 +7,7 @@ def register_tasks(store, tasks):
     tasks = list(tasks)
     seen = set()
     for task in tasks:
-        if not isinstance(task.item_id, str) or not re.fullmatch(r"[0-9]+", task.item_id):
-            raise ValueError("宝贝ID必须是纯数字：{}".format(task.item_id))
+        validate_item_id(task.item_id, store.min_item_id_digits)
         if task.item_id in seen:
             raise ValueError("同一次导入出现重复宝贝ID：{}".format(task.item_id))
         seen.add(task.item_id)

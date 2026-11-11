@@ -11,8 +11,9 @@ from typing import Dict
 from PIL import Image
 
 from toolbox.compat import setup_legacy_paths
+from toolbox.core.validation import DEFAULT_MIN_ITEM_ID_DIGITS, validate_item_id, validate_min_item_id_digits
 from toolbox.models import MODULE_ORDER, Precheck
-from .naming import content_fingerprint, fingerprint_files, image_space_name, video_space_name
+from .naming import FingerprintCache, content_fingerprint, fingerprint_files, image_space_name, video_space_name
 
 setup_legacy_paths()
 from task_runner.executors import taobao_list_real as legacy_images
@@ -26,8 +27,13 @@ class MaterialSettings:
     # 默认值未经真实页面确认。视频宽高比沿用旧函数已内置的 2% 容差。
     max_image_bytes: int = 10 * 1024 * 1024
     ratio_tolerance: float = 0.02
+    max_image_name_length: int = 32
+    min_item_id_digits: int = DEFAULT_MIN_ITEM_ID_DIGITS
 
     def __post_init__(self):
+        validate_min_item_id_digits(self.min_item_id_digits)
+        if isinstance(self.max_image_name_length, bool) or not isinstance(self.max_image_name_length, int) or self.max_image_name_length <= 0:
+            raise ValueError("图片空间名长度上限必须是大于零的整数")
         if isinstance(self.max_image_bytes, bool) or not isinstance(self.max_image_bytes, int) or self.max_image_bytes <= 0:
             raise ValueError("图片文件大小上限必须是大于零的整数字节数")
         if isinstance(self.ratio_tolerance, bool) or not isinstance(self.ratio_tolerance, (int, float)) or not math.isfinite(self.ratio_tolerance) or not 0 <= self.ratio_tolerance < 1:
@@ -40,6 +46,22 @@ _FOLDERS = {"images_11": ("主图1x1", "1:1主图"),
 _RATIOS = {"images_11": 1.0, "images_34": 3 / 4, "long_image": 2 / 3}
 
 
+def _natural_key(path):
+    # 最后的原始名称打破 1/01 等数值相同的平局，避免依赖目录枚举顺序。
+    parts = tuple((1, int(part)) if part.isdigit() else (0, part.casefold())
+                  for part in re.split(r"([0-9]+)", path.name))
+    return parts, path.name
+
+
+def _system_file(path):
+    return path.name.casefold() in {"thumbs.db", "desktop.ini", ".ds_store"} or path.name.startswith((".", "~$"))
+
+
+def _files_fingerprint(files, cache):
+    # 无缓存时保留原公共函数的一参数调用，兼容既有调用方与故障注入。
+    return fingerprint_files(files) if cache is None else fingerprint_files(files, cache=cache)
+
+
 def _choose(root, names, directory):
     candidates = [root / name for name in names if (root / name).exists()]
     if len(candidates) > 1:
@@ -50,7 +72,7 @@ def _choose(root, names, directory):
     if directory:
         if not source.is_dir():
             raise ValueError("{} 应是素材目录".format(source.name))
-        return sorted((path for path in source.iterdir() if not path.name.startswith(".")), key=lambda path: path.name)
+        return sorted((path for path in source.iterdir() if not _system_file(path)), key=_natural_key)
     if not source.is_file():
         raise ValueError("{} 应是素材文件".format(source.name))
     return candidates
@@ -79,17 +101,15 @@ def _check_image(path, settings):
     return size
 
 
-def _images(task, module, settings):
+def _images(task, module, settings, cache=None):
     result = Precheck(module, "no_material", reasons=["无素材，跳过"])
     root = task.material_dir
     files = []
     try:
-        files = _choose(root, ("长图.jpg", "竖图.jpg"), False) if module == "long_image" else _choose(root, _FOLDERS[module], True)
+        files = _choose(root, ("长图.jpg", "长图.png", "长图.jpeg", "竖图.jpg"), False) if module == "long_image" else _choose(root, _FOLDERS[module], True)
         if not files:
             return result
-        result.fingerprint = fingerprint_files(files)
-        if module in ("images_11", "images_34") and not 1 <= len(files) <= 5:
-            raise ValueError("主图必须有 1 至 5 张，当前 {} 张".format(len(files)))
+        result.fingerprint = _files_fingerprint(files, cache)
         accepted, notes = [], []
         colors = set()
         for path in files:
@@ -105,13 +125,18 @@ def _images(task, module, settings):
                     raise ValueError("SKU 颜色文件名重复：{}".format(color))
                 colors.add(color.casefold())
             accepted.append(path)
+        # 先验证文件，让混入的普通非图片明确报告文件名，不能被张数错误盖住。
+        if module in ("images_11", "images_34") and not 1 <= len(files) <= 5:
+            raise ValueError("主图必须有 1 至 5 张，当前 {} 张".format(len(files)))
         result.files = accepted
         result.reasons = notes
         if not accepted:
             result.reasons.append("全部详情图均为超长图，无可用素材，跳过且不删除原图")
             return result
         result.status = "ready"
-        result.payload = {"names": [image_space_name(task.item_id, module, i, path) for i, path in enumerate(accepted, 1)]}
+        result.payload = {"names": [image_space_name(task.item_id, module, i, path,
+                                  max_stem_length=settings.max_image_name_length, cache=cache)
+                                  for i, path in enumerate(accepted, 1)]}
         if module == "sku_images":
             result.payload["colors"] = [path.stem for path in accepted]
         return result
@@ -120,19 +145,19 @@ def _images(task, module, settings):
         return result
 
 
-def _video(task):
+def _video(task, cache=None):
     result = Precheck("video", "no_material", reasons=["无素材，跳过"])
     path = task.material_dir / "视频.mp4"
     if not path.exists():
         return result
     try:
-        result.fingerprint = fingerprint_files([path])
+        result.fingerprint = _files_fingerprint([path], cache)
         meta = legacy_video.parse_mp4(path)
         problems = legacy_video.video_problems(meta)
         if problems:
             raise ValueError("；".join(problems))
         result.status, result.reasons, result.files = "ready", [], [path]
-        result.payload = {"metadata": meta, "name": video_space_name(task.item_id, path)}
+        result.payload = {"metadata": meta, "name": video_space_name(task.item_id, path, cache=cache)}
     except (OSError, ValueError, struct.error, IndexError) as exc:
         result.status, result.reasons = "invalid", ["视频不合格：{}".format(exc)]
     return result
@@ -156,7 +181,7 @@ def _review_data(data):
     validate_chart(Chart(headers, rows))
 
 
-def _size_chart(task, settings):
+def _size_chart(task, settings, cache=None):
     result = Precheck("size_chart", "no_material", reasons=["无素材，跳过"])
     review = task.material_dir / "尺码表.json"
     try:
@@ -164,7 +189,7 @@ def _size_chart(task, settings):
         files = images + ([review] if review.exists() else [])
         if not files:
             return result
-        result.fingerprint = fingerprint_files(files)
+        result.fingerprint = _files_fingerprint(files, cache)
         if not review.is_file():
             raise ValueError("只有尺码截图，没有审核结果，请先人工审核")
         if not images:
@@ -172,7 +197,7 @@ def _size_chart(task, settings):
         _check_image(images[0], settings)
         data = json.loads(review.read_text(encoding="utf-8"))
         _review_data(data)
-        if data.get("screenshot_sha256") != content_fingerprint(images[0]):
+        if data.get("screenshot_sha256") != content_fingerprint(images[0], cache):
             raise ValueError("尺码截图在审核后已变化或指纹缺失，请重新审核")
         result.status, result.reasons, result.files = "ready", [], files
         result.payload = {"headers": data["headers"], "rows": data["rows"],
@@ -199,20 +224,40 @@ def save_reviewed_chart(screenshot, headers, rows, reviewed_at=None):
     return path
 
 
-def precheck_task(task, settings=None) -> Dict[str, Precheck]:
+def precheck_module(task, module, settings=None, hash_cache=None):
+    """仅检查一个模块；可共享显式缓存，不扫描或读取其他模块素材。"""
+    if module not in MODULE_ORDER:
+        raise ValueError("未知模块：{}".format(module))
     settings = settings or MaterialSettings()
     if isinstance(settings, dict):
         settings = MaterialSettings(**settings)
-    if not isinstance(task.item_id, str) or not re.fullmatch(r"[0-9]+", task.item_id):
-        return {module: Precheck(module, "invalid", reasons=["宝贝ID 必须是纯数字文本"]) for module in MODULE_ORDER}
+    try:
+        validate_item_id(task.item_id, settings.min_item_id_digits)
+    except ValueError as exc:
+        return Precheck(module, "invalid", reasons=[str(exc)])
     if not task.material_dir.is_dir():
-        return {module: Precheck(module, "invalid", reasons=["素材目录不存在或不是目录：{}".format(task.material_dir)]) for module in MODULE_ORDER}
-    results = {}
-    for module in MODULE_ORDER:
-        if module == "video":
-            results[module] = _video(task)
-        elif module == "size_chart":
-            results[module] = _size_chart(task, settings)
-        else:
-            results[module] = _images(task, module, settings)
-    return results
+        return Precheck(module, "invalid", reasons=["素材目录不存在或不是目录：{}".format(task.material_dir)])
+    if module == "video":
+        return _video(task, hash_cache)
+    if module == "size_chart":
+        return _size_chart(task, settings, hash_cache)
+    return _images(task, module, settings, hash_cache)
+
+
+def precheck_task(task, settings=None, hash_cache=None) -> Dict[str, Precheck]:
+    return {module: precheck_module(task, module, settings, hash_cache) for module in MODULE_ORDER}
+
+
+class MaterialPrechecker:
+    """默认引擎预检器：整品检查、单模块复查共用同一个哈希缓存。"""
+    def __init__(self, settings=None):
+        self.settings = settings or MaterialSettings()
+        if isinstance(self.settings, dict):
+            self.settings = MaterialSettings(**self.settings)
+        self.hash_cache = FingerprintCache()
+
+    def __call__(self, task):
+        return precheck_task(task, self.settings, self.hash_cache)
+
+    def check_module(self, task, module):
+        return precheck_module(task, module, self.settings, self.hash_cache)

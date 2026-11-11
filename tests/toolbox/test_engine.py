@@ -46,7 +46,7 @@ def build(tmp_path, store):
 
 
 def tasks(*ids):
-    return [Task(item_id, "unused") for item_id in (ids or ("1001",))]
+    return [Task(item_id, "unused") for item_id in (ids or ("1000000000001",))]
 
 
 @pytest.mark.asyncio
@@ -56,8 +56,8 @@ async def test_rule1_all_modules_in_fixed_order_submit_once(build, store):
     assert result["status"] == "completed"
     assert driver.count("submit") == 1
     assert [c["module"] for c in driver.calls if c["action"] == "delete"] == list(MODULE_ORDER)
-    assert all(store.get_module("1001", m)["status"] == "done" for m in MODULE_ORDER)
-    assert all(store.get_module("1001", m)["baseline_path"] for m in MODULE_ORDER)
+    assert all(store.get_module("1000000000001", m)["status"] == "done" for m in MODULE_ORDER)
+    assert all(store.get_module("1000000000001", m)["baseline_path"] for m in MODULE_ORDER)
     assert all(c["action"] != "readback" for c in driver.calls[:next(i for i, c in enumerate(driver.calls) if c["action"] == "submit")])
 
 
@@ -69,7 +69,7 @@ async def test_rule2_any_pre_submit_failure_never_submits(build, action):
     assert outcome["items"][0]["status"] == "failed"
     assert driver.count("submit") == 0
     if driver.saved:
-        assert driver.saved["1001"]["images_34"] == "旧内容:images_34"
+        assert driver.saved["1000000000001"]["images_34"] == "旧内容:images_34"
 
 
 @pytest.mark.parametrize("status", ["invalid", "no_material"])
@@ -91,18 +91,18 @@ async def test_rule4_deleted_then_add_no_entry_cannot_skip_and_submit(build, sto
     await engine.run_batch(tasks(), plan)
     assert driver.count("delete", module="images_11") == 1
     assert driver.count("submit") == 0
-    assert store.get_module("1001", "images_11")["status"] == "failed"
-    assert store.get_module("1001", "images_34")["status"] == "pending"
+    assert store.get_module("1000000000001", "images_11")["status"] == "failed"
+    assert store.get_module("1000000000001", "images_34")["status"] == "pending"
 
 
 @pytest.mark.parametrize("kind", ["captcha", "slider", "login_expired", "account_mismatch"])
 @pytest.mark.asyncio
 async def test_rule5_attention_stops_whole_batch_without_retry(build, kind):
-    engine, driver, plan, _ = build([Fault("check_page", kind, item_id="1001")])
-    outcome = await engine.run_batch(tasks("1001", "1002"), plan)
+    engine, driver, plan, _ = build([Fault("check_page", kind, item_id="1000000000001")])
+    outcome = await engine.run_batch(tasks("1000000000001", "1000000000002"), plan)
     assert outcome["status"] == "attention"
-    assert driver.count("open", "1001") == 1
-    assert driver.count("open", "1002") == 0
+    assert driver.count("open", "1000000000001") == 1
+    assert driver.count("open", "1000000000002") == 0
     assert driver.count("submit") == 0
 
 
@@ -115,7 +115,7 @@ async def test_rule6_unknown_reopens_readback_never_resubmits(build, store, comm
     assert driver.count("submit") == 1
     assert driver.count("open") == 2
     assert driver.count("readback") == len(MODULE_ORDER)
-    assert store.get_module("1001", "images_11")["status"] == expected
+    assert store.get_module("1000000000001", "images_11")["status"] == expected
 
 
 @pytest.mark.asyncio
@@ -131,20 +131,20 @@ async def test_rule6_submit_timeout_never_enters_retry(build):
 async def test_rule7_only_individually_verified_modules_become_done(build, store):
     engine, driver, plan, _ = build([Fault("readback", "mismatch", module="images_11")])
     await engine.run_batch(tasks(), plan)
-    assert store.get_module("1001", "images_34")["status"] == "done"
-    assert store.get_module("1001", "images_11")["status"] == "attention"
-    assert store.get_module("1001", "video")["status"] == "done"
+    assert store.get_module("1000000000001", "images_34")["status"] == "done"
+    assert store.get_module("1000000000001", "images_11")["status"] == "attention"
+    assert store.get_module("1000000000001", "video")["status"] == "done"
     assert driver.count("submit") == 1
 
 
 @pytest.mark.asyncio
 async def test_rule9_pacing_and_retry_waits_are_not_shortened(build):
-    engine, driver, plan, time = build([Fault("open", "timeout", item_id="1001")], modules=["images_11"])
+    engine, driver, plan, time = build([Fault("open", "timeout", item_id="1000000000001")], modules=["images_11"])
     plan["pacing"]["items_per_batch"] = 2
-    await engine.run_batch(tasks("1001", "1002", "1003"), plan)
+    await engine.run_batch(tasks("1000000000001", "1000000000002", "1000000000003"), plan)
     assert sum(time.waits) == 20 + 90 + 120
-    assert driver.count("open", "1001") == 3  # 两次编辑尝试 + 一次回读
-    assert driver.count("submit", "1001") == 1
+    assert driver.count("open", "1000000000001") == 3  # 两次编辑尝试 + 一次回读
+    assert driver.count("submit", "1000000000001") == 1
 
 
 @pytest.mark.parametrize("action", ["submit", "confirm_saved"])
@@ -152,12 +152,13 @@ async def test_rule9_pacing_and_retry_waits_are_not_shortened(build):
 async def test_platform_requires_other_fields_records_original_and_never_fills(build, store, action):
     raw = "平台原文：请补填货号和面料成分"
     engine, driver, plan, _ = build([Fault(action, "mandatory_fields", message=raw)])
-    result = await engine.run_batch(tasks("1001", "1002"), plan)
-    assert result["status"] == "attention"
-    assert driver.count("submit") == 1
-    assert driver.count("open", "1002") == 0
-    assert store.get_module("1001", "images_11")["platform_text"] == raw
-    assert driver.saved["1001"]["images_11"] == "旧内容:images_11"
+    result = await engine.run_batch(tasks("1000000000001", "1000000000002"), plan)
+    assert result["status"] == "failed"
+    assert driver.count("submit", "1000000000001") == 1
+    assert driver.count("submit", "1000000000002") == 1
+    assert driver.count("open", "1000000000002") == 2
+    assert store.get_module("1000000000001", "images_11")["platform_text"] == raw
+    assert driver.saved["1000000000001"]["images_11"] == "旧内容:images_11"
     assert not any("fill" in c["action"] for c in driver.calls)
 
 
@@ -168,7 +169,7 @@ async def test_save_failure_does_not_retry_or_mark_done(build, store):
     assert result["status"] == "failed"
     assert driver.count("submit") == 1
     assert driver.count("readback") == 0
-    assert store.get_module("1001", "images_11")["status"] == "failed"
+    assert store.get_module("1000000000001", "images_11")["status"] == "failed"
 
 
 @pytest.mark.asyncio
@@ -176,8 +177,8 @@ async def test_no_entry_skip_before_delete_preserves_other_results(build, store)
     engine, driver, plan, _ = build([Fault("read_current", "no_entry", module="images_11")])
     await engine.run_batch(tasks(), plan)
     assert driver.count("delete", module="images_11") == 0
-    assert store.get_module("1001", "images_11")["status"] == "skipped"
-    assert store.get_module("1001", "images_34")["status"] == "done"
+    assert store.get_module("1000000000001", "images_11")["status"] == "skipped"
+    assert store.get_module("1000000000001", "images_34")["status"] == "done"
 
 
 @pytest.mark.asyncio
@@ -195,7 +196,7 @@ async def test_dry_run_closes_without_saving_and_is_not_done(build, store):
     assert result["items"][0]["status"] == "dry"
     assert driver.count("submit") == 0
     assert driver.working is None
-    assert store.get_module("1001", "images_11")["status"] == "pending"
+    assert store.get_module("1000000000001", "images_11")["status"] == "pending"
 
 
 @pytest.mark.parametrize("decision,submits", [("submit", 1), ("skip", 0)])
@@ -226,10 +227,10 @@ async def test_stop_before_submit_discards_working_copy(build):
         if event["type"] == "module_result":
             engine.stop()
     engine, driver, plan, _ = build(events=on_event)
-    result = await engine.run_batch(tasks("1001", "1002"), plan)
+    result = await engine.run_batch(tasks("1000000000001", "1000000000002"), plan)
     assert result["status"] == "stopped"
     assert driver.count("submit") == 0
-    assert driver.count("open", "1002") == 0
+    assert driver.count("open", "1000000000002") == 0
     assert driver.working is None
 
 
@@ -241,12 +242,12 @@ async def test_stop_after_submit_still_finishes_save_and_readback(build):
             engine.stop()
             engine.pause()
     engine, driver, plan, _ = build(driver=StopDriver())
-    result = await engine.run_batch(tasks("1001", "1002"), plan)
+    result = await engine.run_batch(tasks("1000000000001", "1000000000002"), plan)
     assert result["status"] == "stopped"
     assert result["items"][0]["status"] == "done"
     assert driver.count("confirm_saved") == 1
     assert driver.count("readback") == 7
-    assert driver.count("open", "1002") == 0
+    assert driver.count("open", "1000000000002") == 0
 
 
 @pytest.mark.asyncio
@@ -264,21 +265,21 @@ async def test_pause_resume_uses_injected_wait_and_events(build):
 
 @pytest.mark.asyncio
 async def test_daily_limit_counts_attempted_items_not_retries(build, store):
-    engine, driver, plan, _ = build([Fault("open", "timeout", item_id="1001")])
+    engine, driver, plan, _ = build([Fault("open", "timeout", item_id="1000000000001")])
     plan["pacing"]["daily_limit"] = 1
-    result = await engine.run_batch(tasks("1001", "1002"), plan)
+    result = await engine.run_batch(tasks("1000000000001", "1000000000002"), plan)
     assert result["status"] == "stopped"
     assert store.daily_count("2026-11-11") == 1
-    assert driver.count("open", "1002") == 0
+    assert driver.count("open", "1000000000002") == 0
 
 
 @pytest.mark.asyncio
 async def test_consecutive_failures_stop_before_next_link(build):
     engine, driver, plan, _ = build([Fault("open", "missing_item", times=-1)])
     plan["pacing"]["stop_after_consecutive_failures"] = 2
-    result = await engine.run_batch(tasks("1001", "1002", "1003"), plan)
+    result = await engine.run_batch(tasks("1000000000001", "1000000000002", "1000000000003"), plan)
     assert result["status"] == "stopped"
-    assert driver.count("open", "1003") == 0
+    assert driver.count("open", "1000000000003") == 0
 
 
 @pytest.mark.asyncio
@@ -306,11 +307,11 @@ async def test_selected_and_failed_scope_include_repaired_material(build, store)
     def precheck(task):
         return {m: Precheck(m, "ready", fingerprint=fingerprint[0] + m) for m in MODULE_ORDER}
     engine, driver, plan, _ = build([Fault("add", "add_failed", module="video")], checks=precheck)
-    await engine.run_batch(tasks("1001", "1002"), plan, scope="selected", selected_ids=["1001"])
-    assert driver.count("open", "1002") == 0
+    await engine.run_batch(tasks("1000000000001", "1000000000002"), plan, scope="selected", selected_ids=["1000000000001"])
+    assert driver.count("open", "1000000000002") == 0
     fingerprint[0] = "fixed"
     result = await engine.run_batch(None, plan, scope="failed")
-    assert [i["item_id"] for i in result["items"]] == ["1001"]
+    assert [i["item_id"] for i in result["items"]] == ["1000000000001"]
     assert result["items"][0]["status"] == "done"
 
 
@@ -347,16 +348,17 @@ async def test_unresolved_prior_submit_blocks_restart_even_after_material_change
     store.record_item(prior, task.item_id, "running", submission_started=True, submission_resolved=False,
                       expected_modules=[{"module": "images_11", "fingerprint": "prior-material"}])
     engine, driver, plan, _ = build()
-    result = await engine.run_batch(tasks("1001", "1002"), plan)
-    assert result["status"] == "attention"
-    assert driver.count("open") == 0
-    assert store.get_module("1001", "images_11")["fingerprint"] == "prior-material"
+    result = await engine.run_batch(tasks("1000000000001", "1000000000002"), plan)
+    assert result["status"] == "failed"
+    assert driver.count("open", "1000000000001") == 0
+    assert driver.count("submit", "1000000000002") == 1
+    assert store.get_module("1000000000001", "images_11")["fingerprint"] == "prior-material"
 
 
 @pytest.mark.asyncio
 async def test_close_failure_after_submit_does_not_reopen(build):
     engine, driver, plan, _ = build([Fault("close", "timeout")])
-    result = await engine.run_batch(tasks("1001", "1002"), plan)
+    result = await engine.run_batch(tasks("1000000000001", "1000000000002"), plan)
     assert result["status"] == "attention"
     assert driver.count("open") == 1
     assert driver.count("submit") == 1
@@ -375,7 +377,7 @@ async def test_guard_real_driver_without_any_page_call(build):
 async def test_duplicate_item_ids_refused_before_submission(build):
     engine, driver, plan, _ = build()
     with pytest.raises(ValueError, match="重复"):
-        await engine.run_batch(tasks("1001", "1001"), plan)
+        await engine.run_batch(tasks("1000000000001", "1000000000001"), plan)
     assert driver.calls == []
 
 
@@ -417,12 +419,12 @@ async def test_post_confirmation_verify_rejects_page_changes(build):
 @pytest.mark.asyncio
 async def test_attention_during_readback_prevents_further_page_reads(build, store):
     engine, driver, plan, _ = build([Fault("readback", "captcha", module="images_11")])
-    result = await engine.run_batch(tasks("1001", "1002"), plan)
+    result = await engine.run_batch(tasks("1000000000001", "1000000000002"), plan)
     assert result["status"] == "attention"
     assert driver.count("readback") == 2
-    assert driver.count("open", "1002") == 0
-    assert store.get_module("1001", "images_34")["status"] == "done"
-    assert store.get_module("1001", "video")["status"] == "attention"
+    assert driver.count("open", "1000000000002") == 0
+    assert store.get_module("1000000000001", "images_34")["status"] == "done"
+    assert store.get_module("1000000000001", "video")["status"] == "attention"
 
 
 @pytest.mark.asyncio
@@ -434,12 +436,12 @@ async def test_material_becomes_invalid_while_queued_never_opens_or_deletes(buil
                            fingerprint=m) for m in MODULE_ORDER}
     def event(data):
         if data["type"] == "waiting" and data["action"] == "item_gap":
-            invalid.add("1002")
+            invalid.add("1000000000002")
     engine, driver, plan, _ = build(checks=check, events=event, modules=["video"])
-    await engine.run_batch(tasks("1001", "1002"), plan)
-    assert driver.count("open", "1002") == 0
-    assert driver.count("delete", "1002") == 0
-    assert driver.count("submit", "1002") == 0
+    await engine.run_batch(tasks("1000000000001", "1000000000002"), plan)
+    assert driver.count("open", "1000000000002") == 0
+    assert driver.count("delete", "1000000000002") == 0
+    assert driver.count("submit", "1000000000002") == 0
 
 
 @pytest.mark.asyncio

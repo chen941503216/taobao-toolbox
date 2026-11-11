@@ -2,13 +2,38 @@
 import base64
 import hashlib
 import json
-import re
 from pathlib import Path
 
-from toolbox.models import MODULE_ORDER
+from toolbox.core.validation import validate_item_id
 
 
-def content_fingerprint(path):
+class FingerprintCache:
+    """一次引擎会话内复用未变化文件的内容哈希；不在磁盘持久化。"""
+    def __init__(self):
+        self._entries = {}
+
+    @staticmethod
+    def _signature(path):
+        stat = path.stat()
+        return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino)
+
+    def fingerprint(self, path):
+        path = Path(path).resolve()
+        before = self._signature(path)
+        cached = self._entries.get(path)
+        if cached is not None and cached[0] == before:
+            return cached[1]
+        digest = content_fingerprint(path)
+        if self._signature(path) != before:
+            self._entries.pop(path, None)
+            raise ValueError("{} 在计算指纹期间发生变化，请重新预检".format(path.name))
+        self._entries[path] = (before, digest)
+        return digest
+
+
+def content_fingerprint(path, cache=None):
+    if cache is not None:
+        return cache.fingerprint(path)
     digest = hashlib.sha256()
     with Path(path).open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -16,39 +41,49 @@ def content_fingerprint(path):
     return digest.hexdigest()
 
 
-def fingerprint_files(files):
-    """调用者提供顺序；将文件名和文件内容哈希编码后再做 SHA256。
-
-    排除绝对路径，迁移素材目录不会触发重做；保留文件名以识别 SKU 颜色改名。
-    """
-    ordered = [[Path(path).name, content_fingerprint(path)] for path in files]
+def fingerprint_files(files, cache=None):
+    """调用者提供顺序；路径搬家不变，文件名和内容变化会改变指纹。"""
+    ordered = [[Path(path).name, content_fingerprint(path, cache)] for path in files]
     encoded = json.dumps(ordered, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _item_id(item_id):
-    if not isinstance(item_id, str) or not re.fullmatch(r"[0-9]+", item_id):
-        raise ValueError("宝贝ID 必须是纯数字文本")
-    return item_id
+    # 最少位数由任务入口的设置决定；命名只再次检查语法，不另造规则。
+    return validate_item_id(item_id, min_item_id_digits=1)
 
 
-def image_space_name(item_id, module, index, path):
+_IMAGE_CODES = {"images_34": "m34", "images_11": "m11", "long_image": "lg",
+                "detail": "dt", "sku_images": "sku"}
+
+
+def image_space_name(item_id, module, index, path, *, max_stem_length=32, cache=None):
+    """ID_种类短码_两位序号_8位内容指纹。默认上限未经真实页面确认。"""
     _item_id(item_id)
-    if module not in MODULE_ORDER or module in ("video", "size_chart"):
+    if module not in _IMAGE_CODES:
         raise ValueError("图片种类不正确")
-    if isinstance(index, bool) or not isinstance(index, int) or index < 1:
-        raise ValueError("图片序号必须是大于零的整数")
-    return "{}_{}_{:03d}_{}{}".format(
-        item_id, module, index, content_fingerprint(path), Path(path).suffix.lower())
+    if isinstance(index, bool) or not isinstance(index, int) or not 1 <= index <= 99:
+        raise ValueError("图片两位序号必须是 1 至 99 的整数")
+    if isinstance(max_stem_length, bool) or not isinstance(max_stem_length, int) or max_stem_length <= 0:
+        raise ValueError("图片空间名长度上限必须是大于零的整数")
+    stem = "{}_{}_{:02d}_{}".format(item_id, _IMAGE_CODES[module], index,
+                                   content_fingerprint(path, cache)[:8])
+    if len(stem) > max_stem_length:
+        raise ValueError("{} 图片空间名主干 {} 字符，超过设置上限 {}；不能截断宝贝ID或指纹".format(
+            Path(path).name, len(stem), max_stem_length))
+    return stem + Path(path).suffix.lower()
 
 
-def video_space_name(item_id, path):
-    """v + 19 位小写 Base32(SHA256([ID, video, 1, 内容SHA256])) + .mp4。
+def video_space_name(item_id, path, *, cache=None):
+    """短 ID 保留可读前缀；超过 14 位沿用 v + 19 位 Base32 哈希。
 
-    主干恒为 20 字符，有效指纹 95 位；ID 和内容变化均影响名字。
-    和所有有限长度哈希一样，唯一性为概率保证，而非无碰撞的数学承诺。
+    主干恒为 20 字符；有限长度指纹只能提供概率意义上的唯一性。
     """
     _item_id(item_id)
-    encoded = json.dumps([item_id, "video", 1, content_fingerprint(path)], separators=(",", ":"))
+    content = content_fingerprint(path, cache)
+    encoded = json.dumps([item_id, "video", 1, content], separators=(",", ":"))
     digest = hashlib.sha256(encoded.encode("utf-8")).digest()
-    return "v" + base64.b32encode(digest).decode("ascii").lower()[:19] + ".mp4"
+    fingerprint = base64.b32encode(digest).decode("ascii").lower()
+    if len(item_id) <= 14:
+        return item_id + "_" + fingerprint[:19 - len(item_id)] + ".mp4"
+    return "v" + fingerprint[:19] + ".mp4"

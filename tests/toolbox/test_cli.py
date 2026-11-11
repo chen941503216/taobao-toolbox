@@ -8,7 +8,7 @@ from toolbox.state import StateStore
 
 def material(tmp_path):
     root = tmp_path / "素材"
-    folder = root / "123_备注"
+    folder = root / "123456789_备注"
     images = folder / "主图1x1"
     images.mkdir(parents=True)
     Image.new("RGB", (80, 80), "red").save(images / "1.jpg")
@@ -29,7 +29,7 @@ def test_cli_scan_precheck_status_dry_report(tmp_path, capsys):
     assert report.is_file()
     with StateStore(db, readonly=True) as store:
         assert len(store.list_runs()) == 1
-        assert store.get_module("123", "images_11")["status"] != "done"
+        assert store.get_module("123456789", "images_11")["status"] != "done"
 
 
 def test_cli_real_driver_explicit_unimplemented_no_database(tmp_path, capsys):
@@ -45,9 +45,9 @@ def test_auto_needs_second_confirmation_and_scope_is_explicit(tmp_path, capsys):
     assert main(common + ["scan", str(root)]) == 0
     assert main(common + ["run", "--mode", "auto"]) == 2
     assert "--confirm-auto" in capsys.readouterr().err
-    assert main(common + ["run", "--ids", "123"]) == 2
+    assert main(common + ["run", "--ids", "123456789"]) == 2
     assert main(common + ["run", "--scope", "selected"]) == 2
-    assert main(common + ["run", "--mode", "auto", "--confirm-auto", "--scope", "selected", "--ids", "123"]) == 0
+    assert main(common + ["run", "--mode", "auto", "--confirm-auto", "--scope", "selected", "--ids", "123456789"]) == 0
 
 
 def test_cli_confirm_eof_skips_and_default_is_confirm(tmp_path, monkeypatch):
@@ -60,21 +60,21 @@ def test_cli_confirm_eof_skips_and_default_is_confirm(tmp_path, monkeypatch):
     monkeypatch.setattr("builtins.input", eof)
     assert main(common + ["run"]) == 0
     with StateStore(db, readonly=True) as store:
-        assert store.get_module("123", "images_11")["status"] != "done"
+        assert store.get_module("123456789", "images_11")["status"] != "done"
 
 
 def test_cli_import_manual_and_preset(tmp_path, capsys):
     _, folder = material(tmp_path)
     common = ["--db", str(tmp_path / "state.sqlite3")]
     table = tmp_path / "tasks.csv"
-    table.write_text("宝贝ID,素材目录\n123,素材/123_备注\n", encoding="utf-8")
+    table.write_text("宝贝ID,素材目录\n123456789,素材/123456789_备注\n", encoding="utf-8")
     assert main(common + ["import", str(table)]) == 0
-    assert main(common + ["add", "456", str(folder), "--note", "手动任务"]) == 0
+    assert main(common + ["add", "456789012", str(folder), "--note", "手动任务"]) == 0
     assert main(common + ["add", "abc", str(folder)]) == 2
     path = tmp_path / "preset.json"
     assert main(common + ["plan", "只换视频", str(path)]) == 0
     assert json.loads(path.read_text(encoding="utf-8"))["modules"]["video"]["enabled"] is True
-    assert main(common + ["precheck", "--ids", "789"]) == 2
+    assert main(common + ["precheck", "--ids", "789012345"]) == 2
 
 
 def test_missing_database_and_bad_plan_have_chinese_error(tmp_path, capsys):

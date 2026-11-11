@@ -26,7 +26,8 @@ def report_data(store, run_id):
     failed_items = {row["item_id"] for row in failures}
     # 打开链接、检查登录等失败没有模块归属，仍须出现在失败页。
     for item in items:
-        if item["status"] in ("failed", "invalid", "attention") and item["item_id"] not in failed_items:
+        if item["status"] in ("failed", "invalid", "attention") and (
+                item["item_id"] not in failed_items or item.get("unprocessed")):
             failures.append(dict(item, module="", attempt=item.get("attempts", ""),
                                  updated_at=item.get("finished_at", item["started_at"])))
     return {"run": run, "items": items, "details": details,

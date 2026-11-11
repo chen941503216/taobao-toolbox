@@ -1,6 +1,7 @@
 """单链接事务和批次调度。提交边界之后绝不进入重试分支。"""
 import asyncio
 import inspect
+import json
 import random
 import threading
 from copy import deepcopy
@@ -26,7 +27,8 @@ class Engine:
     """在一个常驻工作线程/事件循环中使用；控制方法可由界面线程调用。
 
     event_callback 接收普通字典，建议直接 queue.put；confirm_callback 返回
-    submit/skip，可返回 awaitable。回调不接收尺码原始数据或 Cookie。
+    submit/skip，可返回 awaitable。事件回调不接收尺码原始数据；确认回调
+    可接收去凭证的留底现状，此现状不写入事件日志。
     sleep(seconds)、clock()->datetime 和 random_uniform(lo,hi) 均可注入。
     """
 
@@ -36,8 +38,8 @@ class Engine:
         self.driver = driver
         self.store = store
         if prechecker is None:
-            from toolbox.materials import precheck_task
-            prechecker = precheck_task
+            from toolbox.materials import MaterialPrechecker, MaterialSettings
+            prechecker = MaterialPrechecker(MaterialSettings(min_item_id_digits=store.min_item_id_digits))
         self.prechecker = prechecker
         self.sleep = sleep
         self.clock = clock
@@ -53,6 +55,54 @@ class Engine:
         self._unresolved_items = {}
         self._running = False
         self._control_lock = threading.Lock()
+
+    def _manual_reason(self, item_id, reason):
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("人工操作原因必填")
+        if item_id not in {task.item_id for task in self.store.list_tasks()}:
+            raise ValueError("未登记宝贝ID：" + str(item_id))
+        return reason.strip()
+
+    def resolve(self, item_id, outcome, reason):
+        """登记人工核查结论；保存结论使用原提交期望，不读取当前素材。"""
+        with self._run_guard():
+            reason = self._manual_reason(item_id, reason)
+            if outcome not in ("saved", "not_saved"):
+                raise ValueError("人工核查结论必须为 saved 或 not_saved")
+            unresolved = self.store.unresolved_submissions().get(item_id)
+            attention = [m for m in self.store.list_modules(item_id) if m["status"] == "attention"]
+            if unresolved is None and not attention:
+                raise ValueError("该链接没有未解决提交意图或待人工模块")
+            history = self.store.submission_history(item_id)
+            source = unresolved
+            if source is None and history and not history[-1]["manually_resolved"]:
+                candidate = history[-1]
+                expected = {m["module"] for m in candidate.get("expected_modules", [])}
+                if ({m["module"] for m in attention}.issubset(expected)
+                        and all(m.get("source_run_id") == candidate["run_id"] for m in attention)):
+                    source = candidate
+            if source is None:
+                if outcome == "saved":
+                    raise ValueError("没有上次提交的期望指纹，不能登记 saved；请用 not_saved 或 reset")
+                modules = [{"module": m["module"], "fingerprint": m["fingerprint"]} for m in attention]
+            else:
+                modules = source["expected_modules"]
+            return self.store.apply_manual_action(item_id, modules, "resolve", reason, outcome,
+                                                  source["run_id"] if source else None)
+
+    def reset(self, item_id, modules, reason):
+        """指定模块退回待办；未解决提交意图必须先 resolve。"""
+        with self._run_guard():
+            reason = self._manual_reason(item_id, reason)
+            if item_id in self.store.unresolved_submissions():
+                raise ValueError("存在未解决提交意图，必须先 resolve 人工对账，不能 reset 绕过")
+            if isinstance(modules, str):
+                raise ValueError("modules 必须为模块名列表")
+            modules = list(modules)
+            if not modules or len(set(modules)) != len(modules) or any(m not in MODULE_ORDER for m in modules):
+                raise ValueError("请选择不重复的有效模块")
+            expected = [{"module": m, "fingerprint": self.store.get_module(item_id, m)["fingerprint"]} for m in modules]
+            return self.store.apply_manual_action(item_id, expected, "reset", reason)
 
     def pause(self):
         self._paused.set()
@@ -95,7 +145,9 @@ class Engine:
         for key in ("message", "reason", "platform_text"):
             if key in event:
                 event[key] = sanitize(event[key])
-        self.store.record_event(event)
+        # 高频倒计时仅用于界面刷新，不能追加进永久审计日志。
+        if kind != "waiting":
+            self.store.record_event(event)
         if self.event_callback is not None:
             try:
                 result = self.event_callback(deepcopy(event))
@@ -103,29 +155,52 @@ class Engine:
                     await result
             except Exception as exc:
                 # 界面断开不能在提交后打断核对，也不能改变模块状态。
-                self.store.record_event({"type": "callback_error", "time": self.clock().isoformat(),
-                                         "run_id": run_id, "message": sanitize(str(exc))})
+                # 一个失联的回调也不能让逐秒通知间接写爆日志。
+                if getattr(self, "_callback_error_run_id", None) != run_id:
+                    self._callback_error_run_id = run_id
+                    self.store.record_event({"type": "callback_error", "time": self.clock().isoformat(),
+                                             "run_id": run_id, "message": sanitize(str(exc))})
 
     async def _safe_point(self, run_id):
         if self._stopped.is_set():
             raise _Stopped()
+        if not self._paused.is_set():
+            return
+        await self._emit("paused", run_id, action="paused", result="paused")
+        ticks = 0
         while self._paused.is_set():
-            await self._emit("waiting", run_id, action="paused", result="paused", remaining_seconds=None)
+            if ticks % 10 == 0:
+                await self._emit("waiting", run_id, action="paused", result="paused", remaining_seconds=None)
             await self._sleep(0.1)
+            ticks += 1
             if self._stopped.is_set():
                 raise _Stopped()
+        await self._emit("resumed", run_id, action="paused", result="running")
 
     async def _wait(self, seconds, run_id, action):
         remaining = float(seconds)
-        while remaining > 0:
-            await self._safe_point(run_id)
-            await self._emit("waiting", run_id, action=action, result="waiting", remaining_seconds=remaining)
-            step = min(1.0, remaining)
-            await self._sleep(step)
-            remaining -= step
+        if remaining <= 0:
+            return
+        await self._emit("wait_start", run_id, action=action, reason=action,
+                         result="waiting", total_seconds=remaining)
+        result = "completed"
+        try:
+            while remaining > 0:
+                await self._safe_point(run_id)
+                await self._emit("waiting", run_id, action=action, result="waiting", remaining_seconds=remaining)
+                step = min(1.0, remaining)
+                await self._sleep(step)
+                remaining -= step
+        except BaseException:
+            result = "stopped"
+            raise
+        finally:
+            await self._emit("wait_end", run_id, action=action, reason=action,
+                             result=result, remaining_seconds=remaining)
 
     def _set(self, task, module, status, run_id, **fields):
         prior = self.store.get_module(task.item_id, module)
+        fields.setdefault("source_run_id", run_id)
         if prior.get("baseline_path") and "baseline_path" not in fields:
             fields["baseline_path"] = prior["baseline_path"]
         self.store.set_module(task.item_id, module, status, run_id=run_id, **fields)
@@ -139,9 +214,12 @@ class Engine:
             await self.driver.close()
             return True
         except Exception as exc:
-            self.stop()
-            await self._emit("attention", run_id, item_id=task.item_id, action="close", result="attention",
-                             message="关闭编辑页失败，已停止整批：" + str(exc))
+            intervention = isinstance(exc, DriverError) and exc.kind in ATTENTION_KINDS
+            if intervention:
+                self.stop()
+            await self._emit("attention" if intervention else "close_failed", run_id,
+                             item_id=task.item_id, action="close", result="attention" if intervention else "failed",
+                             message="关闭编辑页失败：" + str(exc))
             return False
 
     async def _confirm(self, data):
@@ -193,13 +271,11 @@ class Engine:
                 raise ValueError("同一次运行不能包含重复宝贝ID")
             for task in tasks:
                 self.store.upsert_task(task)
-            self._unresolved_items = {}
+            self._unresolved_items = self.store.unresolved_submissions()
             previous_items = {}
             for previous in self.store.list_runs():
                 for item in self.store.list_run_items(previous["run_id"]):
                     previous_items[item["item_id"]] = item
-                    if item.get("submission_started") and not item.get("submission_resolved"):
-                        self._unresolved_items[item["item_id"]] = item
             selected = set(selected_ids or [])
             if scope == "selected" and selected.difference(ids):
                 raise ValueError("指定的宝贝ID不在任务列表：" + "、".join(sorted(selected.difference(ids))))
@@ -213,7 +289,8 @@ class Engine:
                                      or previous_items.get(task.item_id, {}).get("status") in ("failed", "invalid", "attention"))
                 if scope == "failed" and task.item_id not in self._unresolved_items and not previously_failed:
                     continue
-                checks = None if task.item_id in self._unresolved_items else self._prepare(task, plan)
+                held = task.item_id in self._unresolved_items or "attention" in before_states
+                checks = None if held else self._prepare(task, plan)
                 states = [self.store.get_module(task.item_id, m)["status"] for m in MODULE_ORDER
                           if plan["modules"][m]["enabled"]]
                 if scope == "unfinished" and task.item_id not in self._unresolved_items and states and all(s == "done" for s in states):
@@ -239,9 +316,11 @@ class Engine:
                                                reason="素材未变，已完成模块不重跑", attempts=0, finished_at=self.clock().isoformat())
                         items.append({"item_id": task.item_id, "status": "skipped", "reason": "素材未变，已完成模块不重跑", "attempts": 0})
                         continue
-                    if self.store.daily_count(self.clock().date().isoformat()) >= pacing["daily_limit"]:
-                        status, stopped_reason = "stopped", "已达到每日链接上限"
-                        break
+                    held = task.item_id in self._unresolved_items or any(
+                        self.store.get_module(task.item_id, m)["status"] == "attention" for m in active)
+                    if held:
+                        items.append(await self._skip_attention(task, run_id))
+                        continue
                     if processed:
                         bounds = pacing["batch_gap_seconds"] if processed % pacing["items_per_batch"] == 0 else pacing["gap_seconds"]
                         action = "batch_gap" if processed % pacing["items_per_batch"] == 0 else "item_gap"
@@ -249,10 +328,11 @@ class Engine:
                     outcome = await self.run_item(task, plan, run_id, checks)
                     items.append(outcome)
                     processed += 1
-                    if outcome["status"] == "attention":
-                        status, stopped_reason = "attention", outcome.get("reason", "需要人工介入")
+                    if outcome.get("stop_batch"):
+                        status = "attention" if outcome["status"] == "attention" else "stopped"
+                        stopped_reason = outcome.get("reason", "需要人工介入")
                         break
-                    if outcome["status"] in ("failed", "invalid"):
+                    if outcome["status"] in ("failed", "invalid", "attention"):
                         consecutive += 1
                     else:
                         consecutive = 0
@@ -262,7 +342,7 @@ class Engine:
                     if self._stopped.is_set():
                         status, stopped_reason = "stopped", "用户停止或页面关闭异常"
                         break
-                if status == "completed" and any(item["status"] in ("failed", "invalid") for item in items):
+                if status == "completed" and any(item["status"] in ("failed", "invalid", "attention") for item in items):
                     status = "failed"
             except _Stopped:
                 status, stopped_reason = "stopped", "用户停止"
@@ -280,17 +360,24 @@ class Engine:
             return {"run_id": run_id, "status": status, "items": items, "report_path": str(report_path),
                     "reason": stopped_reason, "elapsed_seconds": elapsed, "verification_count": self._verification_count}
 
-    async def run_item(self, task, plan, run_id, checks=None):
-        """内部事务入口；调用方应优先使用 run_batch([task]) 持有单实例锁。"""
-        self.store.record_item(run_id, task.item_id, "running", started_at=self.clock().isoformat())
-        await self._emit("item_start", run_id, item_id=task.item_id, result="running")
+    async def _skip_attention(self, task, run_id):
+        reason = "待人工，未处理；请先 resolve 人工核查结论或 reset 待人工模块"
+        self.store.record_item(run_id, task.item_id, "attention", started_at=self.clock().isoformat(), counted=False)
         if task.item_id in self._unresolved_items:
-            reason = "上次提交后结果未确认，请先人工核查；禁止重新提交或覆盖原素材指纹"
+            reason = "待人工，未处理：上次提交结果未确认，必须先 resolve；保留原素材指纹"
             previous = self._unresolved_items[task.item_id]
             for expected in previous.get("expected_modules", []):
-                self._set(task, expected["module"], "attention", run_id, reason=reason, action="recovery")
-            await self._emit("attention", run_id, item_id=task.item_id, action="recovery", result="attention", message=reason)
-            return self._finish_item(task, run_id, "attention", reason, 0)
+                prior = self.store.get_module(task.item_id, expected["module"])
+                if prior["status"] not in ("done", "attention"):
+                    self._set(task, expected["module"], "attention", run_id, reason=reason,
+                              fingerprint=expected["fingerprint"], action="recovery")
+        await self._emit("item_skipped", run_id, item_id=task.item_id, result="attention", message=reason)
+        return self._finish_item(task, run_id, "attention", reason, 0, counted=False, unprocessed=True)
+
+    async def run_item(self, task, plan, run_id, checks=None):
+        """内部事务入口；调用方应优先使用 run_batch([task]) 持有单实例锁。"""
+        self.store.record_item(run_id, task.item_id, "running", started_at=self.clock().isoformat(), counted=False)
+        await self._emit("item_start", run_id, item_id=task.item_id, result="running")
         checks = checks if checks is not None else self._prepare(task, plan)
         enabled = [m for m in MODULE_ORDER if plan["modules"][m]["enabled"]]
         invalid = []
@@ -315,6 +402,7 @@ class Engine:
         for attempt in range(1, plan["retry"]["max_attempts"] + 1):
             current, action = None, "open"
             baseline_paths = {}
+            baseline_summaries = {}
             prepared = []
             submitted = False
             try:
@@ -328,7 +416,12 @@ class Engine:
                     if fresh[current].status != "ready" or fresh[current].fingerprint != checks[current].fingerprint:
                         raise DriverError("material_changed", "打开链接前素材发生变化或已不合格，请重新预检：" + "；".join(fresh[current].reasons))
                 current, action = None, "open"
+                record = next(row for row in self.store.list_run_items(run_id) if row["item_id"] == task.item_id)
+                if not record.get("counted") and self.store.daily_count(self.clock().date()) >= plan["pacing"]["daily_limit"]:
+                    return self._finish_item(task, run_id, "pending", "已达到每日链接上限", attempt - 1, stop_batch=True)
                 await self.driver.open(task.item_id)
+                if not record.get("counted"):
+                    self.store.record_item(run_id, task.item_id, "running", counted=True, opened_at=self.clock().isoformat())
                 action = "check_page"
                 await self.driver.check_page()
                 for current in ready:
@@ -345,10 +438,12 @@ class Engine:
                         raise
                     baseline = save_baseline(self.run_dir, run_id, task.item_id, current, existing, attempt=attempt)
                     baseline_paths[current] = str(baseline)
+                    baseline_summaries[current] = json.loads(baseline.read_text(encoding="utf-8"))["data"]
                     self._set(task, current, "pending", run_id, baseline_path=str(baseline), attempt=attempt)
                     # 前面模块操作和读现状也可能耗时；每次删除紧前再确认当前模块素材。
                     action = "material_recheck"
-                    latest = self.prechecker(task)[current]
+                    check_module = getattr(self.prechecker, "check_module", None)
+                    latest = check_module(task, current) if check_module else self.prechecker(task)[current]
                     if latest.status != "ready" or latest.fingerprint != checks[current].fingerprint:
                         raise DriverError("material_changed", "删除前素材发生变化或已不合格，请重新预检：" + "；".join(latest.reasons))
                     action = "delete"
@@ -377,7 +472,10 @@ class Engine:
                     action = "confirm"
                     decision = await self._confirm({"run_id": run_id, "item_id": task.item_id,
                         "modules": [{"module": m, "fingerprint": checks[m].fingerprint, "verified": True,
-                                     "baseline_path": baseline_paths[m]} for m in prepared]})
+                                     "baseline_path": baseline_paths[m],
+                                     "material_files": [path.name for path in checks[m].files],
+                                     "material_count": len(checks[m].files),
+                                     "current_summary": baseline_summaries[m]} for m in prepared]})
                     if decision == "skip":
                         return self._finish_item(task, run_id, "skipped", "用户跳过，未提交", attempt)
                 await self._safe_point(run_id)
@@ -422,7 +520,8 @@ class Engine:
                     await self._emit("attention", run_id, item_id=task.item_id, module=current, action=action,
                                      result="attention", message=str(error), error_type=error.kind)
                     return self._finish_item(task, run_id, "attention", str(error), attempt, action=action,
-                                             error_type=error.kind, platform_text=str(error), screenshot_path=error.screenshot_path)
+                                             error_type=error.kind, platform_text=str(error), screenshot_path=error.screenshot_path,
+                                             stop_batch=error.kind in ATTENTION_KINDS)
                 retry = error.kind in ("timeout", "transient") and not submitted and attempt < plan["retry"]["max_attempts"]
                 if not retry:
                     return self._finish_item(task, run_id, "failed", str(error), attempt, action=action,
@@ -438,7 +537,8 @@ class Engine:
     def _finish_item(self, task, run_id, status, reason, attempts, **fields):
         self.store.record_item(run_id, task.item_id, status, reason=sanitize(reason), attempts=attempts,
                                finished_at=self.clock().isoformat(), **fields)
-        return {"item_id": task.item_id, "status": status, "reason": sanitize(reason), "attempts": attempts}
+        return dict(item_id=task.item_id, status=status, reason=sanitize(reason), attempts=attempts,
+                    stop_batch=fields.get("stop_batch", False), unprocessed=fields.get("unprocessed", False))
 
     async def _commit_and_readback(self, task, run_id, checks, prepared, attempt):
         """不可暂停区：不检查 stop/pause，不调用补填，不重试提交。"""
@@ -455,7 +555,9 @@ class Engine:
                     await self._result(task, module, "attention", run_id, reason=str(error), error_type=error.kind,
                                        action="submit", attempt=attempt, screenshot_path=error.screenshot_path, platform_text=str(error))
                 await self._emit("attention", run_id, item_id=task.item_id, action="submit", result="attention", message=str(error))
-                return self._finish_item(task, run_id, "attention", str(error), attempt)
+                return self._finish_item(task, run_id, "attention", str(error), attempt,
+                                         submission_resolved=error.kind == "mandatory_fields",
+                                         stop_batch=error.kind in ATTENTION_KINDS)
             if error.kind == "save_failed":
                 saved = "failed"
             else:
@@ -468,7 +570,7 @@ class Engine:
         if not await self._close(run_id, task):
             for module in prepared:
                 await self._result(task, module, "attention", run_id, reason="提交后关闭编辑页失败，未继续访问页面", action="close", attempt=attempt)
-            return self._finish_item(task, run_id, "attention", "提交后关闭编辑页失败，结果待人工核查", attempt)
+            return self._finish_item(task, run_id, "attention", "提交后关闭编辑页失败，结果待人工核查", attempt, stop_batch=True)
         try:
             await self.driver.open(task.item_id)
             await self.driver.check_page()
@@ -480,7 +582,7 @@ class Engine:
                 await self._result(task, module, "attention", run_id, reason="提交后无法回读：" + str(error), error_type=error.kind, action="readback", attempt=attempt,
                                    platform_text=str(error), screenshot_path=error.screenshot_path)
             await self._emit("attention", run_id, item_id=task.item_id, action="readback", result="attention", message=str(error))
-            return self._finish_item(task, run_id, "attention", "提交后无法回读：" + str(error), attempt)
+            return self._finish_item(task, run_id, "attention", "提交后无法回读：" + str(error), attempt, stop_batch=True)
         any_attention = False
         for index, module in enumerate(prepared):
             try:
@@ -505,4 +607,4 @@ class Engine:
             await self._emit("attention", run_id, item_id=task.item_id, action="readback", result="attention", message="部分模块回读未通过，请人工核查")
         return self._finish_item(task, run_id, "attention" if any_attention else "done",
                                  "部分模块回读未通过" if any_attention else "所有参与模块回读一致", attempt,
-                                 submission_resolved=not any_attention)
+                                 submission_resolved=not any_attention, stop_batch=any_attention)

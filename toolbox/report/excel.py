@@ -1,0 +1,94 @@
+"""报告读取运行快照，和 GUI 共享 report_data 的普通数据结果。"""
+from collections import Counter
+from pathlib import Path
+
+from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from openpyxl.styles import Font, PatternFill
+
+from toolbox.models import MODULE_LABELS, STATUS_LABELS
+
+
+def _category(status):
+    return {"done": "成功", "failed": "失败", "invalid": "失败",
+            "skipped": "跳过", "no_material": "跳过", "dry": "跳过",
+            "attention": "待人工"}.get(status, "未完成")
+
+
+def report_data(store, run_id):
+    run = store.get_run(run_id)
+    if run is None:
+        raise ValueError("找不到运行记录：" + run_id)
+    details = [row for row in store.list_run_modules(run_id)
+               if run["plan"]["modules"][row["module"]]["enabled"]]
+    items = store.list_run_items(run_id)
+    failures = [row for row in details if row["status"] in ("failed", "invalid", "attention")]
+    failed_items = {row["item_id"] for row in failures}
+    # 打开链接、检查登录等失败没有模块归属，仍须出现在失败页。
+    for item in items:
+        if item["status"] in ("failed", "invalid", "attention") and item["item_id"] not in failed_items:
+            failures.append(dict(item, module="", attempt=item.get("attempts", ""),
+                                 updated_at=item.get("finished_at", item["started_at"])))
+    return {"run": run, "items": items, "details": details,
+            "failures": failures,
+            "item_counts": dict(Counter(_category(row["status"]) for row in items)),
+            "module_counts": dict(Counter(_category(row["status"]) for row in details))}
+
+
+def _text(value):
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return "；".join(str(entry) for entry in value)
+    return str(value)
+
+
+def _append(sheet, values):
+    sheet.append([ILLEGAL_CHARACTERS_RE.sub("", value) if isinstance(value, str) else value for value in values])
+    # 来自平台或用户的字段绝不能成为 Excel 公式。
+    for cell in sheet[sheet.max_row]:
+        if isinstance(cell.value, str):
+            cell.data_type = "s"
+
+
+def export_report(store, run_id, path):
+    data = report_data(store, run_id)
+    run = data["run"]
+    workbook = Workbook()
+    summary = workbook.active
+    summary.title = "汇总"
+    _append(summary, ["项目", "值"])
+    for key, value in (("运行编号", run_id), ("方案", run["plan"]["name"]),
+                       ("开始时间", run["started_at"]), ("结束时间", run.get("finished_at", "")),
+                       ("耗时（秒）", run.get("elapsed_seconds", "")),
+                       ("出现验证次数", run.get("verification_count", 0)),
+                       ("停止原因", run.get("stopped_reason", ""))):
+        _append(summary, [key, value])
+    for category in ("成功", "失败", "跳过", "待人工", "未完成"):
+        _append(summary, ["链接·" + category, data["item_counts"].get(category, 0)])
+        _append(summary, ["模块·" + category, data["module_counts"].get(category, 0)])
+    headers = ["宝贝ID", "模块", "状态", "原因", "动作", "错误类型", "平台原文", "截图路径", "留底路径", "尝试次数", "时间"]
+    detail = workbook.create_sheet("明细")
+    failures = workbook.create_sheet("失败")
+    for sheet, rows in ((detail, data["details"]), (failures, data["failures"])):
+        _append(sheet, headers)
+        for row in rows:
+            _append(sheet, [row["item_id"], MODULE_LABELS.get(row["module"], "链接级检查"), STATUS_LABELS[row["status"]],
+                            _text(row.get("reason", row.get("error", ""))), _text(row.get("action")),
+                            _text(row.get("error_type")), _text(row.get("platform_text")),
+                            _text(row.get("screenshot_path")), _text(row.get("baseline_path")),
+                            row.get("attempt", ""), row.get("updated_at", "")])
+    for sheet in workbook:
+        sheet.freeze_panes = "A2"
+        sheet.auto_filter.ref = sheet.dimensions
+        for cell in sheet[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="24475C")
+        for column in sheet.columns:
+            width = max(len(str(cell.value or "")) for cell in column)
+            sheet.column_dimensions[column[0].column_letter].width = min(max(width + 4, 14), 65)
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    workbook.save(target)
+    workbook.close()
+    return target

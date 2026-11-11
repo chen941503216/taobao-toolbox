@@ -1,0 +1,194 @@
+"""开发用中文命令行；与后续界面共用离线引擎。"""
+import argparse
+import asyncio
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+from .compat import sanitize
+from .core.paths import data_dir
+from .models import MODULE_LABELS, MODULE_ORDER, STATUS_LABELS, Task
+
+RESULT_LABELS = dict(STATUS_LABELS, ready="可做", completed="已结束", dry="演练完成",
+                     stopped="已停止", running="运行中", waiting="等待", paused="已暂停",
+                     unknown="结果不明")
+
+def parser():
+    result = argparse.ArgumentParser(prog="python -m toolbox", description="淘宝链接优化工具：阶段 2 离线假驱动")
+    result.add_argument("--db", type=Path, default=data_dir() / "state.sqlite3", help="状态库路径（所有命令共用）")
+    sub = result.add_subparsers(dest="command", required=True)
+    scan = sub.add_parser("scan", help="扫描素材根目录并登记任务")
+    scan.add_argument("root", type=Path)
+    imp = sub.add_parser("import", help="从 CSV / XLSX 登记任务")
+    imp.add_argument("path", type=Path)
+    add = sub.add_parser("add", help="手动登记一个宝贝ID和素材目录")
+    add.add_argument("item_id")
+    add.add_argument("material_dir", type=Path)
+    add.add_argument("--note", default="")
+    precheck = sub.add_parser("precheck", help="离线预检并展示每个启用模块的结果")
+    precheck.add_argument("--plan", type=Path)
+    precheck.add_argument("--ids", nargs="+", help="只检查这些宝贝ID")
+    run = sub.add_parser("run", help="用假驱动运行任务")
+    run.add_argument("--driver", choices=("fake", "real"), default="fake")
+    run.add_argument("--plan", type=Path)
+    run.add_argument("--mode", choices=("dry", "confirm", "auto"))
+    run.add_argument("--scope", choices=("all", "selected", "failed", "unfinished"), default="all")
+    run.add_argument("--ids", nargs="+")
+    run.add_argument("--confirm-auto", action="store_true", help="再次确认自动模式；本阶段只操作假页面")
+    run.add_argument("--scenario", type=Path, help="假驱动故障配置 JSON：initial / faults")
+    run.add_argument("--run-dir", type=Path, help="留底和报告目录；默认在状态库旁的 runs")
+    sub.add_parser("status", help="读取任务及七个模块状态")
+    report = sub.add_parser("report", help="重新导出某次运行的 Excel 报告")
+    report.add_argument("--run-id", help="省略则导出最近一次运行")
+    report.add_argument("--output", type=Path, required=True)
+    plan = sub.add_parser("plan", help="保存预设方案，供修改和复用")
+    plan.add_argument("name", help="只换主图 / 只换视频 / 只换详情 / 只传尺码表 / 全部更换")
+    plan.add_argument("output", type=Path)
+    return result
+
+
+def _plan(path):
+    from .engine.plan import default_plan, load_plan
+    return load_plan(path) if path else default_plan()
+
+
+def _print_scan(result):
+    for entry in result.unrecognized:
+        print("无法识别：{}".format(sanitize(entry)))
+    for error in result.errors:
+        print("导入问题：{}".format(sanitize(error)))
+
+
+def _events(event):
+    labels = {"item_start": "开始链接", "module_start": "开始模块", "module_result": "模块结果",
+              "waiting": "等待", "attention": "需要人工", "batch_end": "批次结束",
+              "item_skipped": "跳过链接", "save_unknown": "保存结果不明",
+              "callback_error": "界面事件回调异常"}
+    kind = event.get("type", "进度")
+    message = event.get("message", "")
+    remaining = event.get("remaining_seconds")
+    if remaining is not None:
+        message += " 剩余 {} 秒".format(remaining)
+    print(sanitize("{} {} {} {} {}".format(
+        labels.get(kind, kind), event.get("item_id", ""),
+        MODULE_LABELS.get(event.get("module"), ""),
+        RESULT_LABELS.get(event.get("result"), event.get("result", "")), message)).strip(), flush=True)
+
+
+def _confirm(evidence):
+    print("宝贝 {} 已通过提交前核对：".format(evidence["item_id"]))
+    for module in evidence["modules"]:
+        print("  {}：核对通过；留底 {}".format(
+            MODULE_LABELS[module["module"]], module.get("baseline_path", "")))
+    try:
+        answer = input("输入「提交」保存假页面，或回车跳过：").strip()
+    except EOFError:
+        answer = ""
+    return "submit" if answer in ("提交", "submit") else "skip"
+
+
+def execute(args):
+    # 在建库之前拒绝真实驱动，不启动任何浏览器。
+    if args.command == "run" and args.driver == "real":
+        raise ValueError("真实驱动尚未实现；阶段 2 只能使用 --driver fake")
+    from .state import StateStore
+    from .materials import import_tasks, precheck_task, scan_root
+    from .engine.tasks import register_tasks
+
+    if args.command == "plan":
+        from .engine.plan import preset_plan, save_plan
+        save_plan(args.output, preset_plan(args.name))
+        print("已保存方案：{}".format(args.output))
+        return 0
+    if args.command in ("scan", "import", "add"):
+        if args.command == "add":
+            tasks = [Task(args.item_id, args.material_dir.resolve(), args.note)]
+            issues = False
+        else:
+            result = scan_root(args.root) if args.command == "scan" else import_tasks(args.path)
+            _print_scan(result)
+            tasks = result.tasks
+            issues = bool(result.unrecognized or result.errors)
+        with StateStore(args.db) as store:
+            count = register_tasks(store, tasks)
+        print("已登记 {} 个任务；状态库：{}".format(count, args.db))
+        return 1 if issues else 0
+    if args.command == "run":
+        from .engine import Engine
+        from .engine.fake import FakeDriver
+        from .engine.plan import validate_plan, PlanError
+        plan = _plan(args.plan)
+        if args.mode:
+            plan["run_mode"] = args.mode
+        errors = validate_plan(plan)
+        if errors:
+            raise PlanError(errors)
+        if plan["run_mode"] == "auto" and not args.confirm_auto:
+            raise ValueError("自动模式需要再次确认：请添加 --confirm-auto（仅操作假页面）")
+        if args.scope == "selected" and not args.ids:
+            raise ValueError("指定范围需要 --ids 宝贝ID")
+        if args.ids and args.scope != "selected":
+            raise ValueError("--ids 必须同时使用 --scope selected，避免范围歧义")
+        scenario = {}
+        if args.scenario:
+            scenario = json.loads(args.scenario.read_text(encoding="utf-8"))
+            if not isinstance(scenario, dict) or set(scenario) - {"initial", "faults"}:
+                raise ValueError("假驱动配置只能包含 initial 和 faults")
+        with StateStore(args.db) as store:
+            engine = Engine(FakeDriver(**scenario), store, event_callback=_events,
+                            confirm_callback=_confirm, run_dir=args.run_dir)
+            outcome = asyncio.run(engine.run_batch(plan=plan, scope=args.scope, selected_ids=args.ids))
+        print("运行编号：{}；结果：{}；报告：{}".format(
+            outcome["run_id"], RESULT_LABELS.get(outcome["status"], outcome["status"]),
+            outcome.get("report_path", "")))
+        unsuccessful = any(item["status"] in ("invalid", "failed", "attention", "pending")
+                           for item in outcome.get("items", []))
+        return 0 if outcome["status"] in ("done", "completed", "dry", "skipped") and not unsuccessful else 1
+    with StateStore(args.db, readonly=True) as store:
+        if args.command == "status":
+            for task in store.list_tasks():
+                print(sanitize("{} {}".format(task.item_id, task.note)))
+                for module in MODULE_ORDER:
+                    state = store.get_module(task.item_id, module)
+                    print("  {}：{} {}".format(MODULE_LABELS[module], STATUS_LABELS[state["status"]], sanitize(state.get("reason", ""))))
+        elif args.command == "precheck":
+            plan = _plan(args.plan)
+            tasks = store.list_tasks()
+            if args.ids:
+                unknown = set(args.ids) - {task.item_id for task in tasks}
+                if unknown:
+                    raise ValueError("未登记宝贝ID：{}".format("、".join(sorted(unknown))))
+                tasks = [task for task in tasks if task.item_id in args.ids]
+            invalid = False
+            for task in tasks:
+                print("宝贝 {}".format(task.item_id))
+                checks = precheck_task(task)
+                for module in MODULE_ORDER:
+                    if not plan["modules"][module]["enabled"]:
+                        continue
+                    check = checks[module]
+                    invalid |= check.status == "invalid"
+                    label = {"ready": "可做", "no_material": "无素材", "invalid": "不合格"}[check.status]
+                    print(sanitize("  {}：{} {}".format(MODULE_LABELS[module], label, "；".join(check.reasons))))
+            return 1 if invalid else 0
+        elif args.command == "report":
+            from .report import export_report
+            run_id = args.run_id
+            if run_id is None:
+                runs = store.list_runs()
+                if not runs:
+                    raise ValueError("状态库中还没有运行记录")
+                run_id = max(runs, key=lambda row: row["started_at"])["run_id"]
+            export_report(store, run_id, args.output)
+            print("已导出报告：{}".format(args.output))
+    return 0
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        return execute(args)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        print("错误：{}".format(sanitize(exc)), file=sys.stderr)
+        return 2

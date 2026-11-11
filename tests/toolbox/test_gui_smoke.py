@@ -44,6 +44,28 @@ def check():
         root.update_idletasks()
     app._load_form(preset_plan('只换主图'))
     assert app._plan()['name'] == '只换主图'
+    assert app.scope_var.get() == '选中的链接'
+    assert not app.alert_label.winfo_manager()
+    app._set_alert('模拟人工提示')
+    assert app.alert_label.winfo_manager() == 'pack'
+    app._set_alert('')
+    assert not app.alert_label.winfo_manager()
+    app.form_vars['gap_min'].set('0')
+    assert app.pacing_warning_labels['gap_min'].winfo_manager() == 'grid'
+    assert '低于默认节奏' in app.pacing_warning_labels['gap_min'].cget('text')
+    app.form_vars['gap_min'].set('90')
+    assert not app.pacing_warning_labels['gap_min'].winfo_manager()
+    def descendants(widget):
+        for child in widget.winfo_children():
+            yield child
+            yield from descendants(child)
+    assert any('text' in widget.keys() and widget.cget('text') == '筛选'
+               for widget in descendants(app.tabs['任务']))
+    scenario = next(widget for widget in descendants(app.tabs['运行'])
+                    if 'textvariable' in widget.keys()
+                    and str(widget.cget('textvariable')) == str(app.scenario_var))
+    assert scenario.master.cget('text') == '仅模拟模式可用的练习选项'
+    assert scenario.master != app.run_controls
     app.request_close()
 root.after(10, check)
 root.after(8000, lambda: fail(RuntimeError, 'Tk smoke timed out', None))

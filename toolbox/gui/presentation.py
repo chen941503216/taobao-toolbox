@@ -1,8 +1,10 @@
 """Tk 无关的界面投影和输入校验；不读写文件，不调用引擎。"""
 import math
+from datetime import datetime
+import re
 from collections.abc import Mapping
 
-from toolbox.engine.plan import PlanError, checked_plan
+from toolbox.engine.plan import PlanError, checked_plan, default_plan
 from toolbox.models import MODULE_LABELS, MODULE_ORDER, STATUS_LABELS
 
 MODE_LABELS = {"dry": "演练（不提交）", "confirm": "逐品确认", "auto": "自动"}
@@ -22,6 +24,198 @@ ATTENTION_HELP = (
     "提交前出现验证码、登录过期或账号不对：先处理现场，再重新运行，不需要登记核查结论或重置。"
     "本阶段为模拟模式，提示和保存结果均来自假驱动。"
 )
+
+
+EVENT_LABELS = {
+    "ready": "已准备好", "closed": "服务已关闭", "run_started": "本批开始",
+    "item_start": "开始处理链接", "item_skipped": "跳过链接",
+    "module_start": "开始处理模块", "module_result": "模块结果",
+    "waiting": "正在等待", "wait_start": "开始等待", "wait_end": "等待结束",
+    "paused": "已暂停", "resumed": "已继续", "attention": "需要人工",
+    "save_unknown": "保存结果待核查", "close_failed": "关闭编辑页失败",
+    "batch_end": "本批结束", "run_finished": "本批结束",
+    "confirmation": "等待逐品确认", "confirmation_closed": "逐品确认已结束",
+    "callback_error": "界面通知未送达", "resolve": "已登记核查结论",
+    "reset": "已重置为待办", "remove_task": "已移出任务列表",
+}
+ACTION_LABELS = {
+    "precheck": "检查素材", "open": "打开编辑页", "check_page": "检查页面",
+    "read_current": "读取现有内容", "material_recheck": "重新检查素材",
+    "delete": "删除旧内容", "add": "添加新素材", "verify": "核对更换内容",
+    "confirm": "逐品确认", "submit": "提交更换", "confirm_saved": "确认保存结果",
+    "close": "关闭编辑页", "readback": "回读核对", "recovery": "恢复未确认的提交记录",
+    "item_gap": "链接间隔", "batch_gap": "批次间隔", "retry_backoff": "重试等待",
+    "paused": "暂停等待", "resolve": "登记核查结论", "reset": "重置为待办",
+    "remove_task": "移出任务列表",
+}
+DISPLAY_STATUS_LABELS = dict(RESULT_LABELS, paused="已暂停", waiting="等待中", unknown="结果待核查",
+                             ready="可做", saved="已保存", not_saved="未保存", archived="已移出列表")
+
+
+def format_time(value):
+    """只投影时分秒；缺失或无效时间不把原始数据漏进界面。"""
+    if isinstance(value, datetime):
+        return value.strftime("%H:%M:%S")
+    if not isinstance(value, str) or not value:
+        return ""
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).strftime("%H:%M:%S")
+    except ValueError:
+        match = re.fullmatch(r"(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?", value)
+        if match and int(match[1]) < 24 and int(match[2]) < 60 and int(match[3]) < 60:
+            return value[:8]
+        return ""
+
+
+def status_text(value):
+    return DISPLAY_STATUS_LABELS.get(value, "状态待确认") if isinstance(value, str) else "状态待确认"
+
+
+def action_text(value):
+    return ACTION_LABELS.get(value, "其他操作") if isinstance(value, str) else "其他操作"
+
+
+def _readable_message(value):
+    """保留原因原文，仅转换嵌在原因中的已知内部动作/状态词。"""
+    if not isinstance(value, str):
+        return ""
+    labels = dict(DISPLAY_STATUS_LABELS, **ACTION_LABELS)
+    return re.sub(r"[A-Za-z_][A-Za-z_0-9]*", lambda match: labels.get(match[0], match[0]), value)
+
+
+def batch_result_text(result):
+    """以链接结果计数，不能用引擎汇总 failed 推断整批失败。"""
+    counts = {}
+    for row in result.get("items", []):
+        status = row.get("status")
+        key = "attention_unprocessed" if status == "attention" and row.get("unprocessed") else status
+        counts[key] = counts.get(key, 0) + 1
+    labels = {
+        "done": "完成", "dry": "演练通过（未提交）", "invalid": "素材不合格未处理",
+        "failed": "处理失败", "attention": "需要人工核查", "attention_unprocessed": "待人工未处理",
+        "skipped": "已跳过", "no_material": "无素材未处理", "pending": "待办未完成",
+    }
+    parts = ["{} {} 个".format(label, counts[key]) for key, label in labels.items() if counts.get(key)]
+    unknown_count = sum(count for key, count in counts.items() if key not in labels)
+    if unknown_count:
+        parts.append("结果待确认 {} 个".format(unknown_count))
+    reason = _readable_message(result.get("reason") or result.get("stopped_reason", ""))
+    if result.get("status") == "running":
+        prefix = "本批尚无结束记录"
+    elif result.get("status") in ("attention", "stopped"):
+        reason = reason or ("需要人工核查" if result.get("status") == "attention" else "已请求停止")
+        prefix = "本批中途停止（{}）".format(reason)
+    else:
+        prefix = "本批结束"
+        if reason:
+            parts.append("说明：" + reason)
+    return prefix + "：" + ("；".join(parts) if parts else "没有处理链接") + "。"
+
+
+def run_status_text(event):
+    """返回需更新的底部状态；普通模块事件不盖掉暂停或人工提示。"""
+    kind = event.get("type")
+    if kind == "run_finished" and isinstance(event.get("result"), Mapping):
+        return batch_result_text(event["result"])
+    if kind in ("attention", "save_unknown", "close_failed"):
+        reason = _readable_message(event.get("message") or event.get("reason", ""))
+        label = {"attention": "需要人工处理", "save_unknown": "保存结果待核查",
+                 "close_failed": "关闭编辑页失败"}[kind]
+        return label + ("：" + reason if reason else "，请查看运行提示。")
+    return {
+        "run_started": "本批模拟运行已开始。", "paused": "已暂停，等待继续。",
+        "resumed": "已继续模拟运行。", "confirmation": "等待逐品确认，请核对后提交或跳过。",
+        "wait_start": "正在等待{}。".format(action_text(event.get("action"))),
+        "wait_end": "等待结束，准备继续处理。", "batch_end": "本批处理已结束，正在整理报告。",
+    }.get(kind)
+
+
+def event_text(event):
+    """实时事件和持久事件共用中文投影，不输出结构化结果或内部标识。"""
+    kind = event.get("type")
+    prefix = [format_time(event.get("time")), str(event.get("item_id") or "")]
+    if kind == "run_finished" and isinstance(event.get("result"), Mapping):
+        return "  ".join(part for part in prefix + [batch_result_text(event["result"])] if part)
+    label = EVENT_LABELS.get(kind, "其他运行记录")
+    if kind == "batch_end" and event.get("result") in ("attention", "stopped"):
+        label = "本批中途停止"
+    module = event.get("module")
+    if module:
+        name = MODULE_LABELS.get(module, "相关模块")
+        if kind == "module_start":
+            label = "开始处理" + name
+        elif kind == "module_result":
+            label = name + "的结果"
+        else:
+            label = name + " · " + label
+    details = []
+    action = event.get("action")
+    if action and kind not in ("paused", "resumed"):
+        details.append(action_text(action))
+    raw_message = event.get("message") or event.get("reason")
+    message = _readable_message(raw_message)
+    # 等待事件 reason 与 action 相同；保留一份中文动作即可。
+    if message and message not in details:
+        details.append(message)
+    result = event.get("result")
+    if result and not isinstance(result, (dict, list)):
+        state = status_text(result)
+        # batch_end 的 failed 可能只表示部分素材不合格，不在结束前再制造“整批失败”。
+        if (kind != "batch_end" and not (kind == "wait_end" and result == "completed")
+                and state != label and state not in details):
+            details.append(state)
+    if kind == "wait_start" and isinstance(event.get("total_seconds"), (int, float)):
+        details.append("{} 秒".format(_number_text(event["total_seconds"])))
+    return "  ".join(part for part in prefix + [label, "；".join(details)] if part)
+
+
+class EventLogFormatter:
+    """短暂合并同链接预检的无素材模块；只保存待合并组，不保存全部日志。"""
+
+    def __init__(self):
+        self._pending = None
+        self._modules = []
+
+    def flush(self):
+        if self._pending is None:
+            return []
+        event = self._pending
+        text = "  ".join(part for part in (
+            format_time(event.get("time")), str(event.get("item_id") or ""),
+            "无素材跳过：" + "、".join(self._modules)) if part)
+        self._pending = None
+        self._modules = []
+        return [text]
+
+    def feed(self, event):
+        kind = event.get("type")
+        lines = []
+        is_empty = kind == "module_result" and event.get("result") == "no_material"
+        same_item = self._pending is not None and all(
+            event.get(key) == self._pending.get(key) for key in ("run_id", "item_id"))
+        # 不合格项可能夹在无素材项中间；等预检结束再输出合并行。
+        precheck_result = kind == "module_result" and event.get("action") == "precheck"
+        if self._pending is not None and (not same_item or not (is_empty or precheck_result)):
+            lines.extend(self.flush())
+        if is_empty:
+            if self._pending is None:
+                self._pending = dict(event)
+            label = MODULE_LABELS.get(event.get("module"), "相关模块")
+            if label not in self._modules:
+                self._modules.append(label)
+        elif kind != "waiting":  # 倒计时由专用控件更新，不刷日志。
+            lines.append(event_text(event))
+        return lines
+
+
+def recent_event_lines(events):
+    """输入为只读详情的倒序事件；合并后仍按最新记录在前呈现。"""
+    formatter = EventLogFormatter()
+    lines = []
+    for event in reversed(events):
+        lines.extend(formatter.feed(event))
+    lines.extend(formatter.flush())
+    return list(reversed(lines))
 
 
 def _get(value, name, default=None):
@@ -97,6 +291,65 @@ def filter_tasks(tasks, modules, latest_items=(), mode="all", unresolved=None):
     return output
 
 
+def _folder_name(path):
+    """同一份导入记录在 Windows/macOS 查看时都只显示末级目录名。"""
+    return str(path).rstrip("/\\").replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def import_result_text(result):
+    """合并扫描返回的目录列表和原因；保留表格行号等独立错误。"""
+    count = result.get("imported", result.get("count", len(result.get("tasks", []))))
+    folders = {str(path): [] for path in result.get("unrecognized", [])}
+    other_errors = []
+    for value in result.get("errors", []):
+        error = str(value)
+        # 这个固定前缀来自 scan_root；不按文件夹短名匹配，以免同名误合并。
+        if error.startswith("目录 ") and " 无法识别：" in error:
+            path, reason = error[3:].rsplit(" 无法识别：", 1)
+            reasons = folders.setdefault(path, [])
+            if reason not in reasons:
+                reasons.append(reason)
+        elif " 重复，相关任务均未导入：" in error and error.startswith("宝贝ID "):
+            reason, paths = error.split("，相关任务均未导入：", 1)
+            names = "、".join(_folder_name(path) for path in paths.split("、"))
+            other_errors.append("{}：{}。请为每个宝贝ID只保留一个素材文件夹后重新导入。".format(names, reason))
+        elif " 行素材目录不存在：" in error and error.startswith("第 "):
+            reason, path = error.split("：", 1)
+            other_errors.append("{}：{}。请修正这一行的素材目录后重新导入。".format(_folder_name(path), reason))
+        elif error.startswith("素材根目录不存在或不是目录："):
+            other_errors.append("{}：素材根目录不存在或不是目录。请重新选择素材根目录。".format(_folder_name(error.split("：", 1)[1])))
+        else:
+            other_errors.append(error)
+    heading = "已登记 {} 个任务；{} 个文件夹没识别。".format(count, len(folders))
+    if other_errors:
+        heading += "另有 {} 项导入问题。".format(len(other_errors))
+    lines = [heading]
+    for path, reasons in folders.items():
+        reason = "；".join(reasons) if reasons else "文件夹名称无法识别"
+        lines.append("{}：{}。请把文件夹改名为 宝贝ID_备注（使用商品链接中的纯数字宝贝ID），再重新扫描。".format(_folder_name(path), reason))
+    lines.extend(other_errors)
+    return "\n".join(lines)
+
+
+PACING_WARNING = "低于默认节奏，在真实店铺运行容易触发验证"
+PACING_FIELDS = ("gap_min", "gap_max", "batch_gap_min", "batch_gap_max")
+
+
+def pacing_warnings(form):
+    """编辑时只提醒低于默认的间隔；不代替方案校验或改变模拟运行。"""
+    pacing = default_plan()["pacing"]
+    thresholds = dict(zip(PACING_FIELDS, pacing["gap_seconds"] + pacing["batch_gap_seconds"]))
+    warnings = {}
+    for key, threshold in thresholds.items():
+        try:
+            value = float(form.get(key, ""))
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if math.isfinite(value) and value < threshold:
+            warnings[key] = PACING_WARNING
+    return warnings
+
+
 def _number_text(number):
     return str(int(number)) if float(number).is_integer() else str(number)
 
@@ -160,6 +413,66 @@ def form_to_plan(form, auto_confirmed=False, for_run=False):
     if errors:
         raise PlanError(errors)
     return checked_plan(plan)
+
+
+PRECHECK_FILTER_LABELS = {
+    "all": "全部", "invalid": "只看不合格", "skipped": "只看会跳过", "runnable": "只看可以跑",
+}
+
+
+def _precheck_invalid_reason(rows):
+    """给出阻止整链接运行的模块、原始原因和可执行的下一步。"""
+    messages = []
+    for row in rows:
+        if row.get("status") != "invalid":
+            continue
+        module = row.get("module")
+        label = MODULE_LABELS.get(module, "该模块")
+        reason = "；".join(str(value) for value in row.get("reasons", [])) or "缺少有效预检结果"
+        if module == "size_chart":
+            unreviewed = any(text in reason for text in ("没有审核结果", "尚未审核", "未审核通过"))
+            title = label + ("还没审核" if unreviewed else "不合格")
+            # 原因全文保留在模块子行，父行优先露出下一步操作。
+            detail = "" if unreviewed else reason + "；"
+            messages.append("{}：{}先到任务页审核尺码表，或在方案里取消勾选{}".format(title, detail, label))
+        else:
+            messages.append("{}不合格：{}；请按原因修正该模块素材后重新预检，或在方案里取消勾选{}".format(label, reason, label))
+    return "；".join(messages) or "缺少不合格模块明细，请重新预检"
+
+
+def precheck_groups(result, mode="all"):
+    """将服务预检结果投影为两层树；筛选仅影响展示，不更改运行范围。"""
+    if mode not in PRECHECK_FILTER_LABELS:
+        raise ValueError("请选择有效的预检筛选条件")
+    notes = {identity[0]: identity[2] for identity in result.get("identities", [])}
+    enabled = result.get("plan", {}).get("modules")
+    rows_by_id = {}
+    for row in result.get("rows", []):
+        if enabled is not None and not enabled.get(row.get("module"), {}).get("enabled"):
+            continue
+        rows_by_id.setdefault(row["item_id"], []).append(row)
+    labels = {"runnable": "可以跑", "skipped": "会跳过", "invalid": "不合格"}
+    groups = []
+    for item in result.get("items", []):
+        status = item["status"]
+        if mode != "all" and status != mode:
+            continue
+        rows = rows_by_id.get(item["item_id"], [])
+        reason = _precheck_invalid_reason(rows) if status == "invalid" else item.get("reason", "")
+        children = []
+        for row in rows:
+            detail = "；".join(str(value) for value in row.get("reasons", []))
+            files = [str(path).replace("\\", "/").rsplit("/", 1)[-1] for path in row.get("files", [])]
+            if files:
+                detail += ("；" if detail else "") + "文件：" + "、".join(files)
+            children.append({"module": row["module"], "text": MODULE_LABELS.get(row["module"], "模块"),
+                             "values": ("", PRECHECK_LABELS.get(row["status"], "结果待确认"), detail),
+                             "tag": "done" if row["status"] == "ready" else row["status"]})
+        groups.append({"item_id": item["item_id"], "text": item["item_id"], "status": status,
+                       "values": (notes.get(item["item_id"], ""), labels.get(status, "结果待确认"), reason),
+                       "open": status in ("invalid", "skipped"),
+                       "tag": "done" if status == "runnable" else status, "children": children})
+    return groups
 
 
 def precheck_rows(checks_by_id, plan):

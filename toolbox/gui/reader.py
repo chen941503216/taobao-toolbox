@@ -38,3 +38,9 @@ class GuiReader:
 
     def close(self):
         self.store.close()
+
+    def run_result(self, run_id):
+        """读取历史快照，供当前批次与历史报告使用同一结束说明。"""
+        run = self.store.get_run(run_id)
+        return dict(run, reason=run.get("stopped_reason", ""),
+                    items=self.store.list_run_items(run_id))

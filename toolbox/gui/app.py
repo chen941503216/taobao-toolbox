@@ -1,6 +1,5 @@
 """Tk 控件与后台服务的薄连接；所有文件处理及写入都发往服务。"""
 import ctypes
-import json
 import os
 from pathlib import Path
 from queue import Empty
@@ -12,15 +11,17 @@ from toolbox.engine.plan import PRESETS, default_plan, preset_plan, PlanError
 from toolbox.gui.presentation import (
     ATTENTION_HELP, attention_rows, confirmation_text, filter_tasks, form_to_plan,
     plan_to_form, task_row, validate_attention_action,
+    import_result_text, pacing_warnings, PACING_FIELDS,
+    EventLogFormatter, batch_result_text, recent_event_lines, run_status_text,
+    PRECHECK_FILTER_LABELS, precheck_groups,
 )
 from toolbox.gui.reader import GuiReader
 from toolbox.models import MODULE_LABELS, MODULE_ORDER, STATUS_LABELS
 
 MODES = {"逐品确认": "confirm", "演练（不提交）": "dry", "自动": "auto"}
-SCOPES = {"全部": "all", "勾选的链接": "selected", "失败的链接": "failed", "未完成的链接": "unfinished"}
+SCOPES = {"全部": "all", "选中的链接": "selected", "失败的链接": "failed", "未完成的链接": "unfinished"}
 FILTERS = {"全部": "all", "失败": "failed", "待人工": "attention", "未完成": "unfinished"}
 SCENARIOS = {"正常成功": "success", "提交前验证码": "captcha", "平台要求补必填项": "mandatory_fields", "提交后回读不一致": "readback_mismatch"}
-RESULTS = dict(STATUS_LABELS, dry="演练通过（未提交）", completed="批次结束", running="运行中", stopped="已停止")
 COLORS = {"attention": "#a63f00", "failed": "#b42318", "invalid": "#b42318", "done": "#167044", "pending": "#27465a", "skipped": "#667085", "no_material": "#667085"}
 
 
@@ -101,6 +102,7 @@ class ToolboxApp:
         self.current_run = None
         self.report_path = None
         self.processed = set()
+        self.log_formatter = EventLogFormatter()
         self.last_root = ""
         self.settings = {}
         root.title("淘宝链接优化工具 · 模拟模式")
@@ -206,6 +208,7 @@ class ToolboxApp:
         self.filter_var = tk.StringVar(value="全部")
         combo = ttk.Combobox(bar, textvariable=self.filter_var, values=list(FILTERS), state="readonly", width=9)
         combo.pack(side="right")
+        ttk.Label(bar, text="筛选").pack(side="right", padx=(8, 5))
         combo.bind("<<ComboboxSelected>>", lambda event: self.refresh())
         ttk.Label(tab, text="用 Ctrl（Mac 用 Command）多选，Shift 连选；双击查看详情、追加备注或强制重跑模块。").pack(anchor="w", pady=5)
         columns = [("item_id", "宝贝ID", 140), ("note", "备注", 110)]
@@ -230,7 +233,7 @@ class ToolboxApp:
         selection = tuple(sorted(self.selected_ids()))
         if selection != self.last_selection:
             self.last_selection = selection
-            if hasattr(self, "scope_var") and self.scope_var.get() == "勾选的链接":
+            if hasattr(self, "scope_var") and self.scope_var.get() == "选中的链接":
                 self._invalidate()
 
     def _idle(self):
@@ -254,11 +257,7 @@ class ToolboxApp:
                 self._send("import", self._imported, path=path)
 
     def _imported(self, result):
-        count = result.get("imported", result.get("count", len(result.get("tasks", []))))
-        lines = ["已登记 {} 个任务。".format(count)]
-        lines += ["无法识别：" + str(x) for x in result.get("unrecognized", [])]
-        lines += ["错误：" + str(x) for x in result.get("errors", [])]
-        set_text(self.import_log, "\n".join(lines))
+        set_text(self.import_log, import_result_text(result))
         self._invalidate()
         self.refresh()
 
@@ -348,7 +347,7 @@ class ToolboxApp:
         def show_history():
             detail = self.reader.detail(item_id)
             notes = ["{}  {}".format(n["time"], n["text"]) for n in detail["notes"]]
-            events = ["{}  {}  {}  {}".format(e.get("time", ""), MODULE_LABELS.get(e.get("module"), "链接"), e.get("action", e.get("type", "")), e.get("message", e.get("reason", e.get("result", "")))) for e in detail["events"]]
+            events = recent_event_lines(detail["events"])
             set_text(box, "追加备注：\n" + "\n".join(notes) + "\n\n最近60条事件（最新在前）：\n" + "\n".join(events))
         show_history()
 
@@ -365,13 +364,24 @@ class ToolboxApp:
         ttk.Button(bar, text="读取已存方案", command=self.load_saved_plan).pack(side="left", padx=6)
         ttk.Button(bar, text="另存方案", command=self.save_plan).pack(side="left")
         self.form_vars = {}
+        self.pacing_warning_labels = {}
         fields = (("name", "方案名称"), ("max_attempts", "总尝试次数（含第一次）"), ("backoff_seconds", "重试等待秒数（逗号分隔）"), ("gap_min", "链接间隔最小秒数"), ("gap_max", "链接间隔最大秒数"), ("items_per_batch", "每批实际开页数量"), ("batch_gap_min", "批次间隔最小秒数"), ("batch_gap_max", "批次间隔最大秒数"), ("daily_limit", "每日上限"), ("stop_after_consecutive_failures", "连续失败停批阈值"))
         grid = ttk.Frame(tab)
         grid.pack(fill="x", pady=14)
         for i, (key, label) in enumerate(fields):
             self.form_vars[key] = tk.StringVar()
             ttk.Label(grid, text=label).grid(row=i // 2, column=(i % 2) * 2, sticky="w", padx=5, pady=5)
-            ttk.Entry(grid, textvariable=self.form_vars[key], width=24).grid(row=i // 2, column=(i % 2) * 2 + 1, sticky="ew", padx=5)
+            if key in PACING_FIELDS:
+                field = ttk.Frame(grid)
+                field.grid(row=i // 2, column=(i % 2) * 2 + 1, sticky="ew", padx=5)
+                field.columnconfigure(0, weight=1)
+                ttk.Entry(field, textvariable=self.form_vars[key], width=24).grid(row=0, column=0, sticky="ew")
+                warning = tk.Label(field, foreground="#b42318", justify="left", wraplength=245, anchor="w")
+                warning.grid(row=1, column=0, sticky="w", pady=(2, 0))
+                warning.grid_remove()
+                self.pacing_warning_labels[key] = warning
+            else:
+                ttk.Entry(grid, textvariable=self.form_vars[key], width=24).grid(row=i // 2, column=(i % 2) * 2 + 1, sticky="ew", padx=5)
         grid.columnconfigure(1, weight=1)
         grid.columnconfigure(3, weight=1)
         modules = ttk.LabelFrame(tab, text="要更换的内容（固定顺序）", padding=10)
@@ -398,6 +408,17 @@ class ToolboxApp:
         ttk.Label(tab, text="默认节奏保留。方案保存到数据目录；关闭的模块不会执行或核对。", wraplength=1000).pack(anchor="w")
         for var in self.form_vars.values():
             var.trace_add("write", lambda *args: self._invalidate())
+        for key in PACING_FIELDS:
+            self.form_vars[key].trace_add("write", lambda *args: self._refresh_pacing_warnings())
+
+    def _refresh_pacing_warnings(self):
+        warnings = pacing_warnings({key: self.form_vars[key].get() for key in PACING_FIELDS})
+        for key, label in self.pacing_warning_labels.items():
+            if key in warnings:
+                label.configure(text=warnings[key])
+                label.grid()
+            else:
+                label.grid_remove()
 
     def _mode_changed(self):
         self.auto_var.set(False)
@@ -457,14 +478,30 @@ class ToolboxApp:
         bar = ttk.Frame(tab)
         bar.pack(fill="x")
         ttk.Label(bar, text="运行范围").pack(side="left")
-        self.scope_var = tk.StringVar(value="勾选的链接")
+        self.scope_var = tk.StringVar(value="选中的链接")
         combo = ttk.Combobox(bar, textvariable=self.scope_var, values=list(SCOPES), state="readonly", width=18)
         combo.pack(side="left", padx=8)
         combo.bind("<<ComboboxSelected>>", lambda event: self._invalidate())
         ttk.Button(bar, text="预检 / 重新预检素材", command=self.precheck).pack(side="left")
+        ttk.Label(bar, text="筛选").pack(side="left", padx=(20, 6))
+        self.precheck_filter_var = tk.StringVar(value="全部")
+        check_filter = ttk.Combobox(bar, textvariable=self.precheck_filter_var,
+                                   values=list(PRECHECK_FILTER_LABELS.values()), state="readonly", width=16)
+        check_filter.pack(side="left")
+        check_filter.bind("<<ComboboxSelected>>", lambda event: self._render_precheck())
         self.check_summary = tk.StringVar(value="尚未预检。先在任务页选择链接、在方案页设置方案。")
         ttk.Label(tab, textvariable=self.check_summary, wraplength=1060).pack(anchor="w", pady=10)
-        self.precheck_tree = table(tab, [("item_id", "宝贝ID", 140), ("module", "启用模块", 120), ("status", "预检", 90), ("reason", "原因 / 文件", 680)], 14)
+        ttk.Label(tab, text="一行一个链接，点击左侧箭头展开模块；有问题的链接默认展开。筛选只改变显示，不改变运行范围。").pack(anchor="w")
+        self.precheck_tree = table(tab, [("note", "备注", 110), ("status", "结论 / 预检", 100), ("reason", "原因 / 文件", 650)], 14)
+        self.precheck_tree.configure(show="tree headings")
+        self.precheck_tree.heading("#0", text="宝贝ID / 启用模块")
+        self.precheck_tree.column("#0", width=210, minwidth=150)
+        self.precheck_tree.bind("<<TreeviewSelect>>", self._show_precheck_detail)
+        self.precheck_detail_rows = {}
+        ttk.Label(tab, text="完整原因（点击链接或模块查看）").pack(anchor="w")
+        self.precheck_details = text_box(tab, 3)
+        self._show_precheck_detail()
+        self.precheck_result = None
         self.seen_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(tab, text="我已查看本次预检结果，了解无素材、不合格和待人工链接会被跳过", variable=self.seen_var).pack(anchor="w", pady=8)
         ttk.Button(tab, text="按当前方案开始模拟运行", command=self.start_run).pack(anchor="w")
@@ -498,23 +535,37 @@ class ToolboxApp:
                 return
             self.receipt = result["token"]
             self.receipt_context = context
-            self.precheck_tree.delete(*self.precheck_tree.get_children())
-            labels = {"ready": "可做", "no_material": "无素材", "invalid": "不合格"}
-            for row in result["rows"]:
-                detail = "；".join(row.get("reasons", []))
-                if row.get("files"):
-                    detail += "  文件：" + "、".join(Path(p).name for p in row["files"])
-                self.precheck_tree.insert("", "end", values=(row["item_id"], MODULE_LABELS[row["module"]], labels[row["status"]], detail), tags=("done" if row["status"] == "ready" else row["status"],))
-            for item in result.get("items", []):
-                status = item["status"]
-                label = {"runnable": "可以跑", "skipped": "会跳过", "invalid": "不合格"}[status]
-                self.precheck_tree.insert("", "end", values=(item["item_id"], "本链接结论", label, item.get("reason", "")),
-                                          tags=("done" if status == "runnable" else status,))
+            self.precheck_result = result
+            self._render_precheck()
             summary = result["summary"]
             self.check_summary.set("共 {total} 个链接；可以跑 {runnable}；会跳过 {skipped}；不合格 {invalid}。素材改动后请重新预检，运行前引擎还会复查。".format(**summary))
             self.notebook.select(self.tabs["预检"])
             self.refresh()
         self._send("precheck", ready, **context)
+
+    def _render_precheck(self):
+        self.precheck_tree.delete(*self.precheck_tree.get_children())
+        self.precheck_detail_rows = {}
+        if not self.precheck_result:
+            self._show_precheck_detail()
+            return
+        mode = next(key for key, label in PRECHECK_FILTER_LABELS.items()
+                    if label == self.precheck_filter_var.get())
+        for group in precheck_groups(self.precheck_result, mode):
+            parent = self.precheck_tree.insert("", "end", iid=group["item_id"], text=group["text"],
+                                              values=group["values"], open=group["open"], tags=(group["tag"],))
+            note, conclusion, reason = group["values"]
+            self.precheck_detail_rows[parent] = "宝贝ID：{}  备注：{}\n结论：{}\n{}".format(group["item_id"], note, conclusion, reason)
+            for child in group["children"]:
+                node = self.precheck_tree.insert(parent, "end", text=child["text"], values=child["values"], tags=(child["tag"],))
+                self.precheck_detail_rows[node] = "宝贝ID：{}\n{}：{}\n{}".format(
+                    group["item_id"], child["text"], child["values"][1], child["values"][2])
+        self._show_precheck_detail()
+
+    def _show_precheck_detail(self, event=None):
+        selected = self.precheck_tree.selection()
+        detail = self.precheck_detail_rows.get(selected[0]) if len(selected) == 1 else None
+        set_text(self.precheck_details, detail or "点击一个链接或模块，查看完整原因和文件名。")
 
     def _build_run(self):
         tab = self.tabs["运行"]
@@ -523,15 +574,18 @@ class ToolboxApp:
         self.alert_var = tk.StringVar()
         ttk.Label(tab, textvariable=self.progress_var).pack(anchor="w")
         ttk.Label(tab, textvariable=self.countdown_var).pack(anchor="w", pady=6)
-        tk.Label(tab, textvariable=self.alert_var, foreground="#b42318", background="#fff2cc", justify="left", wraplength=1050, padx=8, pady=8).pack(fill="x")
+        self.alert_label = tk.Label(tab, textvariable=self.alert_var, foreground="#b42318", background="#fff2cc", justify="left", wraplength=1050, padx=8, pady=8)
         bar = ttk.Frame(tab)
+        self.run_controls = bar
         bar.pack(fill="x", pady=8)
         for label, command in (("暂停", "pause"), ("继续", "resume"), ("停止", "stop")):
-            ttk.Button(bar, text=label, command=lambda cmd=command: self._send(cmd, lambda result: None)).pack(side="left", padx=5)
-        ttk.Label(bar, text="模拟场景").pack(side="left", padx=(25, 5))
+            ttk.Button(bar, text=label, command=lambda cmd=command: self._control_run(cmd)).pack(side="left", padx=5)
+        practice = ttk.LabelFrame(tab, text="仅模拟模式可用的练习选项", padding=8)
+        practice.pack(fill="x", pady=(0, 6))
+        ttk.Label(practice, text="模拟场景").pack(side="left", padx=(0, 5))
         self.scenario_var = tk.StringVar(value="正常成功")
-        ttk.Combobox(bar, textvariable=self.scenario_var, values=list(SCENARIOS), state="readonly", width=25).pack(side="left")
-        ttk.Label(tab, text="故障场景仅用于练习。请选择尚未完成的链接；处理待人工后，可选“正常成功”再次预检运行。").pack(anchor="w")
+        ttk.Combobox(practice, textvariable=self.scenario_var, values=list(SCENARIOS), state="readonly", width=25).pack(side="left")
+        ttk.Label(practice, text="下次运行生效；请选择尚未完成的链接练习。", wraplength=450).pack(side="left", padx=10)
         self.run_log = text_box(tab, 13)
         self.summary_var = tk.StringVar()
         ttk.Label(tab, textvariable=self.summary_var, wraplength=1050).pack(anchor="w", pady=5)
@@ -543,6 +597,21 @@ class ToolboxApp:
         self.runs_combo.bind("<<ComboboxSelected>>", lambda event: self.select_report())
         for label, callback in (("打开 Excel 报告", lambda: self.open_path(self.report_path)), ("打开报告文件夹", lambda: self.open_path(Path(self.report_path).parent if self.report_path else None)), ("重新导出报告", self.export_report)):
             ttk.Button(bar, text=label, command=callback).pack(side="left", padx=5)
+
+    def _set_alert(self, text):
+        self.alert_var.set(text)
+        if text:
+            self.alert_label.pack(fill="x", before=self.run_controls)
+        else:
+            self.alert_label.pack_forget()
+
+    def _control_run(self, command):
+        def requested(result):
+            if self.running and not self.closing:
+                self.status.set({"pause": "已请求暂停，等待安全位置生效。",
+                                 "resume": "已请求继续，等待恢复运行。",
+                                 "stop": "已请求停止，正在等待安全收尾。"}[command])
+        self._send(command, requested)
 
     def start_run(self):
         if not self._idle():
@@ -564,8 +633,10 @@ class ToolboxApp:
         self.running = True
         self.processed = set()
         self.run_total = len(context["selected_ids"]) if context["scope"] == "selected" else len(self.snapshot["tasks"])
-        self.alert_var.set("")
+        self._set_alert("")
+        self.log_formatter = EventLogFormatter()
         self.summary_var.set("")
+        self.status.set("正在启动本批模拟运行…")
         self.current_run = None
         self.notebook.select(self.tabs["运行"])
         self._send("start", self._finished, **context, precheck_token=token, confirm_auto=self.auto_var.get(), scenario=SCENARIOS[self.scenario_var.get()])
@@ -574,6 +645,14 @@ class ToolboxApp:
         kind = event.get("type", "")
         if kind in ("ready", "closed"):
             return
+        if kind == "confirmation" and (not self.running or self.closing):
+            return
+        status = run_status_text(event)
+        if status and not self.closing:
+            self.status.set(status)
+        if not hasattr(self, "log_formatter"):
+            self.log_formatter = EventLogFormatter()
+        self._append_log(self.log_formatter.feed(event))
         if kind == "confirmation":
             if self.running and not self.closing:
                 self._confirmation(event)
@@ -601,20 +680,22 @@ class ToolboxApp:
             return
         if kind in ("wait_end", "resumed", "batch_end"):
             self.countdown_var.set("下一个：无等待")
-        if kind == "attention":
-            self.alert_var.set("需要人工处理：{}\n提交前遇到验证码或登录问题：处理现场后重新预检运行。提交后结果不明：到“待人工”登记核查结论；本次为模拟，无需打开真实店铺。".format(event.get("message", event.get("reason", "请查看日志"))))
+        if kind in ("attention", "save_unknown", "close_failed"):
+            self._set_alert("需要核查：{}\n提交前遇到验证码或登录问题：处理现场后重新预检运行。提交后结果不明：等待回读结果；仍待人工时到“待人工”登记核查结论。本次为模拟，无需打开真实店铺。".format(event.get("message") or event.get("reason") or "请查看日志"))
         if kind == "run_finished" and self.confirm_window:
             self.confirm_window.destroy()
             self.confirm_window = None
             self.confirm_request_id = None
-        message = event.get("message", event.get("reason", event.get("result", "")))
         if kind == "run_finished":
-            result = event.get("result", {})
-            message = "本批结束：{}；已记录 {} 个链接".format(
-                RESULTS.get(result.get("status"), result.get("status", "")), len(result.get("items", [])))
-        text = "{}  {}  {}  {}  {}\n".format(event.get("time", ""), event.get("item_id", ""), MODULE_LABELS.get(event.get("module"), ""), kind, message)
+            self.countdown_var.set("下一个：无等待")
+            self.progress_var.set("本批结束 · 已记录 {} / {} 个链接".format(
+                len(event.get("result", {}).get("items", [])), getattr(self, "run_total", 0)))
+
+    def _append_log(self, lines):
+        if not lines:
+            return
         self.run_log.configure(state="normal")
-        self.run_log.insert("end", text)
+        self.run_log.insert("end", "\n".join(lines) + "\n")
         if int(self.run_log.index("end-1c").split(".")[0]) > 1500:
             self.run_log.delete("1.0", "300.0")
         self.run_log.see("end")
@@ -649,13 +730,10 @@ class ToolboxApp:
             self.confirm_request_id = None
         self.current_run = result["run_id"]
         self.report_path = result.get("report_path")
-        counts = {}
-        for row in result.get("items", []):
-            label = RESULTS.get(row["status"], row["status"])
-            counts[label] = counts.get(label, 0) + 1
-        summary = "；".join("{} {}".format(k, v) for k, v in counts.items())
-        self.summary_var.set("{}。{}。{}".format(RESULTS.get(result["status"], result["status"]), summary, result.get("reason", "")))
-        self.status.set("本批已结束，报告已生成。" if self.report_path else "本批已结束。")
+        summary = batch_result_text(result)
+        self.summary_var.set(summary)
+        if not self.closing:
+            self.status.set(summary)
         self.countdown_var.set("下一个：无等待")
         self.progress_var.set("本批结束 · 已记录 {} / {} 个链接".format(len(result.get("items", [])), getattr(self, "run_total", 0)))
         self.refresh()
@@ -664,7 +742,11 @@ class ToolboxApp:
     def select_report(self):
         row = self.runs_by_id.get(self.run_var.get(), {})
         self.report_path = row.get("report_path")
-        self.summary_var.set("{}  {}  {}".format(row.get("started_at", ""), RESULTS.get(row.get("status"), row.get("status", "")), row.get("stopped_reason", "")))
+        if row:
+            result = self.reader.run_result(self.run_var.get())
+            self.summary_var.set(batch_result_text(result))
+        else:
+            self.summary_var.set("")
 
     def export_report(self):
         run_id = self.run_var.get()

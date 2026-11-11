@@ -36,7 +36,7 @@ def controller():
     app.check_summary = Variable("")
     app.plan_error = Variable("")
     app.auto_var = Variable(False)
-    app.scope_var = Variable("勾选的链接")
+    app.scope_var = Variable("选中的链接")
     app.mode_var = Variable("逐品确认")
     app.no_entry_var = Variable("跳过并备注")
     app.notebook = Mock()
@@ -51,6 +51,9 @@ def controller():
     app.refresh = Mock()
     app.precheck_tree = Mock()
     app.precheck_tree.get_children.return_value = []
+    app.precheck_tree.selection.return_value = []
+    app.precheck_details = Mock()
+    app.precheck_filter_var = Variable("全部")
     return app
 
 
@@ -103,7 +106,13 @@ def test_precheck_shows_link_skip_reason_in_addition_to_material_status():
     assert app.receipt == "fresh"
     assert app.receipt_context["selected_ids"] == [A]
     assert app.precheck_tree.insert.call_count == 2
-    assert app.precheck_tree.insert.call_args.kwargs["values"] == (A, "本链接结论", "会跳过", "有素材的启用模块已完成，其余无素材")
+    parent, child = app.precheck_tree.insert.call_args_list
+    assert parent.kwargs["text"] == A
+    assert parent.kwargs["values"] == ("", "会跳过", "有素材的启用模块已完成，其余无素材")
+    assert parent.kwargs["open"] is True
+    assert child.args[0] == app.precheck_tree.insert.return_value
+    assert child.kwargs["text"] == "1:1 主图"
+    assert child.kwargs["values"] == ("", "可做", "文件：1.jpg")
     assert app.seen_var.get() is False
 
 

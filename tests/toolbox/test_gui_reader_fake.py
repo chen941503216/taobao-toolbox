@@ -94,6 +94,25 @@ def test_gui_reader_runs_are_newest_first_and_bounded(tmp_path):
             reader.close()
 
 
+def test_gui_history_result_uses_run_snapshot_without_current_state_rewrites(tmp_path):
+    with StateStore(tmp_path / "state.db") as writer:
+        writer.upsert_task(Task(ITEM, tmp_path))
+        run_id = writer.start_run(default_plan())
+        writer.record_item(run_id, ITEM, "invalid", reason="当时素材不合格")
+        writer.finish_run(run_id, status="failed", stopped_reason="")
+        writer.set_module(ITEM, "images_11", "done", fingerprint="后来处理完成")
+        reader = GuiReader(tmp_path / "state.db")
+        try:
+            result = reader.run_result(run_id)
+            assert result["status"] == "failed"
+            assert result["reason"] == ""
+            assert result["items"][0]["status"] == "invalid"
+            assert result["items"][0]["reason"] == "当时素材不合格"
+            assert writer.get_module(ITEM, "images_11")["status"] == "done"
+        finally:
+            reader.close()
+
+
 def material(module="images_11", count=3, fingerprint="first"):
     return Precheck(module, "ready", files=[Path("{}.jpg".format(i)) for i in range(1, count + 1)],
                     fingerprint=fingerprint)

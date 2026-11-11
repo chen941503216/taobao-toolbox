@@ -2,6 +2,7 @@
 from concurrent.futures import Future
 from queue import Queue
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -106,6 +107,8 @@ def app(monkeypatch):
     value.progress_var = Var()
     value.countdown_var = Var()
     value.alert_var = Var()
+    value.alert_label = Mock()
+    value.run_controls = object()
     value.summary_var = Var()
     value.run_var = Var()
     value.run_log = Log()
@@ -203,10 +206,12 @@ def test_late_confirmation_does_not_reopen_when_closing_or_finished(app):
     app.closing = True
     app._event({"type": "confirmation", "request_id": "late", "evidence": {}})
     assert seen == []
+    assert app.status.get() == ""
     app.closing = False
     app.running = False
     app._event({"type": "confirmation", "request_id": "late", "evidence": {}})
     assert seen == []
+    assert app.status.get() == ""
     app.running = True
     app._event({"type": "confirmation", "request_id": "current", "evidence": {}})
     assert seen[0]["request_id"] == "current"
@@ -245,7 +250,7 @@ def test_finished_run_shows_result_and_clears_confirmation(app):
     assert "完成 1" in app.summary_var.get() and "用户停止" in app.summary_var.get()
     assert "1 / 2" in app.progress_var.get()
     app._event({"type": "run_finished", "result": result})
-    assert "本批结束" in app.run_log.lines[-1]
+    assert "本批中途停止（用户停止）" in app.run_log.lines[-1]
     assert "report_path" not in app.run_log.lines[-1]
 
 
@@ -280,3 +285,72 @@ def test_bad_event_does_not_disable_close_polling(app):
     app._poll()
     assert str(app.errors[-1]) == "显示事件格式不合格"
     assert app.root.callbacks
+
+
+def test_run_status_tracks_events_and_preserves_safe_close_message(app):
+    for event, expected in [
+        ({"type": "run_started", "total": 1}, "已开始"),
+        ({"type": "paused", "result": "paused"}, "已暂停"),
+        ({"type": "resumed", "result": "running"}, "已继续"),
+        ({"type": "attention", "message": "模拟验证码"}, "需要人工"),
+    ]:
+        app._event(event)
+        assert expected in app.status.get()
+    assert "模拟验证码" in app.alert_var.get()
+    app.alert_label.pack.assert_called_with(fill="x", before=app.run_controls)
+    app._set_alert("")
+    app.alert_label.pack_forget.assert_called_once()
+    app.closing = True
+    app.status.set("正在等待安全收尾后退出…")
+    result = {"run_id": "safe-end", "status": "stopped", "reason": "用户停止", "items": []}
+    app._finished(result)
+    app._event({"type": "run_finished", "result": result})
+    assert app.status.get() == "正在等待安全收尾后退出…"
+
+
+def test_event_log_groups_empty_modules_and_never_displays_internal_fields(app):
+    base = {"run_id": "test", "item_id": "123456789", "time": "2026-11-12T10:20:30.123456"}
+    app._event(dict(base, type="item_start", result="running"))
+    for module in ("video", "sku_images", "size_chart"):
+        app._event(dict(base, type="module_result", module=module, result="no_material", action="precheck"))
+    app._event(dict(base, type="module_start", module="images_11", action="read_current"))
+    log = "".join(app.run_log.lines)
+    assert log.count("无素材跳过：") == 1
+    assert "主图视频、SKU 图片、商品尺寸表" in log
+    assert "10:20:30" in log and "开始处理1:1 主图" in log
+    for internal in ("T10", "123456\n", "item_start", "module_start", "no_material", "read_current", "running"):
+        assert internal not in log
+
+
+def test_control_request_waits_for_safe_point_without_claiming_already_paused(app):
+    app.running = True
+    app._control_run("pause")
+    assert app.service.calls[-1] == ("pause", {})
+    app.service.futures[-1].set_result(None)
+    app._poll()
+    assert app.status.get() == "已请求暂停，等待安全位置生效。"
+    app._event({"type": "paused"})
+    assert app.status.get() == "已暂停，等待继续。"
+
+
+def test_history_report_uses_item_counts_instead_of_batch_failed_label(app):
+    result = {"status": "failed", "items": [{"status": "done"}, {"status": "invalid"}]}
+    app.runs_by_id = {"old": {"status": "failed", "report_path": "/reports/old.xlsx"}}
+    app.run_var.set("old")
+    app.reader = SimpleNamespace(run_result=lambda run_id: result)
+    app.select_report()
+    assert app.report_path == "/reports/old.xlsx"
+    assert app.summary_var.get() == "本批结束：完成 1 个；素材不合格未处理 1 个。"
+
+
+def test_fast_batch_pending_events_cannot_leave_progress_looking_active(app):
+    app.run_total = 1
+    result = {"run_id": "fast", "status": "completed", "items": [{"item_id": "123456789", "status": "done"}]}
+    # Future可能先于队列排空而完成，与_poll实际处理顺序相同。
+    app._finished(result)
+    app._event({"type": "run_started", "total": 1, "item_ids": ["123456789"]})
+    app._event({"type": "item_start", "item_id": "123456789", "result": "running"})
+    app._event({"type": "module_start", "item_id": "123456789", "module": "images_11"})
+    app._event({"type": "run_finished", "result": result})
+    assert app.progress_var.get() == "本批结束 · 已记录 1 / 1 个链接"
+    assert app.status.get() == "本批结束：完成 1 个。"

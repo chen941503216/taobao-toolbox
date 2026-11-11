@@ -1,5 +1,6 @@
-"""按宝贝 ID 操作编辑副本；只接入尺寸表，所有页面操作都有旧实现来源。
+"""按宝贝 ID 操作编辑副本；只接入尺寸表。
 
+页面操作来自旧实现或已记录的真实页面探查。
 未登记真实验证的模块由引擎放行规则限制为演练。导入和构造不启动浏览器。
 """
 import functools
@@ -90,6 +91,7 @@ class RealDriver:
         self.random_uniform = random_uniform
         self.page = None
         self.item_id = ''
+        self.shop_name = ''
         self.expected_chart = None
         self.pending = None
         self.upload_path = ''
@@ -131,12 +133,26 @@ class RealDriver:
         # 来源：taobao_flow._pause；原拟人停顿范围、毫秒取整不变。
         await self.page.wait_for_timeout(int(self.random_uniform(lo, hi) * 1000))
 
+    async def read_shop_name(self):
+        """只读店铺名；无法读取时返回空，不暴露底层页面异常。"""
+        if self.page is None:
+            return ''
+        try:
+            # 依据：真实页面探查记录第 7 条；构建哈希后缀不能写死。
+            names = self.page.locator('[class*="UserArea_shopName"]')
+            if not await names.count():
+                return ''
+            return (await names.first.inner_text(timeout=2000) or '').strip()
+        except Exception:
+            return ''
+
     @operation
     async def open(self, item_id):
         validate_item_id(item_id)
         if self.page is not None:
             raise DriverError('add_failed', '已有未关闭编辑页，不能打开另一个链接')
         self.item_id = item_id
+        self.shop_name = ''
         self.expected_chart = None
         self.pending = None
         self.upload_path = ''
@@ -153,6 +169,15 @@ class RealDriver:
             await self._guard()
             await wait_publish_ready(self.page, self.clock)
             self._target()
+            # 必须在 check_page 清浮层和任何填表/选图操作之前核对账号。
+            self.shop_name = await self.read_shop_name()
+            self._say('当前登录店铺：' + (self.shop_name or '未读取到'))
+            settings = getattr(self.session, 'settings', None)
+            expected_shop_name = (getattr(settings, 'expected_shop_name', None) or '').strip()
+            if expected_shop_name and self.shop_name != expected_shop_name:
+                raise DriverError('account_mismatch',
+                                  '账号不对：预期店铺「{}」，当前登录店铺「{}」，停止整批'.format(
+                                      expected_shop_name, self.shop_name or '未读取到'))
         except BaseException:
             if self.page is not None:
                 # 来源：taobao_flow.upload 的演练关闭；默认不触发 beforeunload、不保存。

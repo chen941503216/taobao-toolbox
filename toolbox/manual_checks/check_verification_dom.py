@@ -21,13 +21,14 @@ from uploader.states import UploadError
 from uploader.verification import FORM_READER
 
 
-# 来源：sizechart-tool/manual_checks/check_verification_dom.py::HTML/CHART 原样。
+# 来源：sizechart-tool/manual_checks/check_verification_dom.py::HTML/CHART。
+# 按真实页面探查记录补「操作」列，每行仅有「清空」文字链接，没有输入框。
 # 这些定位器只属于此合成夹具，不用于真实网页。
 HTML = '''<!doctype html><html><body>
 <section><button class="upload-button">上传表格</button>
-<table><thead><tr><th>尺码</th><th>腰围(cm)</th><th>身高(cm)区间值</th></tr></thead>
+<table><thead><tr><th>尺码</th><th>腰围(cm)</th><th>身高(cm)区间值</th><th>操作</th></tr></thead>
 <tbody><tr><td>S</td><td><input id="waist" value="64.5"></td>
-<td><input value="150"><input value="155"></td></tr></tbody></table></section>
+<td><input value="150"><input value="155"></td><td><a>清空</a></td></tr></tbody></table></section>
 <button id="submit"><span>提交宝贝信息</span></button>
 <script>
 window.saveMode = 'success';
@@ -66,7 +67,8 @@ async def run_case(browser, case):
         await page.set_content(HTML)
         # 来源：verification.verify_filled 的 FORM_READER，先明确测试读现状。
         snapshot = await page.evaluate(FORM_READER)
-        assert snapshot and len(snapshot['headers']) == 3 and len(snapshot['rows']) == 1
+        assert snapshot and len(snapshot['headers']) == 4 and len(snapshot['rows']) == 1
+        assert snapshot['headers'][-1] == '操作' and snapshot['rows'][0][-1] == '清空'
         await verify_filled(page, CHART)
         if case in ('old_success', 'removed_old_success'):
             # 来源：旧脚本 test_visible_old_success_cannot_prove_this_save / removed_old_success。

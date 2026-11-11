@@ -92,16 +92,18 @@ def assert_chart_matches(snapshot, chart):
     if len(set(headers)) != len(headers) or any(h not in headers for h in expected_headers):
         raise UploadError('商品尺寸表列头缺失或重复，未验证填入')
     indexes = [headers.index(h) for h in expected_headers]
+    # 真实页面的「操作」列只有「清空」链接，不属于尺码数据。
+    data_indexes = [j for j, header in enumerate(headers) if header != '操作']
     actual = {}
     for row in snapshot.get('rows', []):
         if len(row) != len(headers) or any(value is None for value in row):
             raise UploadError('商品尺寸表行结构无法核对，未验证填入')
         size = normalize_size(str(row[indexes[0]]))
-        if not any(str(v or '').strip() for j, v in enumerate(row) if j != indexes[0]):
+        if not any(str(row[j] or '').strip() for j in data_indexes if j != indexes[0]):
             continue
         if size in actual:
             raise UploadError(f'商品尺寸表尺码重复：{size}')
-        if any(str(v or '').strip() for j, v in enumerate(row) if j not in indexes):
+        if any(str(row[j] or '').strip() for j in data_indexes if j not in indexes):
             raise UploadError('商品尺寸表含 Chart 以外的数值，未验证填入')
         actual[size] = tuple(_value(row[j]) for j in indexes[1:])
     expected = {normalize_size(str(row[0])): tuple(_value(v) for v in row[1:]) for row in chart.rows}

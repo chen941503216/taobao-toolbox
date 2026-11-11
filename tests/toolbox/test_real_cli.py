@@ -78,9 +78,11 @@ def test_real_cli_dry_lifecycle_and_browser_parameters(tmp_path, monkeypatch, ca
     assert main(common + ["add", "123456789", str(folder)]) == 0
     assert main(common + ["run", "--driver", "real", "--mode", "dry",
                           "--plan", str(size_plan(tmp_path)), "--browser-connection", "cdp",
-                          "--cdp-url", "http://127.0.0.1:19222"]) == (2 if close_error else 0)
+                          "--cdp-url", "http://127.0.0.1:19222",
+                          "--expected-shop-name", "预期店铺"]) == (2 if close_error else 0)
     assert sessions[0].settings.connection == "cdp"
     assert sessions[0].settings.cdp_url == "http://127.0.0.1:19222"
+    assert sessions[0].settings.expected_shop_name == "预期店铺"
     assert sessions[0].closed
     assert sessions[0].loop is drivers[0].loop
     assert drivers[0].count("submit") == 0

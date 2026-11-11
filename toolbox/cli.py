@@ -55,6 +55,7 @@ def parser():
     run.add_argument("--cdp-url", help="cdp 连接地址，例如 http://127.0.0.1:19222")
     run.add_argument("--browser-channel", choices=("msedge", "chrome"),
                      help="启动的浏览器；默认 Windows Edge、macOS Chrome")
+    run.add_argument("--expected-shop-name", help="真实驱动：预期店铺名；不一致或读不到时停整批")
     sub.add_parser("status", help="读取任务及七个模块状态")
     report = sub.add_parser("report", help="重新导出某次运行的 Excel 报告")
     report.add_argument("--run-id", help="省略则导出最近一次运行")
@@ -176,7 +177,8 @@ def execute(args):
             # 只检查类的能力声明；建库、启动会话和任何页面调用之前拒绝。
             guard_driver_plan(RealDriver, plan)
             settings = BrowserSettings(connection=args.browser_connection,
-                                       cdp_url=args.cdp_url, channel=args.browser_channel)
+                                       cdp_url=args.cdp_url, channel=args.browser_channel,
+                                       expected_shop_name=args.expected_shop_name)
             session = BrowserSession(settings, status_callback=lambda message: _events({
                 "type": "browser_status", "message": message}))
             driver = RealDriver(session, output_dir=(args.run_dir or args.db.parent / "runs") / "real",

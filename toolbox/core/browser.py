@@ -28,8 +28,11 @@ class BrowserSettings:
     connection: str = "launch"
     cdp_url: Optional[str] = None
     channel: Optional[str] = None
+    expected_shop_name: Optional[str] = None
 
     def __post_init__(self):
+        if self.expected_shop_name is not None and not isinstance(self.expected_shop_name, str):
+            raise ValueError("预期店铺名必须是文字或留空")
         if self.connection not in ("launch", "cdp"):
             raise ValueError("浏览器连接方式必须为 launch 或 cdp")
         if self.channel is not None and self.channel not in ("chrome", "msedge"):

@@ -81,6 +81,9 @@ class StateStore:
                 item_id TEXT PRIMARY KEY, material_dir TEXT NOT NULL,
                 note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS archived_tasks (
+                item_id TEXT PRIMARY KEY REFERENCES tasks(item_id), archived_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS modules (
                 item_id TEXT NOT NULL REFERENCES tasks(item_id), module TEXT NOT NULL,
                 status TEXT NOT NULL, fingerprint TEXT NOT NULL DEFAULT '',
@@ -162,10 +165,34 @@ class StateStore:
             self.connection.executemany(
                 "INSERT OR IGNORE INTO modules(item_id,module,status,updated_at) VALUES(?,?,'pending',?)",
                 [(task.item_id, module, now) for module in MODULE_ORDER])
+            self.connection.execute("DELETE FROM archived_tasks WHERE item_id=?", (task.item_id,))
 
     def list_tasks(self):
+        # 旧数据库也允许直接用只读 CLI 查看；只读连接不能执行迁移。
+        archived = self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='archived_tasks'").fetchone()
+        sql = ("SELECT * FROM tasks WHERE item_id NOT IN (SELECT item_id FROM archived_tasks) ORDER BY rowid"
+               if archived else "SELECT * FROM tasks ORDER BY rowid")
         return [Task(row["item_id"], Path(row["material_dir"]), row["note"])
-                for row in self.connection.execute("SELECT * FROM tasks ORDER BY rowid")]
+                for row in self.connection.execute(sql)]
+
+    def remove_tasks(self, item_ids):
+        """从当前任务列表移除，保留模块、运行、备注及审计历史；重新导入可恢复。"""
+        self._write()
+        item_ids = list(item_ids)
+        active = {task.item_id for task in self.list_tasks()}
+        if not item_ids or len(set(item_ids)) != len(item_ids) or set(item_ids) - active:
+            raise ValueError("请选择不重复且已登记的任务")
+        if set(item_ids).intersection(self.unresolved_submissions()):
+            raise ValueError("存在未解决提交意图，必须先登记核查结论，不能删除任务绕过")
+        now = timestamp()
+        with self.connection:
+            for item_id in item_ids:
+                self.connection.execute("INSERT INTO archived_tasks VALUES(?,?)", (item_id, now))
+                self.connection.execute(
+                    "INSERT INTO events(time,item_id,action,result,fields) VALUES(?,?,?,?,?)",
+                    (now, item_id, "remove_task", "archived", dump({"type": "remove_task", "message": "已从任务列表移除，历史记录保留"})))
+        return len(item_ids)
 
     def get_module(self, item_id, module):
         self._module(module)

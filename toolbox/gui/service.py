@@ -1,0 +1,498 @@
+"""Tk 无关的线程服务：唯一写连接、异步引擎与单独的 OCR 工作线程。"""
+import asyncio
+import copy
+import io
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+
+from toolbox.compat import sanitize, setup_legacy_paths
+from toolbox.core.lock import SingleInstanceLock
+from toolbox.core.paths import data_dir
+from toolbox.engine import Engine, FakeDriver, Fault
+from toolbox.engine.plan import checked_plan, default_plan, load_plan, save_plan
+from toolbox.engine.tasks import register_tasks
+from toolbox.materials import import_tasks, scan_root
+from toolbox.materials.naming import content_fingerprint
+from toolbox.materials.precheck import save_reviewed_chart
+from toolbox.models import MODULE_ORDER, Task
+from toolbox.report import export_report, report_data
+from toolbox.state import StateStore
+from toolbox.gui.fake import GuiFakeDriver
+
+
+class ToolboxService:
+    """构造不阻塞界面；ready 完成后可打开同库的独立只读连接。
+
+    submit 返回 detached Future，调用者取消 Future 不会取消已进入提交的运行。
+    所有结果由 Future 传回；events 只用于引擎进度、确认请求及生命周期通知。
+    close 返回 Future，必须等完成后才能销毁窗口或退出进程，不杀线程。
+    """
+
+    def __init__(self, data_path=None, *, driver_factory=GuiFakeDriver, engine_options=None,
+                 ocr_parser=None):
+        self.data_path = Path(data_path) if data_path is not None else data_dir()
+        self.db_path = self.data_path / "state.sqlite3"
+        self.events = queue.Queue()
+        self.ready = Future()
+        self._closed_future = Future()
+        self._driver_factory = driver_factory
+        self._engine_options = dict(engine_options or {})
+        self._ocr_parser = ocr_parser
+        self._running = threading.Event()
+        self._closed = threading.Event()
+        self._closing = threading.Event()
+        self._loop = None
+        self._run_task = None
+        self._commands = set()
+        self._review_jobs = set()
+        self._confirmation = None
+        self._precheck = None
+        self._thread = threading.Thread(target=self._thread_main, name="toolbox-engine", daemon=False)
+        self._thread.start()
+
+    @property
+    def is_running(self):
+        return self._running.is_set()
+
+    @property
+    def is_closed(self):
+        return self._closed.is_set()
+
+    def submit(self, command, **kwargs):
+        answer = Future()
+        if self._closing.is_set() or self._closed.is_set():
+            answer.set_exception(RuntimeError("程序正在安全退出，不能接受新操作"))
+            return answer
+        payload = copy.deepcopy(kwargs)
+
+        def enqueue(_=None):
+            try:
+                self.ready.result()
+                self._loop.call_soon_threadsafe(self._schedule, command, payload, answer)
+            except Exception as exc:
+                if not answer.done():
+                    answer.set_exception(exc)
+
+        self.ready.add_done_callback(enqueue)
+        return answer
+
+    def _schedule(self, command, kwargs, answer):
+        if self._closing.is_set():
+            if not answer.done():
+                answer.set_exception(RuntimeError("程序正在安全退出，不能接受新操作"))
+            return
+        task = self._loop.create_task(self._dispatch(command, kwargs))
+        self._commands.add(task)
+
+        def finished(done):
+            self._commands.discard(done)
+            try:
+                result = done.result()
+            except BaseException as exc:
+                if not answer.done():
+                    answer.set_exception(exc)
+            else:
+                if not answer.done():
+                    answer.set_result(result)
+        task.add_done_callback(finished)
+
+    def close(self):
+        if not self._closing.is_set():
+            self._closing.set()
+
+            def enqueue(_):
+                if self.ready.exception() is None:
+                    self._loop.call_soon_threadsafe(self._shutdown_requested.set)
+            self.ready.add_done_callback(enqueue)
+        return self._closed_future
+
+    def _thread_main(self):
+        loop = asyncio.new_event_loop()
+        self._loop = loop
+        asyncio.set_event_loop(loop)
+        error = None
+        try:
+            loop.run_until_complete(self._serve())
+        except BaseException as exc:
+            error = exc
+            if not self.ready.done():
+                self.ready.set_exception(exc)
+        finally:
+            loop.close()
+            self._closed.set()
+            self.events.put({"type": "closed", "error": sanitize(str(error)) if error else ""})
+            if error:
+                self._closed_future.set_exception(error)
+            else:
+                self._closed_future.set_result(None)
+
+    async def _serve(self):
+        self.data_path.mkdir(parents=True, exist_ok=True)
+        self._store = StateStore(self.db_path)
+        self._ocr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="toolbox-ocr")
+        self._shutdown_requested = asyncio.Event()
+        try:
+            driver = self._driver_factory()
+            if not isinstance(driver, FakeDriver) or not driver.is_fake:
+                raise ValueError("本阶段仅允许假驱动；真实驱动尚未接入")
+            self._engine = Engine(driver, self._store, event_callback=self.events.put,
+                                  confirm_callback=self._confirm,
+                                  run_dir=self.data_path / "runs", **self._engine_options)
+            self.ready.set_result({"db_path": str(self.db_path), "data_path": str(self.data_path)})
+            self.events.put({"type": "ready", "db_path": str(self.db_path)})
+            await self._shutdown_requested.wait()
+            self._engine.stop()
+            # 不取消任何运行；提交后保存确认、回读和报告必须正常收尾。
+            while self._commands:
+                await asyncio.gather(*list(self._commands), return_exceptions=True)
+                await asyncio.sleep(0)
+        finally:
+            self._ocr_pool.shutdown(wait=True)
+            self._store.close()
+
+    def _idle(self):
+        if self.is_running:
+            raise RuntimeError("正在运行，请等待批次结束后再修改任务、方案数据或审核结果")
+
+    def _task(self, item_id):
+        for task in self._store.list_tasks():
+            if task.item_id == item_id:
+                return task
+        raise ValueError("未登记宝贝ID：" + str(item_id))
+
+    async def _confirm(self, evidence):
+        request_id = uuid.uuid4().hex
+        future = self._loop.create_future()
+        self._confirmation = (request_id, future)
+        self.events.put({"type": "confirmation", "request_id": request_id,
+                         "evidence": copy.deepcopy(evidence)})
+        try:
+            return await future
+        finally:
+            if self._confirmation and self._confirmation[0] == request_id:
+                self._confirmation = None
+            self.events.put({"type": "confirmation_closed", "request_id": request_id})
+
+    async def _dispatch(self, command, args):
+        # 已排队但尚未执行的 start 也不能在关闭请求后清除停止标记。
+        if self._closing.is_set():
+            raise RuntimeError("程序正在安全退出，已排队操作不再开始")
+        if command in ("pause", "resume", "stop"):
+            getattr(self._engine, command)()
+            return {"action": command}
+        if command == "confirm":
+            decision = args.get("decision")
+            if decision not in ("submit", "skip"):
+                raise ValueError("请选择提交或跳过")
+            pending = self._confirmation
+            if not pending or pending[0] != args.get("request_id") or pending[1].done():
+                raise ValueError("这次确认已结束，请使用当前链接的确认窗口")
+            pending[1].set_result(decision)
+            return {"decision": decision}
+        if command == "note":
+            self._task(args["item_id"])
+            text = args.get("text", "")
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError("备注不能为空")
+            return self._store.add_note(args["item_id"], text.strip(), args.get("module"))
+        if command == "settings_get":
+            return self._read_settings()
+        if command == "open_path":
+            path = Path(args["path"]).expanduser().resolve()
+            try:
+                path.relative_to(self.data_path.resolve())
+            except ValueError:
+                raise ValueError("只允许打开数据目录内的文件夹或 Excel 报告")
+            if not path.exists() or not (path.is_dir() or (path.is_file() and path.suffix.lower() == ".xlsx")):
+                raise ValueError("只能打开现有文件夹或 Excel 报告")
+            if os.name == "nt":
+                os.startfile(str(path))
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
+            return {"path": str(path)}
+        if command == "settings_save":
+            return self._save_settings(args["settings"])
+        if command == "plan_list":
+            return sorted(path.stem for path in (self.data_path / "plans").glob("*.json"))
+        if command == "plan_load":
+            return load_plan(self._plan_path(args["name"]))
+        if command == "plan_save":
+            plan = checked_plan(args["plan"])
+            return str(save_plan(self._plan_path(args.get("name") or plan["name"]), plan))
+        if command == "export":
+            self._idle()
+            run_id = args.get("run_id")
+            if not run_id:
+                runs = self._store.list_runs()
+                if not runs:
+                    raise ValueError("还没有运行记录可以导出")
+                run_id = runs[-1]["run_id"]
+            path = args.get("path") or self.data_path / "reports" / (run_id + ".xlsx")
+            path = Path(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            export_report(self._store, run_id, path)
+            return {"path": str(path), "run_id": run_id,
+                    "summary": report_data(self._store, run_id)["item_counts"]}
+        self._idle()
+        if command in ("scan", "import", "add", "delete"):
+            with SingleInstanceLock(self._engine.lock_path):
+                if command == "delete":
+                    result = {"removed": self._store.remove_tasks(args["item_ids"])}
+                elif command == "add":
+                    task = Task(args["item_id"], args["material_dir"], args.get("note", ""))
+                    result = {"imported": register_tasks(self._store, [task]), "errors": [], "unrecognized": []}
+                else:
+                    scan = (scan_root(args["root"]) if command == "scan" else import_tasks(args["path"]))
+                    result = {"imported": register_tasks(self._store, scan.tasks),
+                              "errors": scan.errors, "unrecognized": scan.unrecognized}
+            self._precheck = None
+            if command == "scan":
+                self._save_settings({"material_root": str(args["root"])})
+            return result
+        if command in ("resolve", "reset"):
+            call = self._engine.resolve if command == "resolve" else self._engine.reset
+            value = args["outcome"] if command == "resolve" else args["modules"]
+            result = call(args["item_id"], value, args["reason"])
+            self._precheck = None
+            return result
+        if command == "precheck":
+            result = self._build_precheck(args["plan"], args.get("scope", "all"), args.get("selected_ids"))
+            result["token"] = uuid.uuid4().hex
+            self._precheck = copy.deepcopy(result)
+            return result
+        if command == "start":
+            return await self._start(args)
+        if command == "review_candidates":
+            return self._review_candidates(args["item_ids"], args.get("include_reviewed", False))
+        if command == "ocr":
+            task = self._task(args["item_id"])
+            screenshot = self._screenshot(task)
+            job = self._loop.run_in_executor(self._ocr_pool, self._recognize, task.item_id,
+                                             screenshot, args.get("prefer_reviewed", True) and not args.get("force_ocr", False))
+            self._review_jobs.add(job)
+            try:
+                return await job
+            finally:
+                self._review_jobs.discard(job)
+        if command in ("save_review", "invalidate_review"):
+            task = self._task(args["item_id"])
+            screenshot = self._screenshot(task)
+            expected = args.get("screenshot_sha256")
+            if not expected or content_fingerprint(screenshot) != expected:
+                raise ValueError("尺码截图已变化，请重新识别并审核")
+            with SingleInstanceLock(self._engine.lock_path):
+                if command == "save_review":
+                    path = save_reviewed_chart(screenshot, args["headers"], args["rows"])
+                    # 保存函数也计算哈希；若截图在校验/保存之间变化，结果立即失效。
+                    if content_fingerprint(screenshot) != expected:
+                        data = json.loads(path.read_text(encoding="utf-8"))
+                        data["approved"] = False
+                        self._write_json(path, data)
+                        raise ValueError("保存期间尺码截图发生变化，请重新审核")
+                else:
+                    path = screenshot.parent / "尺码表.json"
+                    if path.is_file():
+                        data = json.loads(path.read_text(encoding="utf-8"))
+                        data["approved"] = False
+                        self._write_json(path, data)
+            self._precheck = None
+            return {"item_id": task.item_id, "path": str(path)}
+        raise ValueError("未知服务命令：" + str(command))
+
+    def _build_precheck(self, plan, scope, selected_ids):
+        plan = checked_plan(plan)
+        if scope not in ("all", "selected", "failed", "unfinished"):
+            raise ValueError("请选择有效运行范围")
+        tasks = self._store.list_tasks()
+        selected = set(selected_ids or [])
+        if scope == "selected" and (not selected or selected - {t.item_id for t in tasks}):
+            raise ValueError("请先选择任务列表中的链接")
+        latest = {}
+        for run in self._store.list_runs():
+            latest.update({row["item_id"]: row for row in self._store.list_run_items(run["run_id"])})
+        unresolved = self._store.unresolved_submissions()
+        active = [m for m in MODULE_ORDER if plan["modules"][m]["enabled"]]
+        rows, items, checks_by_id, identities = [], [], {}, []
+        summary = {"runnable": 0, "skipped": 0, "invalid": 0, "total": 0}
+        for task in tasks:
+            if scope == "selected" and task.item_id not in selected:
+                continue
+            states = {m: self._store.get_module(task.item_id, m) for m in active}
+            failed = any(s["status"] in ("failed", "invalid", "attention") for s in states.values())
+            failed = failed or latest.get(task.item_id, {}).get("status") in ("failed", "invalid", "attention")
+            if scope == "failed" and task.item_id not in unresolved and not failed:
+                continue
+            checks = self._engine.prechecker(task)
+            done = lambda m: (states[m]["status"] == "done" and
+                              states[m]["fingerprint"] == checks[m].fingerprint)
+            held = task.item_id in unresolved or any(s["status"] == "attention" for s in states.values())
+            if scope == "unfinished" and not held and active and all(done(m) for m in active):
+                continue
+            checks_by_id[task.item_id] = {}
+            for module in active:
+                check = checks[module]
+                row = {"item_id": task.item_id, "module": module, "status": check.status,
+                       "reasons": list(check.reasons), "files": [str(p) for p in check.files],
+                       "fingerprint": check.fingerprint}
+                rows.append(row)
+                checks_by_id[task.item_id][module] = copy.deepcopy(row)
+            if held:
+                status, reason = "skipped", "待人工，须先登记核查结论或重置；本次跳过"
+            elif any(checks[m].status == "invalid" for m in active):
+                status, reason = "invalid", "启用模块素材不合格，不会打开编辑页"
+            elif any(checks[m].status == "ready" and not done(m) for m in active):
+                status, reason = "runnable", "可以运行"
+            else:
+                status = "skipped"
+                reason = "有素材的启用模块已完成，其余无素材" if any(done(m) for m in active) else "没有可更换的素材或未启用模块"
+            items.append({"item_id": task.item_id, "status": status, "reason": reason})
+            identities.append((task.item_id, str(task.material_dir), task.note))
+            summary[status] += 1
+            summary["total"] += 1
+        return {"plan": plan, "scope": scope, "selected_ids": sorted(selected), "rows": rows,
+                "items": items, "checks_by_id": checks_by_id, "summary": summary,
+                "identities": identities, "modules": self._store.list_modules()}
+
+    async def _start(self, args):
+        if self._closing.is_set():
+            raise RuntimeError("程序正在安全退出，不能开始运行")
+        if self._review_jobs:
+            raise RuntimeError("尺码识别尚未结束，请先完成审核并重新预检")
+        old = self._precheck
+        if not old or args.get("precheck_token") != old["token"]:
+            raise ValueError("请先在预检页查看本次方案和范围的预检结果")
+        plan = checked_plan(args["plan"])
+        if plan["run_mode"] == "auto" and args.get("confirm_auto") is not True:
+            raise ValueError("自动模式需要再次勾选确认")
+        current = self._build_precheck(plan, args.get("scope", "all"), args.get("selected_ids"))
+        if any(current[key] != old[key] for key in ("plan", "scope", "selected_ids", "rows", "identities", "items")):
+            self._precheck = None
+            raise ValueError("方案、范围、任务状态或素材已变化，请重新预检并查看结果")
+        if not current["items"]:
+            raise ValueError("所选范围没有任务")
+        scenario = args.get("scenario")
+        scenarios = {"success": [], "captcha": [Fault("check_page", "captcha")],
+                     "mandatory_fields": [Fault("submit", "mandatory_fields", message="模拟平台原文：请补填必填属性")],
+                     "readback_mismatch": [Fault("readback", "mismatch")]}
+        if scenario is not None:
+            if scenario not in scenarios:
+                raise ValueError("未知模拟场景")
+            self._engine.driver.faults = scenarios[scenario]
+        self._precheck = None
+        if self._closing.is_set():
+            raise RuntimeError("程序正在安全退出，不能开始运行")
+        self._engine.reset_controls()
+        self._running.set()
+        self.events.put({"type": "run_started", "total": len(current["items"]),
+                         "item_ids": [item["item_id"] for item in current["items"]]})
+        try:
+            result = await self._engine.run_batch(plan=plan, scope=current["scope"],
+                                                   selected_ids=current["selected_ids"])
+            result["summary"] = report_data(self._store, result["run_id"])["item_counts"]
+            self.events.put({"type": "run_finished", "result": copy.deepcopy(result)})
+            return result
+        finally:
+            self._running.clear()
+
+    @staticmethod
+    def _screenshot(task):
+        paths = [task.material_dir / name for name in ("尺码表.png", "尺码表.jpg")
+                 if (task.material_dir / name).is_file()]
+        if len(paths) != 1:
+            raise ValueError("{}：需要且只能有一张 尺码表.png 或 尺码表.jpg".format(task.item_id))
+        return paths[0]
+
+    def _review_candidates(self, item_ids, include_reviewed):
+        candidates, errors = [], []
+        for item_id in dict.fromkeys(item_ids):
+            try:
+                task = self._task(item_id)
+                screenshot = self._screenshot(task)
+                check = self._engine.prechecker.check_module(task, "size_chart")
+                if include_reviewed or check.status != "ready":
+                    candidates.append({"item_id": item_id, "screenshot": str(screenshot),
+                                       "reason": "；".join(check.reasons)})
+            except (ValueError, OSError) as exc:
+                errors.append(str(exc))
+        return {"candidates": candidates, "errors": errors}
+
+    def _recognize(self, item_id, screenshot, prefer_reviewed):
+        from PIL import Image, ImageOps
+        setup_legacy_paths()
+        from sizechart.parse_chart import Chart, parse_image
+        from sizechart.xls_surgery import validate_chart
+        fingerprint = content_fingerprint(screenshot)
+        approved = False
+        chart = None
+        review = screenshot.parent / "尺码表.json"
+        if prefer_reviewed and review.is_file():
+            try:
+                data = json.loads(review.read_text(encoding="utf-8"))
+                if data.get("screenshot_sha256") == fingerprint:
+                    chart = Chart(data["headers"], data["rows"])
+                    validate_chart(chart)
+                    approved = data.get("approved") is True
+            except (OSError, ValueError, KeyError, TypeError):
+                chart = None
+        if chart is None:
+            chart = (self._ocr_parser or parse_image)(str(screenshot))
+        with Image.open(screenshot) as source:
+            preview = ImageOps.exif_transpose(source).convert("RGB")
+            preview.thumbnail((900, 420))
+            buffer = io.BytesIO()
+            preview.save(buffer, format="PNG")
+        if content_fingerprint(screenshot) != fingerprint:
+            raise ValueError("识别期间尺码截图发生变化，请重新识别")
+        suspects = [list(pair) for pair in sorted(chart.suspects)]
+        return {"item_id": item_id, "screenshot": str(screenshot), "screenshot_sha256": fingerprint,
+                "headers": list(chart.headers), "rows": [list(row) for row in chart.rows],
+                "suspicious_cells": suspects, "suspects": suspects, "preview_png": buffer.getvalue(),
+                "approved": approved}
+
+    def _plan_path(self, name):
+        if not isinstance(name, str) or not name.strip() or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or name.strip() in (".", ".."):
+            raise ValueError("方案名称不能为空，不能包含路径分隔符或 Windows 文件名禁用字符")
+        name = name.strip()
+        if name.endswith(".") or name.upper().split(".")[0] in {"CON", "PRN", "AUX", "NUL"}.union(
+                {"COM" + str(i) for i in range(1, 10)}, {"LPT" + str(i) for i in range(1, 10)}):
+            raise ValueError("方案名称不能使用 Windows 保留文件名")
+        return self.data_path / "plans" / (name + ".json")
+
+    def _read_settings(self):
+        path = self.data_path / "settings.json"
+        if not path.exists():
+            return {"material_root": "", "plan": default_plan(), "geometry": "1280x820", "driver": "fake"}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("设置文件格式不合格")
+        return dict({"material_root": "", "plan": default_plan(), "geometry": "1280x820", "driver": "fake"}, **data)
+
+    def _save_settings(self, updates):
+        if not isinstance(updates, dict) or set(updates) - {"material_root", "plan", "geometry", "driver"}:
+            raise ValueError("设置字段不合格")
+        settings = self._read_settings()
+        settings.update(updates)
+        if settings.get("driver") != "fake":
+            raise ValueError("真实驱动尚未接入")
+        checked_plan(settings["plan"])
+        if not isinstance(settings["material_root"], str):
+            raise ValueError("素材根目录必须是文字路径")
+        if not isinstance(settings["geometry"], str) or not re.fullmatch(r"\d+x\d+(?:[+-]\d+[+-]\d+)?", settings["geometry"]):
+            raise ValueError("窗口大小不合格")
+        self._write_json(self.data_path / "settings.json", settings)
+        return settings
+
+    @staticmethod
+    def _write_json(path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)

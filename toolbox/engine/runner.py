@@ -415,7 +415,9 @@ class Engine:
         if invalid:
             return self._finish_item(task, run_id, "invalid", "素材预检不合格，本链接未打开", 0)
         if not ready:
-            return self._finish_item(task, run_id, "skipped", "没有需要更换的素材", 0)
+            completed = any(self.store.get_module(task.item_id, m)["status"] == "done" for m in enabled)
+            reason = "有素材的启用模块均已完成，其余模块无素材，跳过" if completed else "没有需要更换的素材"
+            return self._finish_item(task, run_id, "skipped", reason, 0)
         for attempt in range(1, plan["retry"]["max_attempts"] + 1):
             current, action = None, "open"
             baseline_paths = {}

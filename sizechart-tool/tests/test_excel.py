@@ -79,6 +79,23 @@ class ExcelExportTests(unittest.TestCase):
         self.assertIn("袖长", headers)
         self.assertEqual(ws.cell(6, headers["袖长"]).value, 62)
 
+    def test_numeric_template_cells_are_read_as_labels_and_exported_as_text(self):
+        def numeric_template(xml):
+            for r, size in enumerate((36, 38, 40, 42, 44, 46), start=5):
+                cell_type = ' t="n"' if r % 2 else ""
+                xml = re.sub(r'<c r="A%d"[^>]*>.*?</c>' % r,
+                             f'<c r="A{r}"{cell_type}><v>{size}</v></c>', xml)
+            return xml
+
+        template = self.template_with_sheet(numeric_template)
+        for entry in ("legacy", "surgery"):
+            with self.subTest(entry=entry):
+                ws = self.sheet(self.export(Chart(["尺寸", "腰围"], [["38", "68"]]),
+                                            entry, template_path=template))
+                self.assertEqual((ws["A6"].value, ws["A6"].data_type), ("38", "s"))
+                self.assertEqual(ws["D6"].value, 68)
+                self.assertTrue(all(ws.cell(r, 1).data_type == "s" for r in range(5, 11)))
+
     def test_invalid_chart_is_rejected_before_writing(self):
         bad_charts = [
             Chart([], []),

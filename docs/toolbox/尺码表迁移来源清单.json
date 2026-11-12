@@ -1,0 +1,473 @@
+{
+  "schema_version": 1,
+  "source_directory": "C:\\Users\\YYMY\\.zcode\\workspace\\1794202811797-ac11e5bc-13e9-4eb8-9bab-add2e7718aad\\sizechart-tool",
+  "source_head": "8e102080975db00c5f4c9308ac7eb467d3fbf93a",
+  "source_dirty": true,
+  "source_status": {
+    ".gitignore": " M",
+    "README.md": " M",
+    "gui/app.py": " M",
+    "manual_checks/check_gui_e2e.py": " M",
+    "manual_checks/check_regression.py": " M",
+    "manual_checks/demo_preview.py": " M",
+    "sizechart/ocr_engine.py": " M",
+    "sizechart/settings.py": " M",
+    "sizechart/table_reconstruct.py": " M",
+    "sizechart/xls_surgery.py": " M",
+    "tests/test_excel.py": " M",
+    "tests/test_gui.py": " M",
+    "tests/test_parse.py": " M",
+    "uploader/browser.py": " M",
+    "使用说明.md": " M",
+    "PACKAGING.md": "??",
+    "desktop.py": "??",
+    "gui/crop_dialog.py": "??",
+    "manual_checks/check_crop_dialog.py": "??",
+    "manual_checks/check_review_crop.py": "??",
+    "manual_checks/check_review_edit.py": "??",
+    "manual_checks/check_review_layout.py": "??",
+    "manual_checks/check_review_window_controls.py": "??",
+    "manual_checks/check_task_management.py": "??",
+    "manual_checks/check_weight_workflow.py": "??",
+    "requirements-build.txt": "??",
+    "sizechart-tool.spec": "??",
+    "sizechart/chart_edit.py": "??",
+    "sizechart/image_crop.py": "??",
+    "sizechart/paths.py": "??",
+    "sizechart/self_test.py": "??",
+    "sizechart/version.py": "??",
+    "sizechart/weight_conversion.py": "??",
+    "tests/fixtures/": "??",
+    "tests/test_chart_edit.py": "??",
+    "tests/test_crop_geometry.py": "??",
+    "tests/test_ocr_recovery.py": "??",
+    "tests/test_paths.py": "??",
+    "tests/test_review_crop.py": "??",
+    "tests/test_review_edit.py": "??",
+    "tests/test_task_delete.py": "??",
+    "tests/test_task_import.py": "??",
+    "tests/test_weight_conversion.py": "??",
+    "tests/test_weight_workflow.py": "??",
+    "打包EXE.bat": "??",
+    "更新说明.md": "??"
+  },
+  "snapshot_path": "data/sizechart-migration/source",
+  "selection": "git ls-files --cached --others --exclude-standard -z; all 69 selected regular files",
+  "excluded": "Git metadata and ignored credentials, settings, profiles, runtime data, logs, caches, virtualenvs, build/dist/EXE are not copied",
+  "files": [
+    {
+      "path": ".gitignore",
+      "sha256": "85895ce1212b07e7730d01056c8d602dc5d212b2b02106ee25556eadf6cbad09",
+      "bytes": 231,
+      "git_status": " M"
+    },
+    {
+      "path": "PACKAGING.md",
+      "sha256": "e3ef958ef2a15c2987ecd03b56c62c1fc69af4da78108310f2ac9df189f402fa",
+      "bytes": 3377,
+      "git_status": "??"
+    },
+    {
+      "path": "README.md",
+      "sha256": "fa8d6a988618030179ec2cdda08e3a615f5cd0d5232bcd3344577eb2a905afb5",
+      "bytes": 6740,
+      "git_status": " M"
+    },
+    {
+      "path": "desktop.py",
+      "sha256": "0490f2e58bcba918d6856f2b28122c478259a0c221c609265ea110baf894e0d6",
+      "bytes": 1159,
+      "git_status": "??"
+    },
+    {
+      "path": "docs/superpowers/plans/2026-11-11-reliability.md",
+      "sha256": "c02022679a5d536ad10f8d72318fde4ee0b2776f1e9a95d089b83b003a6078f7",
+      "bytes": 3161,
+      "git_status": "  "
+    },
+    {
+      "path": "gui/app.py",
+      "sha256": "39353f2a6ef7bfabd22ae343aa8300bec0f7d931aeadd7c8a76e5b6a55501ea0",
+      "bytes": 60609,
+      "git_status": " M"
+    },
+    {
+      "path": "gui/crop_dialog.py",
+      "sha256": "5832dc72a5288955cb12c10263d3c16c54b5200a5a61ca64864458a8a247480a",
+      "bytes": 6201,
+      "git_status": "??"
+    },
+    {
+      "path": "make_chart.py",
+      "sha256": "8cf2b10762352ce2a68c736b06dca05cdac00db8d95a8f57daa64ee3968482b8",
+      "bytes": 1937,
+      "git_status": "  "
+    },
+    {
+      "path": "manual_checks/check_7col.py",
+      "sha256": "db5d2a0af7e0b28e59109a6b9fe39b58259cb7e0a12740d45c8c4af56097ef37",
+      "bytes": 2703,
+      "git_status": "  "
+    },
+    {
+      "path": "manual_checks/check_crop_dialog.py",
+      "sha256": "fdcf3c1d4bbd6a764a1606038c9939b84627a8958dc4a911671319f10d6c19b3",
+      "bytes": 4899,
+      "git_status": "??"
+    },
+    {
+      "path": "manual_checks/check_full_flow.py",
+      "sha256": "298b6fd7987e47978b2b95ae63d06d0dc17970141c13d950475367d1858ced0c",
+      "bytes": 2460,
+      "git_status": "  "
+    },
+    {
+      "path": "manual_checks/check_gui_e2e.py",
+      "sha256": "960c4046146cb3ade17917d0d16c2a0a39103afa324388849ed5499778a9bc56",
+      "bytes": 4512,
+      "git_status": " M"
+    },
+    {
+      "path": "manual_checks/check_gui_offline.py",
+      "sha256": "01e1fe989f6194d381247b0ab1388d5f6e6a2d1f8def70aaf316e6e8612d0f0b",
+      "bytes": 2873,
+      "git_status": "  "
+    },
+    {
+      "path": "manual_checks/check_regression.py",
+      "sha256": "c7c13ae520671fb31ed7873e4ba5ad530fa9bc5c8fa50f11a0acace528c68da0",
+      "bytes": 2299,
+      "git_status": " M"
+    },
+    {
+      "path": "manual_checks/check_review_crop.py",
+      "sha256": "9a99a0b152f49ef4efa4baacc821596155ffed0f13ce3d6c2986921c51c5a7b8",
+      "bytes": 4937,
+      "git_status": "??"
+    },
+    {
+      "path": "manual_checks/check_review_edit.py",
+      "sha256": "d78b9d77ac7f5acb6f1fa1d34c101dff4ef14cc53b31283305bdeaadb411fdf0",
+      "bytes": 4904,
+      "git_status": "??"
+    },
+    {
+      "path": "manual_checks/check_review_layout.py",
+      "sha256": "eed71fc118d6c5204cee87746f7ddb8fb40508966820e3dd1d6611f229818034",
+      "bytes": 6733,
+      "git_status": "??"
+    },
+    {
+      "path": "manual_checks/check_review_window_controls.py",
+      "sha256": "501cd41f95f59a3e77661ec5fe767fd5bf127df5c132ffedd2df428f512fd697",
+      "bytes": 6701,
+      "git_status": "??"
+    },
+    {
+      "path": "manual_checks/check_task_management.py",
+      "sha256": "dabd3bd0bbbd39a56e7104ad0a1097f199c0a6f268f8f7ce5404de1fa7474d71",
+      "bytes": 4010,
+      "git_status": "??"
+    },
+    {
+      "path": "manual_checks/check_verification_dom.py",
+      "sha256": "380669766cf8da3679d48c4fba3751389b1f283a298c012c66307482692b84af",
+      "bytes": 4578,
+      "git_status": "  "
+    },
+    {
+      "path": "manual_checks/check_weight_workflow.py",
+      "sha256": "c097ebfcda0fc2b17356ddd2a814516db1e1e6c4a854dc5930484feee91a3653",
+      "bytes": 3823,
+      "git_status": "??"
+    },
+    {
+      "path": "manual_checks/demo_preview.py",
+      "sha256": "0828c23bd56d77c51da54ec7c36d3dc228c33a342232a4237585a6b10dea3db5",
+      "bytes": 1143,
+      "git_status": " M"
+    },
+    {
+      "path": "manual_checks/demo_review.py",
+      "sha256": "125c7958f39b537905a93101cf633bfb23e43174294607d63ff5be83177e15c1",
+      "bytes": 952,
+      "git_status": "  "
+    },
+    {
+      "path": "manual_checks/download_template.py",
+      "sha256": "e7bd33de7977c3fc7bd3f868217031349fe32a51d37a88974d0f1b4187f05748",
+      "bytes": 1749,
+      "git_status": "  "
+    },
+    {
+      "path": "manual_checks/dry_run.py",
+      "sha256": "7e5abdd4546a5a03c6a559c51993a7f350ddb91c693d9af0de05bf30a1e2a4fc",
+      "bytes": 1499,
+      "git_status": "  "
+    },
+    {
+      "path": "manual_checks/run_pingfeng.py",
+      "sha256": "08e42dc7ebd1150425d2d9ece402bc3a4d2a5f48069908ef43b0c4e3440a76af",
+      "bytes": 4672,
+      "git_status": "  "
+    },
+    {
+      "path": "requirements-build.txt",
+      "sha256": "62d2297563d627ecc05af21002ca3659ca1714957a089e0d5a7e40ebdd2e5ed1",
+      "bytes": 40,
+      "git_status": "??"
+    },
+    {
+      "path": "requirements.txt",
+      "sha256": "5ca381c3ac00c9a0c0d44625b91fc0babf1601ea1bad8ba022a12e3d953660c0",
+      "bytes": 72,
+      "git_status": "  "
+    },
+    {
+      "path": "sizechart-tool.spec",
+      "sha256": "c97c595583739d14567bc789a6dd9eda87be0f17d225bc4cef52a3d2b62271d1",
+      "bytes": 1612,
+      "git_status": "??"
+    },
+    {
+      "path": "sizechart/__init__.py",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "git_status": "  "
+    },
+    {
+      "path": "sizechart/chart_edit.py",
+      "sha256": "6fc712a6b6c82c71167e9a469bb9dd4e6e8c2f0e08b9570a14bbbcfdf0c2ea21",
+      "bytes": 2386,
+      "git_status": "??"
+    },
+    {
+      "path": "sizechart/excel_writer.py",
+      "sha256": "057a74a6fa49cfd8ef750fed32fb9789d0d35fc96c75ed690e0465f25dc91910",
+      "bytes": 1133,
+      "git_status": "  "
+    },
+    {
+      "path": "sizechart/image_crop.py",
+      "sha256": "af3b0f8b31811cba73f62a25f5c00922f8f47cb6374397e91fa6a5f375e1b00d",
+      "bytes": 881,
+      "git_status": "??"
+    },
+    {
+      "path": "sizechart/ocr_engine.py",
+      "sha256": "6ccac05236dfcfcf6a67814c48dfe956252ed88d35f892a25c92736dfb831d64",
+      "bytes": 3722,
+      "git_status": " M"
+    },
+    {
+      "path": "sizechart/parse_chart.py",
+      "sha256": "aa5c49c8321b2361eb6f8c541975898be5cbb8d6930e67ec6f30880ae1ab908b",
+      "bytes": 7592,
+      "git_status": "  "
+    },
+    {
+      "path": "sizechart/paths.py",
+      "sha256": "60d1f61c539459172cc8c004915082aa9c5fdde4e3c9a4b16ffc66d427886114",
+      "bytes": 404,
+      "git_status": "??"
+    },
+    {
+      "path": "sizechart/self_test.py",
+      "sha256": "c37fb9d4fe526ce97d865768b3d1fa0b459be098a49127e1a93911535fbb0b1f",
+      "bytes": 11157,
+      "git_status": "??"
+    },
+    {
+      "path": "sizechart/settings.py",
+      "sha256": "4d6ab2aaf1d2c1498e1c3d36b75b8c74b787c3704307fc002b34de62d6011e10",
+      "bytes": 807,
+      "git_status": " M"
+    },
+    {
+      "path": "sizechart/table_reconstruct.py",
+      "sha256": "36802a1e4a7e4da7fe0ee47eab7c4efc88ad3409dd9ef27b4dbc02c588cb9aed",
+      "bytes": 6353,
+      "git_status": " M"
+    },
+    {
+      "path": "sizechart/version.py",
+      "sha256": "74721c56deb7afdf120c3b9c1ae3260eca0ba02ceda8596483b848c64e162224",
+      "bytes": 134,
+      "git_status": "??"
+    },
+    {
+      "path": "sizechart/weight_conversion.py",
+      "sha256": "3e7c23246225d9dedd51fa53212343ae9b57a6470da4519e1087d822ed19a3db",
+      "bytes": 1611,
+      "git_status": "??"
+    },
+    {
+      "path": "sizechart/xls_surgery.py",
+      "sha256": "d2dc73b062b0b86518ad9a3acf64337ea10593ec35d3fa3493e839a589a236ff",
+      "bytes": 15106,
+      "git_status": " M"
+    },
+    {
+      "path": "template/崔婶儿尺码表模板.xls",
+      "sha256": "4e5ce8ee62cd9c9d148a5f74df046164af7667dd6ddff1de5be0d2f841f3812a",
+      "bytes": 4078,
+      "git_status": "  "
+    },
+    {
+      "path": "tests/__init__.py",
+      "sha256": "7101de0437016797023ba51e73ad3158b802ea18c44033f78835dc455c345ffc",
+      "bytes": 76,
+      "git_status": "  "
+    },
+    {
+      "path": "tests/fixtures/reported-upright.png",
+      "sha256": "1d8b60ea77e6a77c395856dac064e6506f6d0168fe8b714f8f6467fea89ec655",
+      "bytes": 114521,
+      "git_status": "??"
+    },
+    {
+      "path": "tests/test_chart_edit.py",
+      "sha256": "6a2b98e61240578c524821ab57d138fa823ce2b45a77b2e6abc6e4e74473d564",
+      "bytes": 6075,
+      "git_status": "??"
+    },
+    {
+      "path": "tests/test_crop_geometry.py",
+      "sha256": "01f6dcb8cea9e688f38667e3027200fb54124d4f5b64c7b538590125da62b41c",
+      "bytes": 2384,
+      "git_status": "??"
+    },
+    {
+      "path": "tests/test_excel.py",
+      "sha256": "66cb6b041b1381f5ea853a034bca98117c195eddf07ef2ecbe08b3972a715871",
+      "bytes": 11306,
+      "git_status": " M"
+    },
+    {
+      "path": "tests/test_gui.py",
+      "sha256": "5f736d9d5648107b1cad49fa5e4f93dba1a0115cb4e36e571d04a07237abdcf6",
+      "bytes": 9399,
+      "git_status": " M"
+    },
+    {
+      "path": "tests/test_ocr_recovery.py",
+      "sha256": "71a0d5600f500ee64f5c52de6759dd2ba32690a0d519f92eeab5bdcaa65bb31e",
+      "bytes": 1413,
+      "git_status": "??"
+    },
+    {
+      "path": "tests/test_parse.py",
+      "sha256": "9b14b5f4e07a68818d34920d4d02d0e60c572958d0fa7bd6ae602c276e11f6e8",
+      "bytes": 4241,
+      "git_status": " M"
+    },
+    {
+      "path": "tests/test_paths.py",
+      "sha256": "4317fa327140fb3dbe7c58ea9e2ab768658aa102403db510d07763098e1f559b",
+      "bytes": 3687,
+      "git_status": "??"
+    },
+    {
+      "path": "tests/test_review_crop.py",
+      "sha256": "df13e1bea0f86e82a3d580259434c8b78a6d5b77694d9043666d28a877a01b73",
+      "bytes": 4495,
+      "git_status": "??"
+    },
+    {
+      "path": "tests/test_review_edit.py",
+      "sha256": "0ee3548dfea90e0edc4673862014042de8dc2bd8d01ef3bad9023484b803a28f",
+      "bytes": 6117,
+      "git_status": "??"
+    },
+    {
+      "path": "tests/test_safety.py",
+      "sha256": "c6ed51bc7899539fea39245c3ce5bcb826e643e7a579efdb094285d22f28bf2c",
+      "bytes": 1615,
+      "git_status": "  "
+    },
+    {
+      "path": "tests/test_task_delete.py",
+      "sha256": "b882117950cb4de97465dd7a3c61fe7c8908e352c8db8ec0f6791389065c2c1d",
+      "bytes": 6783,
+      "git_status": "??"
+    },
+    {
+      "path": "tests/test_task_import.py",
+      "sha256": "34f7c906f1af0736cb721978bd8a9446a3eb62a2a8b9a1391b426d0d25a69731",
+      "bytes": 1045,
+      "git_status": "??"
+    },
+    {
+      "path": "tests/test_upload.py",
+      "sha256": "f518548374918305879d15287b1436bc8f8329b88df0a187a70b7f89193e47ce",
+      "bytes": 14244,
+      "git_status": "  "
+    },
+    {
+      "path": "tests/test_weight_conversion.py",
+      "sha256": "22312f5280d4ffab778ce47b64b672929bed779b3699ccb533d17a967ce192ab",
+      "bytes": 4539,
+      "git_status": "??"
+    },
+    {
+      "path": "tests/test_weight_workflow.py",
+      "sha256": "7886fe4d8e07613a92bcbd5d750dce564a568ddd9ae9dae3723603a224d69464",
+      "bytes": 3911,
+      "git_status": "??"
+    },
+    {
+      "path": "uploader/__init__.py",
+      "sha256": "fdab5adcff5fe7338e288a027ec5e0ef00cb9c59428882e3d02cc3a9560fe0f8",
+      "bytes": 1283,
+      "git_status": "  "
+    },
+    {
+      "path": "uploader/browser.py",
+      "sha256": "48cb9611d92700dc00cf4b4d154d5effe4520980cf8c058c54600f0405de0bf0",
+      "bytes": 6008,
+      "git_status": " M"
+    },
+    {
+      "path": "uploader/states.py",
+      "sha256": "d631efcd44e75843f2080f97496da6db540ec52591bc42d22a2839923e7c9e25",
+      "bytes": 941,
+      "git_status": "  "
+    },
+    {
+      "path": "uploader/taobao_flow.py",
+      "sha256": "6710db7aa5497960d9cea505ca509c3df392050971a44a14d7f46a77baf11650",
+      "bytes": 15481,
+      "git_status": "  "
+    },
+    {
+      "path": "uploader/verification.py",
+      "sha256": "bb6cf9f4bd317800440d619c6c63ee8739e3d3e76ac4a75c125637c05b7366ab",
+      "bytes": 9923,
+      "git_status": "  "
+    },
+    {
+      "path": "使用说明.md",
+      "sha256": "14ab0ae54e6f15e3c34bf50886240981dd1d9d6fe3779e329ead50d095cfcc87",
+      "bytes": 21863,
+      "git_status": " M"
+    },
+    {
+      "path": "尺码表生成器.bat",
+      "sha256": "3773eac46252b9f237815382e6f1bf93e3d40e4e8ad002a943c3ac9bdaf2cb28",
+      "bytes": 90,
+      "git_status": "  "
+    },
+    {
+      "path": "打包EXE.bat",
+      "sha256": "2efed1386e253ad577bf0201a8286aacd17d96b02b636f55736f82fc4a20893c",
+      "bytes": 293,
+      "git_status": "??"
+    },
+    {
+      "path": "更新说明.md",
+      "sha256": "c50473ef5c0438ea82a3f6d4bdc295f7bbb8e32024f64a149a5c3582c330d5be",
+      "bytes": 3836,
+      "git_status": "??"
+    }
+  ]
+}

@@ -161,9 +161,16 @@ def _parse_template(sheet_xml: str, sst: SharedStrings):
                 col, idx = cm.group(1), int(cm.group(2))
                 headers.append((col, sst.text_of(idx)))
         if r >= 5:
-            am = re.search(r'<c r="A\d+"(?=[^>]*t="s")[^>]*>.*?<v>(\d+)</v>.*?</c>', body, re.S)
+            am = re.search(r'<c r="A\d+"([^>]*?)(?<!/)>(?:(?!</c>).)*?<v>([^<]+)</v>.*?</c>', body, re.S)
             if am:
-                size = sst.text_of(int(am.group(1)))
+                cell_type = re.search(r'\bt="([^"]+)"', am.group(1))
+                kind = cell_type.group(1) if cell_type else "n"
+                if kind == "s":
+                    size = sst.text_of(int(am.group(2)))
+                elif kind == "n":
+                    size = am.group(2)
+                else:
+                    continue
                 if not size.strip():
                     raise ValueError(f"模板第 {r} 行尺码为空")
                 if size in sizes:
@@ -249,7 +256,13 @@ def write_surgery(chart: Chart, product_name: str, out_dir: Optional[Path],
             row = chart_by_size.get(label)
             am = re.search(r'<c r="A\d+".*?(?:/>|</c>)', rm.group(0), re.S)
             if am:
-                cells.append(am.group(0))
+                label_xml = am.group(0)
+                if not re.search(r'\bt="s"', label_xml):
+                    # 数值原型/原行转为文本；已有 shared-string 标签保持原 XML。
+                    opening = label_xml[:label_xml.index(">")]
+                    opening = re.sub(r'\s+t="[^"]*"', "", opening)
+                    label_xml = opening + f' t="s"><v>{sst.index_of(label)}</v></c>'
+                cells.append(label_xml)
         else:
             row = None  # 第4行列头行：保留原列头单元格
             header_xml = rm.group(0)[len(re.match(r"<row [^>]*?>", rm.group(0)).group(0)):-len("</row>")]

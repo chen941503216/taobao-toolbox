@@ -147,3 +147,53 @@ def test_existing_non_size_row_is_not_overwritten_when_appending(tmp_path):
     with pytest.raises(ValueError, match="已有非尺码内容"):
         export(Chart(["尺寸", "身高"], [["3XL", "175"]]), tmp_path, template)
     assert not (tmp_path / "追加尺码.xls").exists()
+
+
+@pytest.mark.parametrize("explicit_type", [False, True])
+def test_numeric_template_labels_match_and_appended_labels_are_text(tmp_path, explicit_type):
+    def transform(xml):
+        for r, size in enumerate((36, 38, 40, 42, 44, 0), 5):
+            attr = ' t="n"' if explicit_type else ''
+            xml = re.sub(r'<c r="A%d"[^>]*>.*?</c>' % r,
+                         f'<c r="A{r}" s="5"{attr}><v>{size}</v></c>', xml)
+        return xml
+    template = template_with_sheet(tmp_path, transform)
+    chart = Chart(["尺寸", "身高"], [["36", "160"], ["0", "165"],
+                  ["036", "170"], ["00", "175"], ["3XL", "180"]])
+    path = export(chart, tmp_path, template)
+    assert chart_from_file(path).rows == chart.rows
+    wb = load_workbook(io.BytesIO(path.read_bytes()))
+    try:
+        ws = wb.worksheets[0]
+        assert [ws.cell(r, 1).value for r in range(5, 14)] == [
+            "36", "38", "40", "42", "44", "0", "036", "00", "3XL"]
+        assert all(ws.cell(r, 1).data_type == "s" for r in range(5, 14))
+        assert all(ws.cell(r, 1).style_id == 5 for r in range(5, 14))
+    finally:
+        wb.close()
+
+
+def test_new_labels_preserve_text_and_existing_support(tmp_path):
+    chart = Chart(["尺寸", "身高"], [["036", "160"], ["3XL", "175"],
+                  ["均码", "160-175"], ["175/96A", "175"]])
+    path = export(chart, tmp_path)
+    assert chart_from_file(path).rows == chart.rows
+    before, after = read_sheet(TEMPLATE_PATH), read_sheet(path)
+    for r in range(5, 11):
+        pattern = r'<c r="A%d"[^>]*>.*?</c>' % r
+        assert re.search(pattern, before).group() == re.search(pattern, after).group()
+
+
+def test_numeric_template_does_not_overwrite_following_non_size_row(tmp_path):
+    template = template_with_sheet(tmp_path, lambda xml: re.sub(
+        r'<c r="A10"[^>]*>.*?</c>', '<c r="A10" t="n"><v>0</v></c>', xml).replace(
+        '</sheetData>', '<row r="11"><c r="B11"><v>999</v></c></row></sheetData>'))
+    with pytest.raises(ValueError, match="已有非尺码内容"):
+        export(Chart(["尺寸", "身高"], [["036", "160"]]), tmp_path, template)
+
+
+def test_empty_label_cell_does_not_promote_following_content_to_size(tmp_path):
+    template = template_with_sheet(tmp_path, lambda xml: xml.replace(
+        '</sheetData>', '<row r="11"><c r="A11"/><c r="B11"><v>999</v></c></row></sheetData>'))
+    with pytest.raises(ValueError, match="已有非尺码内容"):
+        export(Chart(["尺寸", "身高"], [["036", "160"]]), tmp_path, template)

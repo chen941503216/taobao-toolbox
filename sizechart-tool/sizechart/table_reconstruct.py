@@ -9,7 +9,7 @@
 """
 from typing import List
 
-from .ocr_engine import OcrItem, run_ocr
+from .ocr_engine import OcrItem, run_ocr, recognize_regions
 from .parse_chart import normalize_size
 
 # 尺码标签（含常见变体，归一在 parse_chart 做）
@@ -92,6 +92,7 @@ def reconstruct(image_path: str, min_score: float = 0.5) -> List[List[str]]:
     half_gap = med_spacing / 2.0
 
     grid: List[List[str]] = []
+    row_centers = []
     for r in table_rows:
         cells = [""] * len(anchors)
         for it in r:
@@ -104,10 +105,34 @@ def reconstruct(image_path: str, min_score: float = 0.5) -> List[List[str]]:
                 cells[best] = (cells[best] + " " + it.text).strip()
         if any(cells):
             grid.append(cells)
+            row_centers.append(sum(it.cy for it in r) / len(r))
 
     # 去掉全空列
     keep = [j for j in range(len(anchors)) if any(row[j] for row in grid)]
     grid = [[row[j] for j in keep] for row in grid]
+    anchors = [anchors[j] for j in keep]
+
+    # 全图检测容易漏掉短表头/单字符。用已定位的行列框直接读原图补漏。
+    missing = [(r, c) for r, row in enumerate(grid) for c, value in enumerate(row)
+               if not value and (r == 0 or c == 0) and (r, c) != (0, 0)]
+    if missing and len(anchors) >= 2 and len(row_centers) >= 2:
+        import re
+
+        def edges(centers):
+            return ([centers[0] - (centers[1] - centers[0]) / 2]
+                    + [(a + b) / 2 for a, b in zip(centers, centers[1:])]
+                    + [centers[-1] + (centers[-1] - centers[-2]) / 2])
+
+        xs, ys = edges(anchors), edges(row_centers)
+        boxes = [(xs[c], ys[r], xs[c + 1], ys[r + 1]) for r, c in missing]
+        col_sizes = sum(_looks_like_size(row[0]) for row in grid[1:])
+        row_sizes = sum(_looks_like_size(v) for v in grid[0][1:])
+        # 补漏前可能只剩一个尺码；先按已有尺码方向选校验规则，补齐后再确认转置。
+        horizontal = row_sizes > col_sizes
+        for (r, c), text in zip(missing, recognize_regions(image_path, boxes)):
+            is_size = (r == 0) if horizontal else (c == 0)
+            if (_looks_like_size(text) if is_size else re.fullmatch(r'[\u4e00-\u9fff]{1,4}', text)):
+                grid[r][c] = text
 
     # 方向检测：首列是尺码 → 竖表（目标形态）；首行是尺码 → 横表需转置
     first_col_sizes = sum(1 for row in grid[1:] if row and _looks_like_size(row[0]))

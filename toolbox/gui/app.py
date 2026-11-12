@@ -101,6 +101,7 @@ class ToolboxApp:
         self.receipt = None
         self.receipt_context = None
         self.review_window = None
+        self.weight_jin_to_kg = tk.BooleanVar(master=root, value=False)
         self.confirm_window = None
         self.confirm_request_id = None
         self.current_run = None
@@ -173,6 +174,11 @@ class ToolboxApp:
             try:
                 callback(future.result())
             except Exception as exc:
+                if command == "delete":
+                    review = getattr(self, "review_window", None)
+                    if review and not review.closed:
+                        review.saving = False
+                        review._controls()
                 if command == "start":
                     self.running = False
                 if command == "mode_switch":
@@ -239,9 +245,12 @@ class ToolboxApp:
         self.last_selection = ()
         buttons = ttk.Frame(tab)
         buttons.pack(fill="x")
+        ttk.Button(buttons, text="全选", command=self.select_all_tasks).pack(side="left", padx=4)
+        ttk.Button(buttons, text="清空任务", command=self.clear_tasks).pack(side="left", padx=4)
         ttk.Button(buttons, text="查看所选详情", command=self.show_detail).pack(side="left")
         ttk.Button(buttons, text="批量审核所选尺码表", command=lambda: self.open_review(False)).pack(side="left", padx=6)
         ttk.Button(buttons, text="修改已审核尺码表", command=lambda: self.open_review(True)).pack(side="left")
+        ttk.Checkbutton(tab, text="体重斤→kg（÷2）；仅用于下一次识别", variable=self.weight_jin_to_kg).pack(anchor="w", pady=4)
         self.import_log = text_box(tab, 6)
         set_text(self.import_log, "导入时会在此列出无法识别的目录和错误。任务删除只移出列表，历史记录保留。")
 
@@ -292,15 +301,39 @@ class ToolboxApp:
         note = simpledialog.askstring("备注", "可留空", parent=self.root)
         self._send("add", self._changed, item_id=item_id.strip(), material_dir=path, note=note or "")
 
-    def delete_tasks(self):
-        ids = self.selected_ids()
+    def select_all_tasks(self):
         if not self._idle():
+            return
+        ids = self.tasks_tree.get_children()
+        if ids and messagebox.askyesno("全选任务", "选中当前筛选可见的 {} 个任务？".format(len(ids)), parent=self.root):
+            self.tasks_tree.selection_set(ids)
+
+    def clear_tasks(self):
+        self._delete_tasks([task.item_id for task in self.snapshot["tasks"]], "清空任务")
+
+    def delete_tasks(self):
+        self._delete_tasks(self.selected_ids(), "删除任务")
+
+    def _delete_tasks(self, ids, title):
+        if not self._idle():
+            return
+        review = getattr(self, "review_window", None)
+        if review and not review.closed and (review.saving or review.invalidating):
+            self._error("正在保存审核状态，请完成后再删除任务。")
             return
         if not ids:
             self._error("请先选中要删除的任务。")
             return
-        if messagebox.askyesno("删除任务", "将所选 {} 个任务移出列表？历史记录和素材保留。".format(len(ids)), parent=self.root):
-            self._send("delete", self._changed, item_ids=ids)
+        if messagebox.askyesno(title, "将 {} 个任务移出当前模式列表？历史记录、原图和生成文件保留。".format(len(ids)), parent=self.root):
+            if review and not review.closed:
+                review.saving = True
+            def removed(result):
+                if review and not review.closed:
+                    review.saving = False
+                    review.remove_tasks(ids)
+                    review._controls()
+                self._changed(result)
+            self._send("delete", removed, item_ids=ids)
 
     def _changed(self, result=None):
         self._invalidate()
@@ -914,7 +947,8 @@ class ToolboxApp:
             self.review_window.window.lift()
             return
         from toolbox.gui.review import ReviewWindow
-        self.review_window = ReviewWindow(self.root, self.service, self.selected_ids(), on_saved=self._changed, include_reviewed=include_reviewed)
+        self.review_window = ReviewWindow(self.root, self.service, self.selected_ids(), on_saved=self._changed, include_reviewed=include_reviewed,
+                                          weight_option_getter=self.weight_jin_to_kg.get)
 
     def _build_settings(self):
         tab = self.tabs["设置"]

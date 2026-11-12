@@ -159,3 +159,44 @@ def test_delete_while_running_never_sends_mutation():
     app.delete_tasks()
     app._send.assert_not_called()
     assert "正在运行" in app._error.call_args.args[0]
+
+
+@pytest.mark.parametrize("action", ["delete_tasks", "clear_tasks"])
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_task_delete_confirmation_and_reviewer_sync(monkeypatch, action, confirmed):
+    from toolbox.gui import app as module
+    app = controller()
+    app.root = object()
+    app.snapshot = {"tasks": [Task(A, Path("a")), Task("123456790", Path("b"))]}
+    app.review_window = Mock(closed=False, saving=False, invalidating=set())
+    prompts = []
+    monkeypatch.setattr(module.messagebox, "askyesno", lambda title, text, **kw: prompts.append(text) or confirmed)
+    getattr(app, action)()
+    ids = [A] if action == "delete_tasks" else [A, "123456790"]
+    assert str(len(ids)) in prompts[0]
+    if confirmed:
+        assert app._send.call_args.args[0] == "delete"
+        assert app._send.call_args.kwargs["item_ids"] == ids
+        app._send.call_args.args[1]({"removed": len(ids)})
+        app.review_window.remove_tasks.assert_called_once_with(ids)
+    else:
+        app._send.assert_not_called()
+        app.review_window.remove_tasks.assert_not_called()
+
+
+def test_select_all_confirms_visible_count_and_cancel_preserves_selection(monkeypatch):
+    from toolbox.gui import app as module
+    app = controller(); app.root = object(); app.tasks_tree = Mock()
+    app.tasks_tree.get_children.return_value = (A, "123456790")
+    monkeypatch.setattr(module.messagebox, "askyesno", lambda *a, **kw: False)
+    app.select_all_tasks(); app.tasks_tree.selection_set.assert_not_called()
+    monkeypatch.setattr(module.messagebox, "askyesno", lambda *a, **kw: True)
+    app.select_all_tasks(); app.tasks_tree.selection_set.assert_called_once_with((A, "123456790"))
+
+
+def test_main_delete_waits_for_reviewer_save(monkeypatch):
+    app = controller(); app.root = object()
+    app.review_window = Mock(closed=False, saving=True)
+    app.delete_tasks()
+    app._send.assert_not_called()
+    assert "审核状态" in app._error.call_args.args[0]

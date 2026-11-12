@@ -18,6 +18,7 @@ from .naming import FingerprintCache, content_fingerprint, fingerprint_files, im
 setup_legacy_paths()
 from task_runner.executors import taobao_list_real as legacy_images
 from task_runner.executors import taobao_video as legacy_video
+from sizechart.image_crop import corrected_image, validate_processing
 from sizechart.parse_chart import Chart
 from sizechart.xls_surgery import validate_chart
 
@@ -197,6 +198,8 @@ def _size_chart(task, settings, cache=None):
         _check_image(images[0], settings)
         data = json.loads(review.read_text(encoding="utf-8"))
         _review_data(data)
+        if "processing" in data:
+            validate_processing(data["processing"], corrected_image(images[0]).size)
         if data.get("screenshot_sha256") != content_fingerprint(images[0], cache):
             raise ValueError("尺码截图在审核后已变化或指纹缺失，请重新审核")
         result.status, result.reasons, result.files = "ready", [], files
@@ -207,7 +210,7 @@ def _size_chart(task, settings, cache=None):
     return result
 
 
-def save_reviewed_chart(screenshot, headers, rows, reviewed_at=None):
+def save_reviewed_chart(screenshot, headers, rows, reviewed_at=None, *, processing=None):
     """仅在调用方收到人工审核通过后调用。原样写数据，绝不生成占位值。"""
     screenshot = Path(screenshot)
     if screenshot.name not in ("尺码表.png", "尺码表.jpg"):
@@ -216,10 +219,15 @@ def save_reviewed_chart(screenshot, headers, rows, reviewed_at=None):
             "reviewed_at": reviewed_at or datetime.now(timezone.utc).isoformat(),
             "screenshot_sha256": content_fingerprint(screenshot),
             "headers": headers, "rows": rows}
+    if processing is not None:
+        data["processing"] = validate_processing(processing, corrected_image(screenshot).size)
     _review_data(data)
     path = screenshot.parent / "尺码表.json"
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if content_fingerprint(screenshot) != data["screenshot_sha256"]:
+        temporary.unlink()
+        raise ValueError("保存期间尺码截图发生变化，请重新审核")
     temporary.replace(path)
     return path
 

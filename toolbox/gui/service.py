@@ -1,7 +1,7 @@
 """Tk 无关的线程服务：唯一写连接、异步引擎与单独的 OCR 工作线程。"""
 import asyncio
 import copy
-import io
+import hashlib
 import json
 import os
 import queue
@@ -463,7 +463,8 @@ class ToolboxService:
             task = self._task(args["item_id"])
             screenshot = self._screenshot(task)
             job = self._loop.run_in_executor(self._ocr_pool, self._recognize, task.item_id,
-                                             screenshot, args.get("prefer_reviewed", True) and not args.get("force_ocr", False))
+                                             screenshot, args.get("prefer_reviewed", True) and not args.get("force_ocr", False),
+                                             args.get("crop_box"), args.get("weight_jin_to_kg", False))
             self._review_jobs.add(job)
             try:
                 return await job
@@ -473,11 +474,15 @@ class ToolboxService:
             task = self._task(args["item_id"])
             screenshot = self._screenshot(task)
             expected = args.get("screenshot_sha256")
-            if not expected or content_fingerprint(screenshot) != expected:
-                raise ValueError("尺码截图已变化，请重新识别并审核")
+            source_changed = False
             with SingleInstanceLock(self._engine.lock_path):
+                source_changed = content_fingerprint(screenshot) != expected
+                if not expected or (source_changed and not (
+                        command == "invalidate_review" and args.get("allow_source_changed") is True)):
+                    raise ValueError("尺码截图已变化，请重新识别并审核")
                 if command == "save_review":
-                    path = save_reviewed_chart(screenshot, args["headers"], args["rows"])
+                    path = save_reviewed_chart(screenshot, args["headers"], args["rows"],
+                                               processing=args.get("processing"))
                     # 保存函数也计算哈希；若截图在校验/保存之间变化，结果立即失效。
                     if content_fingerprint(screenshot) != expected:
                         data = json.loads(path.read_text(encoding="utf-8"))
@@ -486,12 +491,25 @@ class ToolboxService:
                         raise ValueError("保存期间尺码截图发生变化，请重新审核")
                 else:
                     path = screenshot.parent / "尺码表.json"
-                    if path.is_file():
-                        data = json.loads(path.read_text(encoding="utf-8"))
+                    observed = args.get("review_identity")
+                    try:
+                        review_bytes = path.read_bytes()
+                    except FileNotFoundError:
+                        review_bytes = None
+                    actual = {"sha256": hashlib.sha256(review_bytes).hexdigest() if review_bytes is not None else None}
+                    if observed is not None and observed != actual:
+                        raise ValueError("磁盘审核身份已变化，请关闭后重新加载审核")
+                    if review_bytes is not None:
+                        data = json.loads(review_bytes.decode("utf-8"))
+                        if observed is None and data.get("screenshot_sha256") != expected:
+                            raise ValueError("磁盘审核身份已变化，请关闭后重新加载审核")
                         data["approved"] = False
                         self._write_json(path, data)
+                review_identity = {"sha256": content_fingerprint(path) if path.is_file() else None}
             self._precheck = None
-            return {"item_id": task.item_id, "path": str(path)}
+            return {"item_id": task.item_id, "path": str(path),
+                    "source_changed": source_changed,
+                    "review_identity": review_identity}
         raise ValueError("未知服务命令：" + str(command))
 
     def _build_precheck(self, plan, scope, selected_ids):
@@ -720,38 +738,47 @@ class ToolboxService:
                 errors.append(str(exc))
         return {"candidates": candidates, "errors": errors}
 
-    def _recognize(self, item_id, screenshot, prefer_reviewed):
-        from PIL import Image, ImageOps
+    def _recognize(self, item_id, screenshot, prefer_reviewed, crop_box=None, weight_jin_to_kg=False):
+        from toolbox.gui.recognition import recognize_chart, chart_previews
         setup_legacy_paths()
+        from sizechart.image_crop import validate_processing
         from sizechart.parse_chart import Chart, parse_image
         from sizechart.xls_surgery import validate_chart
         fingerprint = content_fingerprint(screenshot)
         approved = False
         chart = None
+        processing = None
         review = screenshot.parent / "尺码表.json"
-        if prefer_reviewed and review.is_file():
+        try:
+            review_bytes = review.read_bytes()
+        except FileNotFoundError:
+            review_bytes = None
+        review_identity = {"sha256": hashlib.sha256(review_bytes).hexdigest() if review_bytes is not None else None}
+        if prefer_reviewed and review_bytes is not None:
             try:
-                data = json.loads(review.read_text(encoding="utf-8"))
-                if data.get("screenshot_sha256") == fingerprint:
+                data = json.loads(review_bytes.decode("utf-8"))
+                if type(data.get("schema_version")) is int and data["schema_version"] == 1 and data.get("screenshot_sha256") == fingerprint:
                     chart = Chart(data["headers"], data["rows"])
                     validate_chart(chart)
+                    previews = chart_previews(screenshot)
+                    if "processing" in data:
+                        processing = validate_processing(data["processing"], previews["image_size"])
+                        previews = chart_previews(screenshot, processing["crop_box"])
                     approved = data.get("approved") is True
             except (OSError, ValueError, KeyError, TypeError):
                 chart = None
         if chart is None:
-            chart = (self._ocr_parser or parse_image)(str(screenshot))
-        with Image.open(screenshot) as source:
-            preview = ImageOps.exif_transpose(source).convert("RGB")
-            preview.thumbnail((900, 420))
-            buffer = io.BytesIO()
-            preview.save(buffer, format="PNG")
+            result = recognize_chart(screenshot, self._ocr_parser or parse_image,
+                                     crop_box=crop_box, weight_jin_to_kg=weight_jin_to_kg)
+            chart, processing = result["chart"], result["processing"]
+            previews = {key: result[key] for key in ("preview_png", "source_preview_png", "image_size")}
         if content_fingerprint(screenshot) != fingerprint:
             raise ValueError("识别期间尺码截图发生变化，请重新识别")
         suspects = [list(pair) for pair in sorted(chart.suspects)]
-        return {"item_id": item_id, "screenshot": str(screenshot), "screenshot_sha256": fingerprint,
-                "headers": list(chart.headers), "rows": [list(row) for row in chart.rows],
-                "suspicious_cells": suspects, "suspects": suspects, "preview_png": buffer.getvalue(),
-                "approved": approved}
+        return dict(previews, item_id=item_id, screenshot=str(screenshot), screenshot_sha256=fingerprint,
+                    headers=list(chart.headers), rows=[list(row) for row in chart.rows],
+                    suspicious_cells=suspects, suspects=suspects, processing=processing, approved=approved,
+                    review_identity=review_identity)
 
     def _plan_path(self, name):
         if not isinstance(name, str) or not name.strip() or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or name.strip() in (".", ".."):

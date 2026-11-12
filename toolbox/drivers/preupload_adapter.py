@@ -11,6 +11,37 @@ from .image_adapter import (IMAGE_CARDS, IMAGE_MODULES, _image_info, image_file_
 from task_runner.executors import taobao_list_real as listing
 
 
+# 探查第 20 条允许的只读读取：不用猜图片卡 class，不翻页或点击图片。
+# 首个有本模块文件名的祖先就是归属边界；边界不唯一时不能继续向上凑证据。
+DUPLICATE_IMAGES_JS = r"""({prefix, names}) => {
+    const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = new RegExp('(?:^|[^A-Za-z0-9_.-])(' + escaped +
+        '[0-9]+\\.jpg)(?![A-Za-z0-9_.-])', 'g');
+    const wanted = new Set(names);
+    const rows = [];
+    for (const img of document.querySelectorAll('img')) {
+        for (let owner = img.parentElement;
+             owner && owner !== document.body && owner !== document.documentElement;
+             owner = owner.parentElement) {
+            const matches = Array.from((owner.innerText || '').matchAll(pattern), m => m[1]);
+            if (!matches.length) continue;
+            // 审核人 2026-11-12 依据探查第 20 条的原始数据修正：每张图片卡里除了缩略图，
+            // 还有 4 个操作图标（地址形如 …_!!6000000006714-2-tps-72-72.png）。
+            // 只把地址是 .jpg/.jpeg 的 img 当作候选缩略图（本工具上传的都是 JPEG）；
+            // 卡内候选必须恰好一张，否则归属不清、不采用。
+            const isPhoto = el => /\.jpe?g(?:[_?#]|$)/i.test(el.currentSrc || el.src || '');
+            const photos = Array.from(owner.querySelectorAll('img')).filter(isPhoto);
+            if (matches.length === 1 && wanted.has(matches[0]) &&
+                photos.length === 1 && photos[0] === img) {
+                rows.push({name: matches[0], src: img.currentSrc || img.src});
+            }
+            break;
+        }
+    }
+    return rows;
+}"""
+
+
 def load_preupload_module(ledger_path, staging_dir):
     """每个实例独立命名空间，导入时就绑定正确的默认台账参数。
 
@@ -66,6 +97,32 @@ class ImagePreuploader:
         self.staging_dir = own_data_path(staging_dir)
         self.log = log or (lambda message: None)
         self.legacy = load_preupload_module(self.ledger_path, self.staging_dir)
+
+    async def lookup_duplicates(self, page, item_id, module, material):
+        """本模块只搜一次，只用当前可见结果作证；不读写台账，不上传或翻页。"""
+        names = validate_image_names(item_id, module, material)
+        prefix = names[0].rsplit('_', 1)[0] + '_'
+        self.staging_dir.mkdir(parents=True, exist_ok=True)
+        up = self.legacy.Uploader(_GuardedPage(page, self.legacy, self.log), self.log)
+        try:
+            await up.open_home()
+            await up.search_names(prefix)
+            rows = await page.evaluate(DUPLICATE_IMAGES_JS, {'prefix': prefix, 'names': names})
+            await up.guard('读取同名副本后')
+        except self.legacy.CaptchaStop as exc:
+            raise DriverError('captcha', str(exc), module=module) from exc
+        except RuntimeError as exc:
+            if '素材中心连续 3 次打不开' in str(exc):
+                raise DriverError('timeout', str(exc), module=module) from exc
+            raise
+        result = {name: [] for name in names}
+        for row in rows or []:
+            if not isinstance(row, dict) or row.get('name') not in result:
+                continue
+            key = image_file_key(row.get('src'))
+            if key is not None and key not in result[row['name']]:
+                result[row['name']].append(key)
+        return result
 
     def _plan(self, item_id, module, material, done):
         names = validate_image_names(item_id, module, material)

@@ -121,6 +121,8 @@ class RealDriver:
         self._preuploaded_keys = {}
         self._prepared_image_fingerprints = {}
         self._preupload_page = None
+        self._duplicate_page = None
+        self._duplicate_keys = {}
 
     def set_run_directory(self, path):
         """由引擎指定本次运行目录；台账跨运行保留，截图和暂存按运行隔离。"""
@@ -170,7 +172,7 @@ class RealDriver:
             self._image_fingerprints = {}
             return
         await self.validate_materials(task, images)
-        if self.page is not None or self._preupload_page is not None:
+        if self.page is not None or self._preupload_page is not None or self._duplicate_page is not None:
             raise DriverError('attention', '上一张操作页尚未关闭，停止预传')
         self.item_id = task.item_id
         self._submitted = False
@@ -178,6 +180,7 @@ class RealDriver:
         self._image_fingerprints = {}
         self._preuploaded_keys = {}
         self._prepared_image_fingerprints = {}
+        self._duplicate_keys = {}
         # 构造适配器先验证独立路径，不能因环境变量或默认参数读写 scripts 台账。
         uploader = ImagePreuploader(self.preupload_ledger_path,
                                    self.run_directory / 'preupload-staging' / uuid4().hex,
@@ -291,12 +294,15 @@ class RealDriver:
         validate_item_id(item_id)
         if self.page is not None:
             raise DriverError('add_failed', '已有未关闭编辑页，不能打开另一个链接')
+        if self._duplicate_page is not None:
+            raise DriverError('attention', '同名副本查库标签页尚未关闭，请人工确认后继续')
         # 构造后资源也可能被移走；每次开页前重新检查。
         size_chart_template_path(self.template_path)
         # 提交后重开必须保留刚填入的图片身份；新链接/未提交重试重新留底。
         if item_id != self.item_id or not self._submitted:
             self.expected_image_keys = {}
             self._image_fingerprints = {}
+            self._duplicate_keys = {}
         if item_id != self.item_id:
             self._preuploaded_keys = {}
             self._prepared_image_fingerprints = {}
@@ -445,8 +451,64 @@ class RealDriver:
         if not missing:
             return '每张图均按上传响应文件键核对'
         if missing == len(expected):
-            return '本次核对较弱：所有图片均无上传响应文件键（如查库补记），以添加后读到的键为准，未完成上传身份核对'
-        return '本次核对较弱：{} 张图无上传响应文件键（如查库补记），仅这些槽以添加后读到的键为准；其余槽仍逐个核对上传响应'.format(missing)
+            return '本次核对较弱：所有图片均无上传响应文件键（如查库补记），图片空间里可能有同名副本；以添加后读到的键为准，未完成上传身份核对'
+        return '本次核对较弱：{} 张图无上传响应文件键（如查库补记），图片空间里可能有同名副本；仅这些槽以添加后读到的键为准；其余槽仍逐个核对上传响应'.format(missing)
+
+    def _image_key_evidence(self, module, actual):
+        expected = self.expected_image_keys.get(module, self._preuploaded_keys.get(module))
+        return '；应有文件键：{!r}；读到的文件键：{!r}'.format(expected, actual)
+
+    async def _lookup_image_duplicates(self, module, material):
+        """每模块至多查一次；同一会话开临时页，只复用原素材中心搜索。"""
+        if module in self._duplicate_keys:
+            return self._duplicate_keys[module]
+        # 在任何 await 之前占位；失败或证据不足也不再搜索。
+        self._duplicate_keys[module] = {}
+        if self._duplicate_page is not None:
+            raise DriverError('attention', '上一张同名副本查库页尚未关闭，请人工确认', module=module)
+        uploader = ImagePreuploader(self.preupload_ledger_path,
+                                   self.run_directory / 'duplicate-lookup' / uuid4().hex,
+                                   log=self._say)
+        failure, result = None, {}
+        try:
+            self._duplicate_page = await self.session.new_page()
+            await self.session.ensure_login(self._duplicate_page)
+            await self._guard_image_page(self._duplicate_page)
+            result = await uploader.lookup_duplicates(self._duplicate_page, self.item_id, module, material)
+            await self._guard_image_page(self._duplicate_page)
+        except Exception as exc:
+            error = map_error(exc)
+            if error.kind not in ATTENTION_KINDS and self._duplicate_page is not None:
+                # 搜索或读取抛普通错误时仍检查风控；已明确的人工介入不覆盖。
+                try:
+                    await self._guard_image_page(self._duplicate_page)
+                except Exception as guard_error:
+                    guarded = map_error(guard_error)
+                    if guarded.kind in ATTENTION_KINDS:
+                        error = guarded
+            if error.kind not in ATTENTION_KINDS:
+                error = DriverError('mismatch', '同名副本查库未取得足够证据，不提交：' + str(error), module=module)
+            failure = await self._image_failure(error, 'lookup_duplicates', module, self._duplicate_page)
+        finally:
+            if self._duplicate_page is not None:
+                try:
+                    await self._duplicate_page.close()
+                except Exception as exc:
+                    message = '同名副本查库标签页关闭失败，请人工确认后继续：' + str(exc)
+                    if failure is None:
+                        failure = await self._image_failure(
+                            DriverError('attention', message, module=module),
+                            'close_duplicate_lookup', module, self._duplicate_page)
+                    else:
+                        failure = DriverError(
+                            failure.kind if failure.kind in ATTENTION_KINDS else 'attention',
+                            str(failure) + '；' + message, failure.screenshot_path, module=module)
+                else:
+                    self._duplicate_page = None
+        if failure is not None:
+            raise failure
+        self._duplicate_keys[module] = result
+        return result
 
     async def _image_call(self, action):
         # 旧图片方法并非所有失败分支都检查人工介入；不能把验证码/失效
@@ -483,7 +545,8 @@ class RealDriver:
             raise DriverError('no_entry', module + ' 没有图片入口')
         keys = [image_file_key(src) for src in sources]
         if strict and any(not key for key in keys):
-            raise DriverError('mismatch', module + ' 图片地址无法提取文件键，无法核对')
+            raise DriverError('mismatch', module + ' 图片地址无法提取文件键，无法核对' +
+                              self._image_key_evidence(module, keys))
         return {'count': len(sources), 'sources': sources, 'file_keys': keys}
 
     async def _add_images(self, module, material):
@@ -499,21 +562,39 @@ class RealDriver:
         if module in IMAGE_CARDS and (await self._image_snapshot(module, strict=False))['count']:
             raise DriverError('add_failed', '图片卡未完全清空，拒绝添加')
         result = await self._image_call(self._image_adapter(module, material).upload())
+        snapshot = await self._image_snapshot(module)
+        evidence = self._image_key_evidence(module, snapshot['file_keys'])
         if module == 'detail':
             if not isinstance(result, dict) or 'skipped' in result:
-                raise DriverError('add_failed', '详情填写被跳过：' + str(result))
+                raise DriverError('add_failed', '详情填写被跳过：' + str(result) + evidence)
         elif result != len(material.files):
-            raise DriverError('add_failed', '图片填入张数不符：{}/{}'.format(result, len(material.files)))
-        snapshot = await self._image_snapshot(module)
+            raise DriverError('add_failed', '图片填入张数不符：{}/{}'.format(result, len(material.files)) + evidence)
         if snapshot['count'] != len(material.files):
-            raise DriverError('add_failed', '添加后图片张数不符：{}/{}'.format(snapshot['count'], len(material.files)))
-        if any(key is not None and key != actual for key, actual in zip(expected, snapshot['file_keys'])):
-            raise DriverError('mismatch', module + ' 添加后文件键与预传上传响应不一致（含槽位顺序），不提交')
-        # 只对缺少上传地址的槽退回添加后读值；不能丢掉其他槽已有的响应证据。
-        self.expected_image_keys[module] = [key if key is not None else actual
-                                            for key, actual in zip(expected, snapshot['file_keys'])]
+            raise DriverError('add_failed', '添加后图片张数不符：{}/{}'.format(snapshot['count'], len(material.files)) + evidence)
+        mismatched = [index for index, (key, actual) in enumerate(zip(expected, snapshot['file_keys']))
+                      if key is not None and key != actual]
+        if mismatched:
+            try:
+                copies = await self._lookup_image_duplicates(module, material)
+            except DriverError as exc:
+                exc.args = (str(exc) + evidence,)
+                raise
+            names = validate_image_names(self.item_id, module, material)
+            if any(snapshot['file_keys'][index] not in copies.get(names[index], []) for index in mismatched):
+                raise DriverError('mismatch', module + ' 添加后文件键与预传上传响应不一致（含槽位顺序），'
+                                  '同名副本证据不足，不提交' + evidence)
+            details = ['第 {} 槽 {}（本次搜索可见 {} 份）'.format(
+                index + 1, names[index], len(copies[names[index]])) for index in mismatched]
+            note = module + '：点到了同名副本：' + '、'.join(details) + '；后续核对及回读以添加后文件键为准'
+            self.notes.append(note)
+            self._say(note)
+        # 已知键仅在严格同名证据通过时接受另一份；缺响应的槽仍沿用原弱核对。
+        self.expected_image_keys[module] = list(snapshot['file_keys'])
         self._image_fingerprints[module] = material.fingerprint
-        note = module + '：' + self._image_verification_note(module)
+        verification_note = self._image_verification_note(module)
+        if mismatched and all(expected):
+            verification_note = '不一致槽已按同名副本证据核对，其余槽按上传响应核对'
+        note = module + '：' + verification_note
         self.notes.append(note)
         self._say(note)
         if self._old_image_keys.get(module) == snapshot['file_keys']:
@@ -528,7 +609,8 @@ class RealDriver:
                 and self._image_fingerprints.get(module) == material.fingerprint
                 and snapshot['count'] == len(material.files)
                 and snapshot['file_keys'] == expected):
-            raise DriverError('mismatch', module + ' 文件键、数量、顺序或素材指纹与应有内容不一致')
+            raise DriverError('mismatch', module + ' 文件键、数量、顺序或素材指纹与应有内容不一致' +
+                              self._image_key_evidence(module, snapshot['file_keys']))
         return True
 
     async def _enable_range_mode(self, chart):
@@ -777,6 +859,9 @@ class RealDriver:
 
     @operation
     async def close(self):
+        if self._duplicate_page is not None:
+            await self._duplicate_page.close()
+            self._duplicate_page = None
         if self._preupload_page is not None:
             await self._preupload_page.close()
             self._preupload_page = None

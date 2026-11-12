@@ -22,6 +22,12 @@ def test_real_cli_unverified_refused_before_session_or_database(tmp_path, monkey
     def forbidden(*args, **kwargs):
         raise AssertionError("禁止创建浏览器会话")
     monkeypatch.setattr(browser, "BrowserSession", forbidden)
+    # 这条测试要验证的是「未登记就拒绝」，不能依赖仓库里那份登记文件此刻的内容
+    # （尺寸表已于 2026-11-12 登记为已验证），所以指向一份空登记。
+    from toolbox.engine import real_gate
+    empty = tmp_path / "empty_registry.json"
+    empty.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(real_gate, "REGISTRY_PATH", empty)
     path = size_plan(tmp_path)
     db = tmp_path / "never.sqlite3"
     args = ["--db", str(db), "run", "--driver", "real", "--plan", str(path), "--mode", mode]

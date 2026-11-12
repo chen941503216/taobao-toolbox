@@ -25,7 +25,7 @@ def verified_modules(path=None):
     return frozenset(records)
 
 
-def guard_driver_plan(driver, plan):
+def guard_driver_plan(driver, plan, registry_path=None):
     """在任何页面调用之前检查整个方案；无素材或已完成也不能绕过放行。"""
     if getattr(driver, "is_fake", False):
         return
@@ -37,7 +37,7 @@ def guard_driver_plan(driver, plan):
         problems.append("真实驱动尚未实现这些模块：{}；尚未接入真实页面".format(
             "、".join("{}({})".format(MODULE_LABELS[name], name) for name in missing)))
     if plan["run_mode"] != "dry":
-        verified = verified_modules()
+        verified = verified_modules(registry_path)
         unverified = [name for name in enabled if name not in verified]
         if unverified:
             problems.append("以下模块尚未在真实页面验证，只允许演练模式 dry：{}".format(

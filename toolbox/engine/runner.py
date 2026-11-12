@@ -31,11 +31,13 @@ class Engine:
     submit/skip，可返回 awaitable。事件回调不接收尺码原始数据；确认回调
     可接收去凭证的留底现状，此现状不写入事件日志。
     sleep(seconds)、clock()->datetime 和 random_uniform(lo,hi) 均可注入。
+    registry_path 可指定审核人提供的放行登记，默认读取仓库登记；只读不写。
     """
 
     def __init__(self, driver, store, *, prechecker=None, sleep=asyncio.sleep,
                  clock=datetime.now, event_callback=None, confirm_callback=None,
-                 lock_path=None, run_dir=None, random_uniform=random.uniform):
+                 lock_path=None, run_dir=None, random_uniform=random.uniform,
+                 registry_path=None):
         self.driver = driver
         self.store = store
         if prechecker is None:
@@ -49,6 +51,7 @@ class Engine:
         self.lock_path = Path(lock_path) if lock_path is not None else default_lock_path()
         self.run_dir = Path(run_dir) if run_dir is not None else Path(store.path).parent / "runs"
         self.random_uniform = random_uniform
+        self.registry_path = Path(registry_path) if registry_path is not None else None
         self._paused = threading.Event()
         self._stopped = threading.Event()
         self._submitted_ids = set()
@@ -268,7 +271,7 @@ class Engine:
             raise PlanError(errors)
         if scope not in ("all", "selected", "failed", "unfinished"):
             raise ValueError("范围必须是 all、selected、failed 或 unfinished")
-        guard_driver_plan(self.driver, plan)
+        guard_driver_plan(self.driver, plan, registry_path=self.registry_path)
         with self._run_guard():
             tasks = list(self.store.list_tasks() if tasks is None else tasks)
             ids = [task.item_id for task in tasks]

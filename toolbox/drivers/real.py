@@ -300,6 +300,45 @@ class RealDriver:
             raise DriverError('add_failed', '审核后的尺寸表数据不合格') from exc
         return chart
 
+    async def _upload_messages(self):
+        # 依据：探查第 13 条读取提示时使用的选择器；隐藏或旧提示不算本次失败。
+        messages = self.page.locator('[role=alert], .next-message, .next-feedback')
+        visible = set()
+        for index in range(await messages.count()):
+            message = messages.nth(index)
+            if await message.is_visible():
+                visible.add((await message.inner_text()).strip())
+        return visible
+
+    async def _check_upload_messages(self, before):
+        for message in sorted(await self._upload_messages() - before):
+            if '部分数据识别失败' in message:
+                raise DriverError(
+                    'template_rejected',
+                    '平台报「{}」。这个类目的尺寸表要求的列，尺码表里可能缺了。'.format(message))
+
+    async def _wait_upload_dialog_closed(self, dlg, before):
+        # 依据：探查第 12 条弹窗自动关闭，第 8 条确认 Escape 能关弹窗。
+        deadline = self.clock() + 15
+        while await dlg.is_visible():
+            await self._guard()
+            await self._check_upload_messages(before)
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                await self.page.keyboard.press('Escape')
+                try:
+                    await dlg.wait_for(state='hidden', timeout=5000)
+                except Exception as exc:
+                    await self._guard()
+                    await self._check_upload_messages(before)
+                    raise DriverError('add_failed', '上传弹窗等待 15 秒并按 Esc 后仍未关闭，停止操作，不提交') from exc
+                break
+            await self.page.wait_for_timeout(min(500, max(1, int(remaining * 1000))))
+        await self._guard()
+        await self._check_upload_messages(before)
+        if await dlg.is_visible():
+            raise DriverError('add_failed', '上传弹窗仍未关闭，停止操作，不提交')
+
     @operation
     async def add(self, module, material):
         self._module(module)
@@ -320,20 +359,22 @@ class RealDriver:
         await self._pause(0.8, 2.0)
         await self._guard()
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        # 对旧流程的偏离：依据真实页面探查记录第 10 条及「用户更正」，
-        # 官方模板可复用并追加列头，改用包内/配置的模板，不再点击或等待下载。
-        # 仍直接调用模板手术；不支持的尺码由原函数明确拒绝，不上传。
+        # 对旧流程的偏离：依据真实页面探查记录「更正第 10 条」及用户确认，
+        # 官方模板可复用并追加列头、尺码行；使用包内/配置模板，不再下载。
+        # 直接调用模板手术；生成丢失任何字段或尺码仍停止，不上传。
         xls_path, dropped, unmatched = write_surgery(chart, self.item_id or '尺码表', self.output_dir, template)
         if dropped or unmatched:
             raise DriverError('add_failed', '官方模板生成丢失字段或尺码，停止上传')
         await self._pause(1.5, 3.5)
         self._target()
         await self._guard()
+        before_messages = await self._upload_messages()
         await file_input.set_input_files(str(xls_path))
         deadline = self.clock() + 60
         accepted = False
         while self.clock() < deadline:
             await self._guard()
+            await self._check_upload_messages(before_messages)
             if await page.get_by_text('上传文件不符合模板').count() > 0:
                 raise DriverError('template_rejected', '平台报「上传文件不符合模板」')
             if await page.get_by_text('上传成功').count() > 0 or await page.get_by_text('快马加鞭').count() > 0:
@@ -341,26 +382,44 @@ class RealDriver:
                 break
             await page.wait_for_timeout(1000)
         if not accepted:
+            await self._guard()
+            await self._check_upload_messages(before_messages)
             raise DriverError('timeout', '60 秒内未收到平台受理提示，请人工查看弹窗')
         await self._pause(0.8, 2.0)
         await self._guard()
+        await self._check_upload_messages(before_messages)
         ok_btn = dlg.get_by_role('button', name='确定')
-        count = await ok_btn.count()
-        if count > 1:
+        visible_buttons = []
+        for index in range(await ok_btn.count()):
+            button = ok_btn.nth(index)
+            if await button.is_visible():
+                visible_buttons.append(button)
+        if len(visible_buttons) > 1:
             raise DriverError('add_failed', '上传弹窗包含多个确定按钮，无法安全继续')
-        if count == 1 and await ok_btn.is_visible():
-            await ok_btn.click(force=True)
+        if visible_buttons:
+            await visible_buttons[0].click(force=True)
         deadline = self.clock() + 30
         while self.clock() < deadline:
             await self._guard()
+            await self._check_upload_messages(before_messages)
             try:
                 await verify_filled(page, chart)
+                await self._check_upload_messages(before_messages)
                 break
             except UploadError:
                 pass
             await page.wait_for_timeout(500)
         else:
+            await self._guard()
+            await self._check_upload_messages(before_messages)
             raise DriverError('mismatch', '平台已受理，但未验证尺码表填入')
+        await self._wait_upload_dialog_closed(dlg, before_messages)
+        try:
+            await verify_filled(page, chart)
+        except UploadError as exc:
+            await self._check_upload_messages(before_messages)
+            raise DriverError('mismatch', '上传弹窗关闭后尺码表不一致：' + str(exc)) from exc
+        await self._check_upload_messages(before_messages)
         self.expected_chart = chart
         self.upload_path = str(xls_path)
         self._say('尺码表已填入页面并逐格核对')

@@ -13,6 +13,7 @@ from openpyxl import load_workbook
 
 from sizechart.parse_chart import Chart
 from sizechart.xls_surgery import write_surgery
+from uploader.verification import chart_from_file
 
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "toolbox" / "assets" / "尺码模板.xls"
@@ -105,12 +106,12 @@ def test_template_zip_structure_and_original_content_are_preserved(tmp_path, six
 
 
 @pytest.mark.parametrize("sizes", [["3XL"], ["均码"], ["S", "3XL"]])
-def test_unsupported_sizes_are_rejected_before_an_output_is_written(tmp_path, sizes):
+def test_additional_sizes_are_exported_without_losing_rows(tmp_path, sizes):
     chart = Chart(["尺寸", "身高"], [[size, "150-155"] for size in sizes])
-    unsupported = sizes[-1]
-    with pytest.raises(ValueError, match="模板不支持以下尺码：" + unsupported):
-        export(chart, tmp_path)
-    assert list(tmp_path.iterdir()) == []
+    path = export(chart, tmp_path)
+    actual = chart_from_file(path)
+    assert actual.headers == chart.headers
+    assert actual.rows == chart.rows
 
 
 def test_bundled_template_actually_has_four_predefined_headers():

@@ -179,6 +179,7 @@ def write_surgery(chart: Chart, product_name: str, out_dir: Optional[Path],
 
     allow_extra_columns=True：图片有而模板默认列没有的字段，按模板说明
     「可直接新增列头」追加为自定义列（用户实测模板通用、可直接加列）。
+    模板没有的尺码按图片顺序追加；模板已有而图片没有的尺码仍保留标签、清空数据。
     """
     validate_chart(chart)
     template_path = Path(template_path)
@@ -209,11 +210,28 @@ def write_surgery(chart: Chart, product_name: str, out_dir: Optional[Path],
     extra_cols = [_col_letter(len(headers) + 1 + i) for i in range(len(extra))]
     full_headers = headers + list(zip(extra_cols, extra))
     dropped = [h for h in chart.headers[1:] if h not in cols and h not in extra]
-    unmatched = [r[0] for r in chart.rows if r[0] and r[0] not in size_rows]
+    added_sizes = [r[0] for r in chart.rows if r[0] not in size_rows]
     if dropped:
         raise ValueError("模板不支持以下字段：" + "、".join(dropped))
-    if unmatched:
-        raise ValueError("模板不支持以下尺码：" + "、".join(unmatched))
+
+    last_template_row = max(size_rows.values())
+    new_rows = []
+    # 从最后一个尺码行复制行属性及标签样式；数据格随后与原有行共用 rebuild。
+    prototype = row_matches[last_template_row].group(0)
+    for offset, size in enumerate(added_sizes, 1):
+        r = last_template_row + offset
+        if re.search(r'<row\b[^>]*\br="%d"(?:\s|/|>)' % r, sheet_xml):
+            raise ValueError(f"模板第 {r} 行已有非尺码内容，无法安全追加尺码")
+        new_row = re.sub(r'(<row\b[^>]*\br=")\d+(")',
+                         lambda m: m.group(1) + str(r) + m.group(2),
+                         prototype, count=1)
+        new_row = re.sub(r'(<c\b[^>]*\br="[A-Z]+)\d+(")',
+                         lambda m: m.group(1) + str(r) + m.group(2), new_row)
+        new_row = re.sub(r'(<c r="A%d"[^>]*>.*?<v>)\d+(</v>)' % r,
+                         lambda m: m.group(1) + str(sst.index_of(size)) + m.group(2),
+                         new_row, count=1, flags=re.S)
+        size_rows[size] = r
+        new_rows.append(_ROW_RE.fullmatch(new_row))
 
     img_col = {h: j for j, h in enumerate(chart.headers)}
     chart_by_size = {r[0]: r for r in chart.rows}
@@ -271,7 +289,13 @@ def write_surgery(chart: Chart, product_name: str, out_dir: Optional[Path],
         attrs = re.sub(r'spans="\d+:\d+"', f'spans="1:{n_cols}"', attrs)
         return attrs + "".join(cells) + "</row>"
 
-    new_sheet = _ROW_RE.sub(lambda m: rebuild(row_matches.get(int(m.group(1)), m)), sheet_xml)
+    def replace_row(rm) -> str:
+        row_xml = rebuild(rm)
+        if int(rm.group(1)) == last_template_row:
+            row_xml += "".join(rebuild(new_row) for new_row in new_rows)
+        return row_xml
+
+    new_sheet = _ROW_RE.sub(replace_row, sheet_xml)
     # 更新 dimension 范围
     last_col = _col_letter(n_cols)
     last_row = max(size_rows.values()) if size_rows else 10
@@ -290,4 +314,4 @@ def write_surgery(chart: Chart, product_name: str, out_dir: Optional[Path],
         zout.comment = zip_comment
         for info in zip_infos:
             zout.writestr(info, entries[info.filename])
-    return out, dropped, unmatched
+    return out, dropped, []

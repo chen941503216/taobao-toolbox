@@ -37,6 +37,10 @@ class Locator:
     def first(self):
         return self
 
+    def nth(self, index):
+        assert index == 0
+        return self
+
     def locator(self, selector):
         return Locator(self.page, selector)
 
@@ -47,6 +51,8 @@ class Locator:
         return Locator(self.page, name)
 
     async def count(self):
+        if self.name == '[role=alert], .next-message, .next-feedback':
+            return 0
         if self.name == '.next-overlay-wrapper.opened':
             return 0
         if self.name == '上传文件不符合模板':
@@ -65,6 +71,8 @@ class Locator:
 
     async def click(self, **kwargs):
         self.page.calls.append(('click', self.name))
+        if self.name == '确定':
+            self.page.dialog_visible = False
         if self.name == '提交宝贝信息':
             if self.page.click_error:
                 raise TimeoutError('click timeout')
@@ -73,6 +81,8 @@ class Locator:
             self.page.body = self.page.after_body
 
     async def is_visible(self):
+        if self.name == '.next-dialog':
+            return self.page.dialog_visible
         return True
 
     async def set_input_files(self, path):
@@ -90,6 +100,7 @@ class Page:
         self.proof = None
         self.closed = False
         self.has_entry = True
+        self.dialog_visible = True
         self.reject_template = False
         self.accepted = True
         self.save_success = True
@@ -325,13 +336,14 @@ def test_add_uses_configured_template_without_download(tmp_path, monkeypatch):
     assert ('click', '点此下载模版') not in page.calls
 
 
-@pytest.mark.parametrize('sizes', [['3XL'], ['S', '3XL']])
-def test_add_unsupported_size_stops_before_selecting_file(tmp_path, sizes):
+@pytest.mark.parametrize('loss', ['field', 'size'])
+def test_add_template_data_loss_stops_before_selecting_file(tmp_path, monkeypatch, loss):
     value = driver(tmp_path=tmp_path)
-    chart_material = material()
-    chart_material.payload['rows'] = [[size, '60'] for size in sizes]
-    with pytest.raises(DriverError, match='模板不支持以下尺码：3XL') as error:
-        run(value.add('size_chart', chart_material))
+    def surgery(chart, name, directory, template):
+        return directory / 'output.xls', (['衣长'] if loss == 'field' else []), (['3XL'] if loss == 'size' else [])
+    monkeypatch.setattr(real, 'write_surgery', surgery)
+    with pytest.raises(DriverError, match='模板生成丢失字段或尺码') as error:
+        run(value.add('size_chart', material()))
     assert error.value.kind == 'add_failed'
     assert not any(c[0] == 'file' or c == ('click', '确定') or
                    c == ('click', '提交宝贝信息') for c in value.page.calls)
@@ -366,6 +378,253 @@ def test_add_failure_never_submits(tmp_path, monkeypatch, failure, kind):
         assert not any(c[0] == 'file' for c in value.page.calls)
     if failure == 'acceptance':
         assert sum(c == ('pause', 1000) for c in value.page.calls) == 60
+
+
+ALERTS = '[role=alert], .next-message, .next-feedback'
+PARTIAL = '部分数据识别失败，请修改后重新上传。请确保表格中【尺寸】列和发布页上【商品尺寸表】中【尺寸】列一致'
+SUCCESS = '尺码表数据批量上传成功，请确认回填数据信息是否准确'
+
+
+class UploadLocator(Locator):
+    def __init__(self, page, name, index=None):
+        super().__init__(page, name)
+        self.index = index
+
+    def locator(self, selector):
+        return UploadLocator(self.page, selector)
+
+    def get_by_role(self, role, name):
+        return UploadLocator(self.page, name)
+
+    def nth(self, index):
+        return UploadLocator(self.page, self.name, index)
+
+    async def count(self):
+        if self.name == ALERTS:
+            return len(self.page.messages())
+        if self.name == '确定':
+            return len(self.page.confirm_buttons)
+        return await super().count()
+
+    async def is_visible(self):
+        if self.name == ALERTS:
+            return self.page.messages()[self.index][1]
+        if self.name == '确定':
+            return self.page.confirm_buttons[self.index]
+        return await super().is_visible()
+
+    async def inner_text(self):
+        assert self.name == ALERTS
+        return self.page.messages()[self.index][0]
+
+    async def wait_for(self, **kwargs):
+        await super().wait_for(**kwargs)
+        if self.name == '.next-dialog' and kwargs['state'] == 'hidden' and self.page.dialog_visible:
+            raise TimeoutError('假弹窗未关闭；没有真实等待')
+
+    async def set_input_files(self, path):
+        await super().set_input_files(path)
+        self.page.selected_at = self.page.clock()
+
+
+class UploadPage(Page):
+    """所有时间都推进 Clock，不调用真实 sleep，也不开页面。"""
+    def __init__(self, *, close_after=6, esc_closes=True, before=(), after=(),
+                 failure_after=0, failure_on_read=None, change_on_close=False,
+                 confirm_buttons=()):
+        super().__init__()
+        self.close_after = close_after
+        self.esc_closes = esc_closes
+        self.before = list(before)
+        self.after = list(after)
+        self.failure_after = failure_after
+        self.failure_on_read = failure_on_read
+        self.change_on_close = change_on_close
+        self.confirm_buttons = list(confirm_buttons)
+        self.selected_at = None
+        self.read_count = 0
+        self.first_verified_at = None
+
+    def locator(self, selector):
+        return UploadLocator(self, selector)
+
+    def messages(self):
+        if self.selected_at is None:
+            return self.before
+        ready = self.clock() >= self.selected_at + self.failure_after
+        if self.failure_on_read is not None:
+            ready = ready and self.read_count >= self.failure_on_read
+        return self.before + [(SUCCESS, True)] + (self.after if ready else [])
+
+    def close_dialog(self):
+        self.dialog_visible = False
+        self.calls.append(('dialog_closed',))
+        if self.change_on_close:
+            self.snapshot['rows'][0][1] = '99'
+
+    async def press(self, key):
+        await super().press(key)
+        assert key == 'Escape'
+        if self.esc_closes:
+            self.close_dialog()
+
+    async def wait_for_timeout(self, milliseconds):
+        await super().wait_for_timeout(milliseconds)
+        if (self.selected_at is not None and self.close_after is not None and
+                self.clock() - self.selected_at >= self.close_after and self.dialog_visible):
+            self.close_dialog()
+
+    async def evaluate(self, script, arg=None):
+        result = await super().evaluate(script, arg)
+        if 'sizechart-read-form' in script:
+            self.read_count += 1
+            if self.first_verified_at is None:
+                self.first_verified_at = self.clock()
+        return result
+
+
+@pytest.mark.parametrize('when', ['selected', 'accepted_pause', 'during_verify', 'closing_wait', 'after_final_verify'])
+def test_new_partial_recognition_failure_stops_with_platform_text(tmp_path, monkeypatch, when):
+    surgery_stub(monkeypatch)
+    page = UploadPage(after=[(PARTIAL, True)],
+                      failure_after={'accepted_pause': 0.5, 'closing_wait': 2}.get(when, 0),
+                      failure_on_read={'during_verify': 1, 'after_final_verify': 2}.get(when))
+    value = driver(page, tmp_path)
+    with pytest.raises(DriverError) as error:
+        run(value.add('size_chart', material()))
+    assert error.value.kind == 'template_rejected'
+    assert PARTIAL in str(error.value)
+    assert '这个类目的尺寸表要求的列，尺码表里可能缺了' in str(error.value)
+    assert value.expected_chart is None
+    assert ('click', '提交宝贝信息') not in page.calls
+
+
+@pytest.mark.parametrize('before,after', [([(PARTIAL, True)], []), ([], [(PARTIAL, False)])])
+def test_existing_or_hidden_partial_recognition_message_does_not_fail(tmp_path, monkeypatch, before, after):
+    surgery_stub(monkeypatch)
+    page = UploadPage(before=before, after=after)
+    value = driver(page, tmp_path)
+    run(value.add('size_chart', material()))
+    assert value.expected_chart is not None
+    assert page.read_count == 2
+
+
+def test_changed_partial_recognition_text_is_a_new_failure(tmp_path, monkeypatch):
+    surgery_stub(monkeypatch)
+    page = UploadPage(before=[('部分数据识别失败：上一次的旧原因', True)], after=[(PARTIAL, True)])
+    with pytest.raises(DriverError, match=PARTIAL):
+        run(driver(page, tmp_path).add('size_chart', material()))
+
+
+@pytest.mark.parametrize('stage', ['acceptance_deadline', 'verify_deadline', 'final_mismatch'])
+def test_new_platform_failure_takes_priority_over_timeout_or_mismatch(tmp_path, monkeypatch, stage):
+    surgery_stub(monkeypatch)
+    page = UploadPage(after=[(PARTIAL, True)],
+                      failure_after={'acceptance_deadline': 60, 'verify_deadline': 30.8}.get(stage, 0),
+                      failure_on_read=2 if stage == 'final_mismatch' else None,
+                      change_on_close=stage == 'final_mismatch')
+    page.accepted = stage != 'acceptance_deadline'
+    if stage == 'verify_deadline':
+        original = page.evaluate
+        async def changed(script, arg=None):
+            result = await original(script, arg)
+            if 'sizechart-read-form' in script:
+                result['rows'][0][1] = '99'
+            return result
+        page.evaluate = changed
+    with pytest.raises(DriverError, match=PARTIAL) as error:
+        run(driver(page, tmp_path).add('size_chart', material()))
+    assert error.value.kind == 'template_rejected'
+    assert ('click', '提交宝贝信息') not in page.calls
+
+
+def test_upload_dialog_self_closes_and_is_verified_again(tmp_path, monkeypatch):
+    surgery_stub(monkeypatch)
+    page = UploadPage()
+    run(driver(page, tmp_path).add('size_chart', material()))
+    assert ('key', 'Escape') not in page.calls
+    assert page.read_count == 2
+    first, second = [i for i, call in enumerate(page.calls) if call == ('read',)]
+    assert first < page.calls.index(('dialog_closed',)) < second
+    assert 6 <= page.clock() - page.selected_at < 6.5
+
+
+@pytest.mark.parametrize('esc_closes', [True, False])
+def test_upload_dialog_uses_escape_after_fifteen_seconds(tmp_path, monkeypatch, esc_closes):
+    surgery_stub(monkeypatch)
+    page = UploadPage(close_after=None, esc_closes=esc_closes)
+    value = driver(page, tmp_path)
+    if esc_closes:
+        run(value.add('size_chart', material()))
+        assert page.read_count == 2
+        assert not page.dialog_visible
+    else:
+        with pytest.raises(DriverError, match='仍未关闭') as error:
+            run(value.add('size_chart', material()))
+        assert error.value.kind == 'add_failed'
+        assert value.expected_chart is None
+        assert page.read_count == 1
+    assert page.clock() - page.first_verified_at == pytest.approx(15)
+    assert page.calls.count(('key', 'Escape')) == 1
+    assert ('wait', '.next-dialog', {'state': 'hidden', 'timeout': 5000}) in page.calls
+    assert ('click', '提交宝贝信息') not in page.calls
+
+
+@pytest.mark.parametrize('close_after', [6, None])
+def test_table_changed_after_dialog_closes_fails(tmp_path, monkeypatch, close_after):
+    surgery_stub(monkeypatch)
+    page = UploadPage(close_after=close_after, change_on_close=True)
+    value = driver(page, tmp_path)
+    with pytest.raises(DriverError, match='关闭后尺码表不一致') as error:
+        run(value.add('size_chart', material()))
+    assert error.value.kind == 'mismatch'
+    assert page.read_count == 2
+    assert value.expected_chart is None
+    assert ('click', '提交宝贝信息') not in page.calls
+
+
+@pytest.mark.parametrize('buttons,clicks,fails', [([False, True], 1, False), ([True, True], 0, True)])
+def test_upload_confirm_counts_only_visible_buttons(tmp_path, monkeypatch, buttons, clicks, fails):
+    surgery_stub(monkeypatch)
+    page = UploadPage(confirm_buttons=buttons)
+    value = driver(page, tmp_path)
+    if fails:
+        with pytest.raises(DriverError, match='多个确定按钮'):
+            run(value.add('size_chart', material()))
+    else:
+        run(value.add('size_chart', material()))
+        assert page.read_count == 2
+    assert page.calls.count(('click', '确定')) == clicks
+
+
+@pytest.mark.parametrize('failure,kind', [('partial', 'template_rejected'), ('dialog', 'add_failed')])
+def test_upload_deterministic_failure_does_not_retry_in_engine(tmp_path, monkeypatch, failure, kind):
+    from toolbox.engine import Engine
+    from toolbox.engine.plan import preset_plan
+    from toolbox.models import Task
+    from toolbox.state import StateStore
+
+    surgery_stub(monkeypatch)
+    page = UploadPage(after=[(PARTIAL, True)] if failure == 'partial' else [],
+                      close_after=None, esc_closes=False)
+    session = Session(page)
+    value = real.RealDriver(session, output_dir=tmp_path / 'uploads', clock=page.clock,
+                            random_uniform=lambda lo, hi: lo)
+    def precheck(task):
+        return {module: material() if module == 'size_chart' else Precheck(module, 'no_material')
+                for module in MODULE_ORDER}
+    plan = preset_plan('只传尺码表')
+    plan['run_mode'] = 'dry'
+    plan['retry']['max_attempts'] = 3
+    with StateStore(tmp_path / 'state.sqlite3') as store:
+        engine = Engine(value, store, prechecker=precheck,
+                        lock_path=tmp_path / 'lock', run_dir=tmp_path / 'runs')
+        result = run(engine.run_batch([Task(ITEM, tmp_path / 'materials')], plan))
+        assert result['items'][0]['status'] == 'failed'
+        assert store.get_module(ITEM, 'size_chart')['error_type'] == kind
+    assert session.calls.count('new_page') == 1
+    assert sum(call[0] == 'file' for call in page.calls) == 1
+    assert ('click', '提交宝贝信息') not in page.calls
 
 
 def prepared():

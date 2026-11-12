@@ -103,13 +103,19 @@ class ExcelExportTests(unittest.TestCase):
                         self.export(chart, entry)
         self.assertFalse((self.out / "regression.xls").exists())
 
-    def test_unsupported_sizes_never_produce_partial_or_empty_exports(self):
+    def test_sizes_missing_from_template_are_appended_not_dropped(self):
+        # 2026-11-12 用户确认：官方模板的尺码行可以自行添加。此前这里断言
+        # 「模板没有的尺码必须报错」；现在改为追加行，且一个尺码都不能丢。
+        from uploader.verification import chart_from_file
         for entry in ("legacy", "surgery"):
             for sizes in (["3XL"], ["均码"], ["S", "3XL"]):
                 with self.subTest(entry=entry, sizes=sizes):
-                    with self.assertRaisesRegex(ValueError, "3XL|均码"):
-                        self.export(Chart(["尺寸", "腰围"], [[size, "60"] for size in sizes]), entry)
-        self.assertFalse((self.out / "regression.xls").exists())
+                    chart = Chart(["尺寸", "腰围"], [[size, "60"] for size in sizes])
+                    path = self.export(chart, entry)
+                    back = chart_from_file(path)
+                    self.assertEqual(back.headers, ["尺寸", "腰围"])
+                    self.assertEqual([row[0] for row in back.rows], sizes)
+                    self.assertEqual([row[1] for row in back.rows], ["60"] * len(sizes))
 
     def test_disallowed_custom_field_is_rejected_instead_of_dropped(self):
         with self.assertRaisesRegex(ValueError, "袖长"):

@@ -9,7 +9,8 @@ from toolbox.state import StateStore
 from task_runner.executor_base import AttentionRequired
 from task_runner.executors import taobao_list_real as legacy
 
-from .test_real_images import ITEM, Page, Session, material, plan
+from .test_real_images import (ITEM, Page, Session, material, plan,
+                               mark_prepared, prepared_materials)
 
 
 class AttentionPage(Page):
@@ -110,11 +111,14 @@ async def test_existing_attention_exception_is_preserved_despite_later_guard_fai
         page.sources['images_11'] = []
     value = real.RealDriver(Session(page), output_dir=tmp_path, clock=lambda: page.now)
     value.page, value.item_id = page, ITEM
+    item = material(tmp_path, 'images_11')
+    mark_prepared(value, 'images_11', item)
     with pytest.raises(real.DriverError) as caught:
         if action == 'delete':
             await value.delete('images_11')
         else:
-            await value.add('images_11', material(tmp_path, 'images_11'))
+            await value.add('images_11', item)
     assert caught.value.kind == kind
-    assert str(caught.value) == message
+    assert str(caught.value).startswith(message + '；截图：')
+    assert caught.value.screenshot_path
 

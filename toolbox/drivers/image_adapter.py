@@ -2,6 +2,7 @@
 import os
 import re
 import shutil
+from types import FunctionType
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -16,6 +17,7 @@ setup_legacy_paths()
 from task_runner.executors.taobao_list_real import (
     RealPublisher, detail_too_tall, image_code, image_name,
 )
+from task_runner.executors import taobao_list_real as listing
 
 
 IMAGE_CARDS = {
@@ -27,6 +29,57 @@ IMAGE_MODULES = frozenset(tuple(IMAGE_CARDS) + ('detail',))
 # 上限只算主干（不含扩展名）：审核人 2026-11-12 澄清。13 位 ID 的详情图主干是 31 个字符。
 # 这个上限本身未经真实页面确认；不截断 ID 或指纹。
 MAX_IMAGE_NAME_LENGTH = 32
+
+
+def own_data_path(path):
+    """解析符号链接后再拒绝旧脚本目录；调用前不读取任何旧台账。"""
+    path = Path(path).expanduser().resolve()
+    scripts = Path(__file__).resolve().parents[2] / 'scripts'
+    if path == scripts or scripts in path.parents:
+        raise DriverError('invalid_material', '图片数据路径不能位于 scripts/，本工具不读写旧跑批台账')
+    return path
+
+
+@contextmanager
+def ledger_environment(path):
+    previous = os.environ.get('PREUPLOAD_LEDGER')
+    os.environ['PREUPLOAD_LEDGER'] = str(own_data_path(path))
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop('PREUPLOAD_LEDGER', None)
+        else:
+            os.environ['PREUPLOAD_LEDGER'] = previous
+
+
+def pick_only_method(method):
+    """保留原函数代码和计时，仅隔离其查库结果策略，禁止缺名后现场上传。"""
+    wrapped = method.__func__
+    original = getattr(wrapped, '__wrapped__', wrapped)
+    namespace = dict(original.__globals__)
+    original_find = namespace['find_preuploaded_in_selector']
+    original_all_preuploaded = namespace['all_preuploaded']
+
+    def require_preuploaded(*args, **kwargs):
+        if not original_all_preuploaded(*args, **kwargs):
+            raise DriverError('deterministic', '预传台账已变动或缺少成功记录，停止点取，不提交')
+        return True
+
+    async def require_present(*args, **kwargs):
+        missing = await original_find(*args, **kwargs)
+        if missing:
+            raise DriverError('deterministic', '已预传但选择器搜不到图片，停止点取，不提交：' + '、'.join(missing))
+        return missing
+
+    namespace['find_preuploaded_in_selector'] = require_present
+    namespace['all_preuploaded'] = require_preuploaded
+    function = FunctionType(original.__code__, namespace, original.__name__,
+                            original.__defaults__, original.__closure__)
+    function.__kwdefaults__ = original.__kwdefaults__
+    if getattr(wrapped, '_timed', False):
+        function = listing._timed(original.__name__, function)
+    return function.__get__(method.__self__, type(method.__self__))
 
 
 def image_file_key(url):
@@ -86,7 +139,7 @@ class ImagePublisherAdapter(RealPublisher):
     继承的方法（含原分步计时包装）始终来自 taobao_list_real.py。
     """
 
-    def __init__(self, page, item_id, module, material=None, output_dir=None, log=None):
+    def __init__(self, page, item_id, module, material=None, output_dir=None, log=None, ledger_path=None):
         validate_item_id(item_id, min_item_id_digits=1)
         if module not in IMAGE_MODULES:
             raise DriverError('not_implemented', str(module) + ' 尚未接入图片适配层')
@@ -96,36 +149,42 @@ class ImagePublisherAdapter(RealPublisher):
         self.names = validate_image_names(item_id, module, material) if material is not None else []
         self.info = _image_info(item_id, material) if material is not None else {'product_id': item_id}
         root = Path(output_dir) if output_dir is not None else data_dir() / 'image-uploads'
-        root = root.resolve()
-        legacy_scripts = Path(__file__).resolve().parents[2] / 'scripts'
-        if root == legacy_scripts or legacy_scripts in root.parents:
-            raise DriverError('invalid_material', '图片输出目录不能位于 scripts/，本工具不读写旧跑批台账')
+        root = own_data_path(root)
         self.out = root / item_id / module / uuid4().hex
         self.folder = self.out / 'input'
-        self.ledger_path = self.out / 'preupload_ledger.jsonl'
+        self.ledger_path = own_data_path(ledger_path if ledger_path is not None else root / 'preupload_ledger.jsonl')
         self._log = log or (lambda message: None)
         self.notes = []
         self.timings = []
         self._tdepth = 0
 
+    async def shot(self, name):
+        """仍用原截图动作；留证失败不能覆盖原详情裁剪/长图等错误。"""
+        try:
+            return await super().shot(name)
+        except Exception as exc:
+            try:
+                self._log('图片截图失败（不覆盖原错误）：' + str(exc))
+            except Exception:
+                pass
+
     @contextmanager
     def isolated_ledger(self):
-        """原函数调用期间隔离环境变量；不创建台账，不读写 scripts 台账。"""
-        if self.ledger_path.exists():
-            raise DriverError('invalid_material', '本次图片专属台账路径意外已存在，不能据此跳过上传')
-        previous = os.environ.get('PREUPLOAD_LEDGER')
-        os.environ['PREUPLOAD_LEDGER'] = str(self.ledger_path)
-        try:
+        """原点取方法读取本工具的持久预传台账；退出时恢复环境变量。"""
+        with ledger_environment(self.ledger_path):
             yield
-        finally:
-            if previous is None:
-                os.environ.pop('PREUPLOAD_LEDGER', None)
-            else:
-                os.environ['PREUPLOAD_LEDGER'] = previous
 
     async def upload(self):
         if not self.files:
             raise DriverError('invalid_material', '没有可上传的图片素材')
+        from .preupload_adapter import load_preupload_module
+        preupload = load_preupload_module(self.ledger_path, self.out / 'preupload-staging')
+        done = preupload.load_ledger()
+        for name, source in zip(self.names, self.files):
+            if name not in done:
+                raise DriverError('deterministic', '图片尚未预传成功，不能进入点取：' + name)
+            if done[name].get('md5') != preupload.md5_of(source):
+                raise DriverError('deterministic', '图片内容与预传台账 md5 不一致：' + name)
         self.out.mkdir(parents=True, exist_ok=True)
         if self.module == 'detail':
             # 原函数只 glob *.jpg 并按字典序排列；复制已过滤的素材为固定宽度编号，
@@ -136,6 +195,6 @@ class ImagePublisherAdapter(RealPublisher):
                 shutil.copyfile(source, folder / '{:03d}.jpg'.format(index))
         with self.isolated_ledger():
             if self.module == 'detail':
-                return await self.fill_detail()
+                return await pick_only_method(self.fill_detail)()
             label, kind = IMAGE_CARDS[self.module]
-            return await self._upload_card_images(label, self.files, kind)
+            return await pick_only_method(self._upload_card_images)(label, self.files, kind)

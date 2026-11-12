@@ -2,6 +2,7 @@
 import asyncio
 import os
 import re
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -164,6 +165,10 @@ class Selector:
         return Locator(self.page, selector, has_text)
 
     async def evaluate(self, script, arg=None):
+        if script == legacy.SELECTOR_TITLES_JS:
+            return list(self.page.library)
+        if 'J_MIDDLEWARE_FRAME_WIDGET' in script:
+            return False
         if 'open:true' in script or 'open: true' in script:
             return {'open': True, 'ok': True}
         if 'const names = p.names' in script:
@@ -184,9 +189,10 @@ class Selector:
 class Page:
     def __init__(self):
         self.filled, self.detail, self.uploads, self.selected = [], [], [], []
+        self.library = []
         self.frames = [Selector(self)]
         self.mouse = SimpleNamespace(move=self.mouse_action, click=self.mouse_action)
-        self.keyboard = SimpleNamespace(press=self.mouse_action)
+        self.keyboard = SimpleNamespace(press=self.mouse_action, type=self.mouse_action)
 
     async def mouse_action(self, *args, **kwargs):
         pass
@@ -240,12 +246,23 @@ def test_adapter_inherits_original_methods_without_running_legacy_constructor(tm
     assert adapter.timings == []
 
 
+def record_preuploaded(adapter):
+    from toolbox.drivers.preupload_adapter import load_preupload_module
+    preupload = load_preupload_module(adapter.ledger_path, adapter.out / 'preupload')
+    adapter.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    for name, source in zip(adapter.names, adapter.files):
+        preupload.append_ledger({'type': 'file', 'status': 'ok', 'name': name,
+                                 'md5': preupload.md5_of(source), 'url': REAL_URL, 'via': 'response'})
+    adapter.page.library = adapter.names
+
+
 @pytest.mark.parametrize('module', list(IMAGE_CARDS))
 def test_original_card_read_delete_upload_with_isolated_ledger(tmp_path, monkeypatch, virtual_sleep, module):
     mat = material(tmp_path, module)
     page = Page()
     page.filled = [REAL_URL]
     adapter = ImagePublisherAdapter(page, ITEM, module, mat, tmp_path / 'data')
+    record_preuploaded(adapter)
     label, kind = IMAGE_CARDS[module]
     ledger_reads = []
     original_read = legacy.preuploaded_names
@@ -253,7 +270,7 @@ def test_original_card_read_delete_upload_with_isolated_ledger(tmp_path, monkeyp
         target = path or legacy.preupload_ledger_path()
         ledger_reads.append(target)
         assert target == adapter.ledger_path
-        assert not target.exists()
+        assert target.exists()
         return original_read(path)
     monkeypatch.setattr(legacy, 'preuploaded_names', read_only_own_ledger)
     monkeypatch.setenv('PREUPLOAD_LEDGER', '/forbidden/scripts/preupload_ledger.jsonl')
@@ -267,9 +284,8 @@ def test_original_card_read_delete_upload_with_isolated_ledger(tmp_path, monkeyp
 
     assert ledger_reads == [adapter.ledger_path]
     assert os.environ['PREUPLOAD_LEDGER'] == '/forbidden/scripts/preupload_ledger.jsonl'
-    assert not adapter.ledger_path.exists()
-    assert [path.name for path in page.uploads] == adapter.names
-    assert [path.read_bytes() for path in page.uploads] == [path.read_bytes() for path in mat.files]
+    assert adapter.ledger_path.exists()
+    assert page.uploads == []  # 原函数已预传分支只点取，不打开本地上传。
     assert virtual_sleep[:4] == [0.4, 1.0, 1.0, 1.0]
     assert any(record['step'] == '_upload_card_images' and record['ok'] for record in adapter.timings)
 
@@ -281,6 +297,7 @@ def test_original_detail_receives_only_accepted_files_in_precheck_order(tmp_path
     mat.fingerprint = fingerprint_files(mat.files)
     page = Page()
     adapter = ImagePublisherAdapter(page, '1234567890', 'detail', mat, tmp_path / 'data')
+    record_preuploaded(adapter)
     ledger_reads = []
     original_read = legacy.preuploaded_names
     def read_only_own_ledger(path=None):
@@ -291,12 +308,12 @@ def test_original_detail_receives_only_accepted_files_in_precheck_order(tmp_path
     result = asyncio.run(adapter.upload())
     assert result == {'uploaded': 3, 'picked': 3, 'module_imgs': 3}
     assert ledger_reads == [adapter.ledger_path]
-    assert [path.name for path in page.uploads] == adapter.names
-    assert [path.read_bytes() for path in page.uploads] == [path.read_bytes() for path in mat.files]
+    assert page.uploads == []
+    assert [path.read_bytes() for path in sorted((adapter.folder / '详情图').iterdir())] == [path.read_bytes() for path in mat.files]
     assert [path.name for path in sorted((adapter.folder / '详情图').iterdir())] == ['001.jpg', '002.jpg', '003.jpg']
     assert adapter.timings[-1]['step'] == 'fill_detail'
     assert adapter.timings[-1]['ok']
-    assert not adapter.ledger_path.exists()
+    assert adapter.ledger_path.exists()
 
 
 def test_ledger_environment_restored_after_failure_and_without_previous_value(tmp_path, monkeypatch):
@@ -315,12 +332,47 @@ def test_adapter_rejects_output_inside_old_scripts_without_reading_or_writing():
         ImagePublisherAdapter(Page(), ITEM, 'images_34', output_dir=root / 'scripts' / 'new-ledger')
 
 
-def test_unexpected_record_at_isolated_path_cannot_skip_upload(tmp_path, monkeypatch):
-    adapter = ImagePublisherAdapter(Page(), ITEM, 'images_34', output_dir=tmp_path)
-    adapter.out.mkdir(parents=True)
-    adapter.ledger_path.write_text('not read', encoding='utf-8')
+def test_missing_or_conflicting_record_cannot_enter_selector(tmp_path, monkeypatch):
+    adapter = ImagePublisherAdapter(Page(), ITEM, 'images_34', material(tmp_path), output_dir=tmp_path / 'data')
     monkeypatch.setenv('PREUPLOAD_LEDGER', 'previous')
-    with pytest.raises(DriverError, match='意外已存在'):
-        with adapter.isolated_ledger():
-            pytest.fail('must not invoke legacy reader')
+    with pytest.raises(DriverError, match='尚未预传成功'):
+        asyncio.run(adapter.upload())
+    record_preuploaded(adapter)
+    rows = [json.loads(row) for row in adapter.ledger_path.read_text().splitlines()]
+    rows[0]['md5'] = 'wrong'
+    adapter.ledger_path.write_text('\n'.join(json.dumps(row) for row in rows))
+    with pytest.raises(DriverError, match='md5 不一致'):
+        asyncio.run(adapter.upload())
     assert os.environ['PREUPLOAD_LEDGER'] == 'previous'
+
+
+@pytest.mark.parametrize('module', ['images_34', 'detail'])
+def test_selector_missing_names_never_falls_back_to_local_upload(tmp_path, virtual_sleep, module):
+    adapter = ImagePublisherAdapter(Page(), ITEM, module, material(tmp_path, module), output_dir=tmp_path / 'data')
+    record_preuploaded(adapter)
+    adapter.page.library = []
+    original_find = legacy.find_preuploaded_in_selector
+    with pytest.raises(DriverError, match='选择器搜不到图片') as caught:
+        asyncio.run(adapter.upload())
+    assert caught.value.kind == 'deterministic'
+    assert adapter.page.uploads == []
+    assert legacy.find_preuploaded_in_selector is original_find
+
+
+@pytest.mark.parametrize('dialog,reason', [(legacy.LONG_SPLIT_JS, '长图分割'), (legacy.IMG_CROP_JS, '图片裁剪')])
+def test_original_detail_error_survives_screenshot_and_log_failure(tmp_path, virtual_sleep, dialog, reason):
+    class FailedShotPage(Page):
+        async def evaluate(self, script, arg=None):
+            if script == dialog:
+                return 'fixture dialog'
+            return await super().evaluate(script, arg)
+        async def screenshot(self, **kwargs):
+            raise OSError('screenshot failed')
+    def log(message):
+        if '图片截图失败' in message:
+            raise RuntimeError('callback failed')
+    adapter = ImagePublisherAdapter(FailedShotPage(), ITEM, 'detail', material(tmp_path, 'detail'),
+                                    output_dir=tmp_path / 'data', log=log)
+    record_preuploaded(adapter)
+    with pytest.raises(RuntimeError, match=reason):
+        asyncio.run(adapter.upload())

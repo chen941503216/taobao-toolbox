@@ -94,6 +94,13 @@ class FakeDriver:
         """假驱动没有额外素材限制，也不产生页面调用。"""
         pass
 
+    def preparation_uses_page(self, materials):
+        return False
+
+    async def prepare_materials(self, task, materials):
+        """假驱动无需预传；不记录调用，也不创建编辑副本。"""
+        pass
+
     async def open(self, item_id):
         if self.working is not None:
             raise DriverError("deterministic", "上一张编辑页尚未关闭")

@@ -138,6 +138,10 @@ class Page:
         self.closed = True
         self.calls.append(('close',))
 
+    async def screenshot(self, *, path):
+        Path(path).write_bytes(b'fake screenshot')
+        self.calls.append(('screenshot', path))
+
 
 class Session:
     def __init__(self, page):
@@ -156,6 +160,24 @@ def virtual_legacy_sleep(monkeypatch):
     async def sleep(seconds):
         pass
     monkeypatch.setattr(legacy, '_sleep', sleep)
+
+
+def mark_prepared(value, module, item):
+    """本文件只测换图事务；实际预传前置步骤另由 test_real_preupload 覆盖。"""
+    value._preuploaded_keys[module] = [None] * len(item.files)
+    value._prepared_image_fingerprints[module] = item.fingerprint
+
+
+@pytest.fixture(autouse=True)
+def prepared_materials(monkeypatch):
+    async def prepare(value, task, materials):
+        value.item_id = task.item_id
+        value._preuploaded_keys = {}
+        value._prepared_image_fingerprints = {}
+        for module, item in materials.items():
+            if module in IMAGE_MODULES:
+                mark_prepared(value, module, item)
+    monkeypatch.setattr(real.RealDriver, 'prepare_materials', prepare)
 
 
 def material(tmp_path, module, image_format='JPEG', count=1):
@@ -204,6 +226,7 @@ async def test_actions_identity_order_and_same_key_note(tmp_path, monkeypatch, m
     baseline = await value.read_current(module)
     assert baseline == dict(count=1, sources=[OLD], file_keys=['O1CN01old_!!3066501817.jpg'],
                             **({'replacement': '由填写步骤先清空'} if module == 'detail' else {}))
+    mark_prepared(value, module, item)
     await value.delete(module)
     if module == 'detail':
         assert value.page.sources[module] == [OLD]
@@ -218,7 +241,10 @@ async def test_actions_identity_order_and_same_key_note(tmp_path, monkeypatch, m
     await value.open(ITEM)
     assert await value.readback(module, item)
     value.page.sources[module] = [NEW]
-    assert not await value.readback(module, item)
+    with pytest.raises(DriverError) as error:
+        await value.readback(module, item)
+    assert error.value.kind == 'mismatch'
+    assert Path(error.value.screenshot_path).is_file()
     assert not any(call == ('click', '提交宝贝信息') for call in value.page.calls)
 
 
@@ -264,6 +290,7 @@ async def test_delete_must_return_empty_and_read_empty(tmp_path, monkeypatch, mo
 async def test_add_and_verify_failures(tmp_path, monkeypatch, module, fault):
     value = driver(tmp_path)
     item = material(tmp_path, module, count=2)
+    mark_prepared(value, module, item)
     await value.read_current(module)
     await value.delete(module)
     uploads(monkeypatch, sources=[NEW] if fault == 'count' else
@@ -276,7 +303,9 @@ async def test_add_and_verify_failures(tmp_path, monkeypatch, module, fault):
     else:
         await value.add(module, item)
         value.page.sources[module].reverse()
-        assert not await value.verify(module, item)
+        with pytest.raises(DriverError) as error:
+            await value.verify(module, item)
+        assert error.value.kind == 'mismatch'
 
 
 @pytest.mark.asyncio
@@ -284,8 +313,10 @@ async def test_add_and_verify_failures(tmp_path, monkeypatch, module, fault):
 async def test_detail_skip_is_deterministic_failure(tmp_path, monkeypatch, returned):
     value = driver(tmp_path)
     uploads(monkeypatch, returned=returned)
+    item = material(tmp_path, 'detail')
+    mark_prepared(value, 'detail', item)
     with pytest.raises(DriverError) as error:
-        await value.add('detail', material(tmp_path, 'detail'))
+        await value.add('detail', item)
     assert error.value.kind == 'add_failed'
 
 
@@ -341,10 +372,11 @@ async def test_images_only_submit_watch_order_and_results(tmp_path, outcome):
     await value.submit()
     assert value.page.calls.index(('watch',)) < value.page.calls.index(('scroll', '提交宝贝信息'))
     assert value.page.calls.index(('scroll', '提交宝贝信息')) < value.page.calls.index(('click', '提交宝贝信息'))
-    if outcome == 'mandatory':
+    if outcome in ('mandatory', 'failed'):
         with pytest.raises(DriverError) as error:
             await value.confirm_saved()
-        assert error.value.kind == 'mandatory_fields'
+        assert error.value.kind == ('mandatory_fields' if outcome == 'mandatory' else 'save_failed')
+        assert Path(error.value.screenshot_path).is_file()
     else:
         assert await value.confirm_saved() == outcome
     with pytest.raises(DriverError) as error:

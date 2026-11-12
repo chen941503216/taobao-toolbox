@@ -7,11 +7,12 @@ import functools
 import random
 import time
 from pathlib import Path
+from uuid import uuid4
 
 from toolbox.compat import sanitize, setup_legacy_paths
 from toolbox.core.paths import data_dir, size_chart_template_path
 from toolbox.core.validation import validate_item_id
-from toolbox.engine.driver import DriverError
+from toolbox.engine.driver import ATTENTION_KINDS, DriverError
 from toolbox.models import MODULE_ORDER
 
 setup_legacy_paths()
@@ -27,7 +28,8 @@ from task_runner.executors.taobao_list_real import (
 )
 from .size_chart_verification import pending_result, confirm_saved, verify_filled, read_save_proof
 from .image_adapter import (IMAGE_CARDS, IMAGE_MODULES, ImagePublisherAdapter,
-                            image_file_key, validate_image_names)
+                            image_file_key, own_data_path, validate_image_names)
+from .preupload_adapter import ImagePreuploader
 
 
 def map_error(exc):
@@ -55,11 +57,19 @@ def operation(fn):
     @functools.wraps(fn)
     async def wrapped(*args, **kwargs):
         try:
-            return await fn(*args, **kwargs)
+            result = await fn(*args, **kwargs)
+            if fn.__name__ == 'confirm_saved' and result == 'failed' and args[0].expected_image_keys:
+                raise DriverError('save_failed', '平台明确提示保存失败；本次不再提交')
+            return result
         except Exception as exc:
-            if isinstance(exc, DriverError):
+            driver = args[0]
+            module = args[1] if len(args) > 1 and args[1] in IMAGE_MODULES else None
+            error = map_error(exc)
+            if module or driver._preuploaded_keys or driver.expected_image_keys:
+                error = await driver._image_failure(error, fn.__name__, module=module)
+            if error is exc:
                 raise
-            raise map_error(exc) from exc
+            raise error from exc
     return wrapped
 
 
@@ -106,6 +116,106 @@ class RealDriver:
         self.expected_image_keys = {}
         self._image_fingerprints = {}
         self._old_image_keys = {}
+        self.preupload_ledger_path = self.output_dir / 'preupload_ledger.jsonl'
+        self.run_directory = self.output_dir / 'runs' / uuid4().hex
+        self._preuploaded_keys = {}
+        self._prepared_image_fingerprints = {}
+        self._preupload_page = None
+
+    def set_run_directory(self, path):
+        """由引擎指定本次运行目录；台账跨运行保留，截图和暂存按运行隔离。"""
+        self.run_directory = own_data_path(path)
+
+    def preparation_uses_page(self, materials):
+        return any(module in IMAGE_MODULES for module in materials)
+
+    async def _image_failure(self, error, action, module=None, page=None):
+        """先保留原错误，再尽力截图；截图失败绝不覆盖人工介入或原失败。"""
+        error = map_error(error)
+        if error.screenshot_path:
+            return error
+        page = page if page is not None else self.page
+        if page is None:
+            return error
+        target = self.run_directory / 'shots' / self.item_id / '{}-{}-{}.png'.format(
+            module or 'images', action, uuid4().hex)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            await page.screenshot(path=str(target))
+        except Exception:
+            # 原因/错误类型原样保留；此备注仅用于说明缺少截图，不冒充留证成功。
+            try:
+                self._say('图片失败截图未能保存；原错误：' + str(error))
+            except Exception:
+                pass
+        else:
+            error.screenshot_path = str(target)
+            error.args = (str(error) + '；截图：' + str(target),)
+        if error.module is None:
+            error.module = module
+        return error
+
+    async def _guard_image_page(self, page):
+        await guard_page(page)
+        if await risk_widget_visible(page):
+            raise DriverError('captcha', '页面或 iframe 出现验证码/风控元素：请人工处理后继续')
+
+    async def prepare_materials(self, task, materials):
+        """删图前在同一会话的新标签页预传；原预传代码执行所有素材中心动作。"""
+        images = {module: material for module, material in materials.items() if module in IMAGE_MODULES}
+        if not images:
+            self._preuploaded_keys = {}
+            self._prepared_image_fingerprints = {}
+            self.expected_image_keys = {}
+            self._image_fingerprints = {}
+            return
+        await self.validate_materials(task, images)
+        if self.page is not None or self._preupload_page is not None:
+            raise DriverError('attention', '上一张操作页尚未关闭，停止预传')
+        self.item_id = task.item_id
+        self._submitted = False
+        self.expected_image_keys = {}
+        self._image_fingerprints = {}
+        self._preuploaded_keys = {}
+        self._prepared_image_fingerprints = {}
+        # 构造适配器先验证独立路径，不能因环境变量或默认参数读写 scripts 台账。
+        uploader = ImagePreuploader(self.preupload_ledger_path,
+                                   self.run_directory / 'preupload-staging' / uuid4().hex,
+                                   log=self._say)
+        failure = None
+        try:
+            self._preupload_page = await self.session.new_page()
+            await self.session.ensure_login(self._preupload_page)
+            await self._guard_image_page(self._preupload_page)
+            keys = await uploader.prepare(self._preupload_page, task.item_id, images)
+            await self._guard_image_page(self._preupload_page)
+            self._preuploaded_keys = keys
+            self._prepared_image_fingerprints = {m: value.fingerprint for m, value in images.items()}
+        except Exception as exc:
+            failure = await self._image_failure(exc, 'prepare_materials',
+                                                module=getattr(exc, 'module', None), page=self._preupload_page)
+        finally:
+            if self._preupload_page is not None:
+                try:
+                    await self._preupload_page.close()
+                except Exception as exc:
+                    if failure is None:
+                        failure = await self._image_failure(
+                            DriverError('attention', '预传标签页关闭失败，请人工确认后继续：' + str(exc)),
+                            'close_preupload', page=self._preupload_page)
+                    else:
+                        # 双重失败仍须停批，不能把未关闭的平台页留到下一链接才发现。
+                        # 已识别的验证码/登录失效优先保留其种类，原失败原因和截图均保留。
+                        failure = DriverError(
+                            failure.kind if failure.kind in ATTENTION_KINDS else 'attention',
+                            str(failure) + '；预传标签页关闭失败，请人工确认后继续：' + str(exc),
+                            failure.screenshot_path, module=failure.module)
+                else:
+                    self._preupload_page = None
+        if failure is not None:
+            self._preuploaded_keys = {}
+            self._prepared_image_fingerprints = {}
+            raise failure
 
     async def validate_materials(self, task, materials):
         """仅本地检查：真实图片入口目前只允许 JPEG，先于任何开页或删除。"""
@@ -187,6 +297,9 @@ class RealDriver:
         if item_id != self.item_id or not self._submitted:
             self.expected_image_keys = {}
             self._image_fingerprints = {}
+        if item_id != self.item_id:
+            self._preuploaded_keys = {}
+            self._prepared_image_fingerprints = {}
         self._old_image_keys = {}
         self.item_id = item_id
         self.shop_name = ''
@@ -215,7 +328,10 @@ class RealDriver:
                 raise DriverError('account_mismatch',
                                   '账号不对：预期店铺「{}」，当前登录店铺「{}」，停止整批'.format(
                                       expected_shop_name, self.shop_name or '未读取到'))
-        except BaseException:
+        except BaseException as exc:
+            error = exc
+            if isinstance(exc, Exception) and self._preuploaded_keys:
+                error = await self._image_failure(exc, 'open')
             if self.page is not None:
                 # 来源：taobao_flow.upload 的演练关闭；默认不触发 beforeunload、不保存。
                 try:
@@ -224,7 +340,9 @@ class RealDriver:
                     pass  # 保留原人工介入原因；引擎 finally 仍可重试关闭。
                 else:
                     self.page = None
-            raise
+            if error is exc:
+                raise
+            raise error from exc
 
     @operation
     async def check_page(self):
@@ -283,6 +401,9 @@ class RealDriver:
         if module in IMAGE_MODULES:
             snapshot = await self._image_snapshot(module, strict=False)
             self._old_image_keys[module] = list(snapshot['file_keys'])
+            if module in self._preuploaded_keys:
+                snapshot['preuploaded_file_keys'] = list(self._preuploaded_keys[module])
+                snapshot['verification_note'] = self._image_verification_note(module)
             if module == 'detail':
                 snapshot['replacement'] = '由填写步骤先清空'
             return snapshot
@@ -315,7 +436,17 @@ class RealDriver:
 
     def _image_adapter(self, module, material=None):
         return ImagePublisherAdapter(self.page, self.item_id, module, material,
-                                     self.output_dir / 'images', log=self._say)
+                                     self.run_directory / 'images', log=self._say,
+                                     ledger_path=self.preupload_ledger_path)
+
+    def _image_verification_note(self, module):
+        expected = self._preuploaded_keys.get(module, [])
+        missing = sum(key is None for key in expected)
+        if not missing:
+            return '每张图均按上传响应文件键核对'
+        if missing == len(expected):
+            return '本次核对较弱：所有图片均无上传响应文件键（如查库补记），以添加后读到的键为准，未完成上传身份核对'
+        return '本次核对较弱：{} 张图无上传响应文件键（如查库补记），仅这些槽以添加后读到的键为准；其余槽仍逐个核对上传响应'.format(missing)
 
     async def _image_call(self, action):
         # 旧图片方法并非所有失败分支都检查人工介入；不能把验证码/失效
@@ -359,6 +490,10 @@ class RealDriver:
         # 直接调用驱动时也不能绕过本地限制；引擎已在开页前做过同样检查。
         from toolbox.models import Task
         await self.validate_materials(Task(self.item_id, self.output_dir), {module: material})
+        expected = self._preuploaded_keys.get(module)
+        if (expected is None or len(expected) != len(material.files)
+                or self._prepared_image_fingerprints.get(module) != material.fingerprint):
+            raise DriverError('deterministic', '本链接图片尚未完成预传，或素材已变化；停止添加')
         self._target()
         await self._guard()
         if module in IMAGE_CARDS and (await self._image_snapshot(module, strict=False))['count']:
@@ -372,8 +507,15 @@ class RealDriver:
         snapshot = await self._image_snapshot(module)
         if snapshot['count'] != len(material.files):
             raise DriverError('add_failed', '添加后图片张数不符：{}/{}'.format(snapshot['count'], len(material.files)))
-        self.expected_image_keys[module] = list(snapshot['file_keys'])
+        if any(key is not None and key != actual for key, actual in zip(expected, snapshot['file_keys'])):
+            raise DriverError('mismatch', module + ' 添加后文件键与预传上传响应不一致（含槽位顺序），不提交')
+        # 只对缺少上传地址的槽退回添加后读值；不能丢掉其他槽已有的响应证据。
+        self.expected_image_keys[module] = [key if key is not None else actual
+                                            for key, actual in zip(expected, snapshot['file_keys'])]
         self._image_fingerprints[module] = material.fingerprint
+        note = module + '：' + self._image_verification_note(module)
+        self.notes.append(note)
+        self._say(note)
         if self._old_image_keys.get(module) == snapshot['file_keys']:
             self.notes.append(module + '：新旧文件键完全相同，素材和页面原有的是同一批图')
             self._say(self.notes[-1])
@@ -382,10 +524,12 @@ class RealDriver:
     async def _verify_images(self, module, material):
         snapshot = await self._image_snapshot(module)
         expected = self.expected_image_keys.get(module)
-        return bool(expected and material.module == module and material.status == 'ready'
-                    and self._image_fingerprints.get(module) == material.fingerprint
-                    and snapshot['count'] == len(material.files)
-                    and snapshot['file_keys'] == expected)
+        if not (expected and material.module == module and material.status == 'ready'
+                and self._image_fingerprints.get(module) == material.fingerprint
+                and snapshot['count'] == len(material.files)
+                and snapshot['file_keys'] == expected):
+            raise DriverError('mismatch', module + ' 文件键、数量、顺序或素材指纹与应有内容不一致')
+        return True
 
     async def _enable_range_mode(self, chart):
         # 来源：sizechart-tool/uploader/taobao_flow.py::_enable_range_mode；脚本原样搬运。
@@ -633,6 +777,9 @@ class RealDriver:
 
     @operation
     async def close(self):
+        if self._preupload_page is not None:
+            await self._preupload_page.close()
+            self._preupload_page = None
         if self.page is not None:
             # 来源：taobao_flow.upload 演练关闭；只关闭本驱动新建的标签页，不保存。
             await self.page.close()

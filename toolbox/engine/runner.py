@@ -316,6 +316,9 @@ class Engine:
             consecutive = 0
             pacing = plan["pacing"]
             try:
+                set_run_directory = getattr(self.driver, "set_run_directory", None)
+                if set_run_directory is not None:
+                    set_run_directory(self.run_dir / run_id)
                 for task, checks in prepared:
                     await self._safe_point(run_id)
                     # 保留本次报告快照，但不占每日尝试名额、不开页。
@@ -485,6 +488,16 @@ class Engine:
                     self._pacing_due = False
                     if seconds <= 0:
                         break
+                current, action = None, "prepare_materials"
+                materials = {module: fresh[module] for module in ready}
+                if self.driver.preparation_uses_page(materials) and not record.get("counted"):
+                    # 预传即访问平台，失败也占一个链接额度；编辑页尚未打开。
+                    self.store.record_item(run_id, task.item_id, "running", counted=True,
+                                           opened_at=self.clock().isoformat())
+                    record["counted"] = True
+                await self.driver.prepare_materials(task, materials)
+                await self._safe_point(run_id)
+                action = "open"
                 await self.driver.open(task.item_id)
                 if not record.get("counted"):
                     self.store.record_item(run_id, task.item_id, "running", counted=True, opened_at=self.clock().isoformat())
@@ -577,7 +590,11 @@ class Engine:
                 attention = error.kind in ATTENTION_KINDS or error.kind == "mandatory_fields"
                 if error.kind in ("captcha", "slider"):
                     self._verification_count += 1
-                targets = [current] if current else []
+                if action == "prepare_materials":
+                    targets = [error.module] if error.module in ready else list(ready)
+                    current = error.module if error.module in ready else None
+                else:
+                    targets = [current] if current else []
                 for module in targets:
                     module_status = ("pending" if error.kind in ATTENTION_KINDS and not submitted
                                      else "attention" if attention else "failed")
@@ -611,6 +628,7 @@ class Engine:
     async def _commit_and_readback(self, task, run_id, checks, prepared, attempt):
         """不可暂停区：不检查 stop/pause，不调用补填，不重试提交。"""
         saved = "unknown"
+        save_error = None
         try:
             await self.driver.submit()
             saved = await self.driver.confirm_saved()
@@ -628,12 +646,15 @@ class Engine:
                                          stop_batch=error.kind in ATTENTION_KINDS)
             if error.kind == "save_failed":
                 saved = "failed"
+                save_error = error
             else:
                 await self._emit("save_unknown", run_id, item_id=task.item_id, action="submit", result="unknown", message=str(error))
         if saved == "failed":
+            evidence = ({"screenshot_path": save_error.screenshot_path, "platform_text": str(save_error)}
+                        if save_error is not None else {})
             for module in prepared:
-                await self._result(task, module, "failed", run_id, reason="平台明确提示保存失败；本次不再提交", error_type="save_failed", action="confirm_saved", attempt=attempt)
-            return self._finish_item(task, run_id, "failed", "平台明确提示保存失败；本次不再提交", attempt, submission_resolved=True)
+                await self._result(task, module, "failed", run_id, reason="平台明确提示保存失败；本次不再提交", error_type="save_failed", action="confirm_saved", attempt=attempt, **evidence)
+            return self._finish_item(task, run_id, "failed", "平台明确提示保存失败；本次不再提交", attempt, submission_resolved=True, **evidence)
         # 即使平台提示成功，也重新打开，从已保存内容回读；旧提示没有完成效力。
         if not await self._close(run_id, task):
             for module in prepared:

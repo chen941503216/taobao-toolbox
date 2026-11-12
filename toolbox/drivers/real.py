@@ -351,12 +351,13 @@ class RealDriver:
             raise error from exc
 
     @operation
-    async def check_page(self):
+    async def check_page(self, *, readonly=False):
+        """自检只做原有守卫和目标核对；正式处理仍按原路径清理引导浮层。"""
         if self.page is None:
             raise DriverError('add_failed', '没有打开编辑页')
         await self._guard()
         self._target()
-        if not self._guides_cleared:
+        if not readonly and not self._guides_cleared:
             await self._dismiss_overlays()
             self._guides_cleared = True
 

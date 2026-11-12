@@ -37,6 +37,8 @@ EVENT_LABELS = {
     "confirmation": "等待逐品确认", "confirmation_closed": "逐品确认已结束",
     "callback_error": "界面通知未送达", "resolve": "已登记核查结论",
     "reset": "已重置为待办", "remove_task": "已移出任务列表",
+    "selfcheck_confirmation": "等待确认自检", "browser_status": "浏览器状态",
+    "shop_confirmed": "已确认店铺",
 }
 ACTION_LABELS = {
     "precheck": "检查素材", "open": "打开编辑页", "check_page": "检查页面",
@@ -409,7 +411,7 @@ def form_to_plan(form, auto_confirmed=False, for_run=False):
                        "daily_limit": number("daily_limit", "每日上限", True),
                        "stop_after_consecutive_failures": number("stop_after_consecutive_failures", "连续失败停批阈值", True)}}
     if for_run and plan["run_mode"] == "auto" and auto_confirmed is not True:
-        errors.append("自动运行前请勾选“我确认自动提交本次模拟更换”")
+        errors.append("自动运行前请勾选“我确认使用自动模式”")
     if errors:
         raise PlanError(errors)
     return checked_plan(plan)
@@ -536,19 +538,28 @@ def _current_count(summary, module):
 
 
 def confirmation_text(evidence):
-    lines = ["宝贝ID：" + str(evidence.get("item_id", "")), "模拟模式：不会操作真实店铺", ""]
+    real = evidence.get("driver") == "real"
+    identity = ("真实模式 · 店铺：" + str(evidence.get("shop_name") or "未读到店铺名")) if real else "模拟模式：不会操作真实店铺"
+    lines = ["宝贝ID：" + str(evidence.get("item_id", "")), identity, ""]
     for row in evidence.get("modules", []):
         module = row.get("module")
         count = _current_count(row.get("current_summary"), module)
-        unit = "个视频" if module == "video" else ("个素材文件" if module == "size_chart" else "张")
+        unit = "个视频" if module == "video" else (("行" if real else "个素材文件") if module == "size_chart" else "张")
         new_count = row.get("material_count", len(row.get("material_files", [])))
-        current = "{} {}".format(count, unit) if count is not None else "数量未知（假驱动未提供张数）"
-        lines.append("{}：现有 {} → 换成 {} {}".format(MODULE_LABELS.get(module, str(module)), current, new_count, unit))
+        current = "{} {}".format(count, unit) if count is not None else ("数量未知，请看浏览器" if real else "数量未知（假驱动未提供张数）")
+        if real and module == "size_chart":
+            lines.append("{}：现有 {} → 换成下方完整表格".format(MODULE_LABELS[module], current))
+        else:
+            lines.append("{}：现有 {} → 换成 {} {}".format(MODULE_LABELS.get(module, str(module)), current, new_count, unit))
         lines.append("核对结果：" + ("一致" if row.get("verified") is True else "未通过，请跳过"))
         files = row.get("material_files", [])
         lines.append("文件：" + ("、".join(str(name) for name in files) if files else "未提供文件名"))
-    lines.extend(["", "正式操作时，请同时看一眼浏览器里的编辑页；本阶段只模拟，不会打开浏览器。",
-                  "“提交”保存本次模拟更换；“跳过”放弃本链接未保存的更换。"])
+    if real:
+        lines.extend(["", "请同时看一眼浏览器里的编辑页。",
+                      "“提交”会保存到真实店铺链接；“跳过”放弃本链接未提交的更换。"])
+    else:
+        lines.extend(["", "正式操作时，请同时看一眼浏览器里的编辑页；本阶段只模拟，不会打开浏览器。",
+                      "“提交”保存本次模拟更换；“跳过”放弃本链接未保存的更换。"])
     return "\n".join(lines)
 
 

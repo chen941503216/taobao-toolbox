@@ -259,11 +259,14 @@ class Engine:
                 self.store.sync_fingerprint(task.item_id, module, checks[module].fingerprint)
         return checks
 
-    async def run_batch(self, tasks=None, plan=None, scope="all", selected_ids=None):
+    async def run_batch(self, tasks=None, plan=None, scope="all", selected_ids=None, *,
+                        initial_gap=False, shop_name=None):
         """唯一建议的运行入口；单链接也传 [task]，以共享锁和运行记录。
 
         scope 为 all/selected/failed/unfinished；已完成且指纹不变的模块总跳过。
         返回 run_id/status/items/report_path。每次调用重新开始一个运行记录。
+        initial_gap 供真实界面只读自检后使用，首个实际访问前执行一次链接间隔。
+        shop_name 保存本次人工确认的店铺名；它是报告快照，不替代驱动账号核对。
         """
         plan = deepcopy(default_plan() if plan is None else plan)
         errors = validate_plan(plan)
@@ -307,10 +310,12 @@ class Engine:
             self._submitted_ids = set()
             self._verification_count = 0
             self._opened_items = 0
-            self._pacing_due = False
+            self._pacing_due = bool(initial_gap)
             started = self.clock()
+            confirmed_shop = (getattr(self.driver, "shop_name", "") if shop_name is None else shop_name) or ""
             run_id = self.store.start_run(plan, started_at=started.isoformat(),
-                                         driver="fake" if self.driver.is_fake else "real", scope=scope)
+                                         driver="fake" if self.driver.is_fake else "real", scope=scope,
+                                         shop_name=confirmed_shop)
             items = []
             status, stopped_reason = "completed", ""
             consecutive = 0
@@ -370,7 +375,8 @@ class Engine:
                 await self._emit("batch_end", run_id, result=status, message=stopped_reason, report_path=str(report_path),
                                  elapsed_seconds=elapsed, verification_count=self._verification_count)
             return {"run_id": run_id, "status": status, "items": items, "report_path": str(report_path),
-                    "reason": stopped_reason, "elapsed_seconds": elapsed, "verification_count": self._verification_count}
+                    "reason": stopped_reason, "elapsed_seconds": elapsed, "verification_count": self._verification_count,
+                    "driver": "fake" if self.driver.is_fake else "real", "shop_name": confirmed_shop}
 
     async def _skip_attention(self, task, run_id):
         reason = "待人工，未处理；请先 resolve 人工核查结论或 reset 待人工模块"
@@ -479,7 +485,8 @@ class Engine:
                         return self._finish_item(task, run_id, "pending", "已达到每日链接上限", attempt - 1, stop_batch=True)
                     if not self._pacing_due:
                         break
-                    batch_boundary = self._opened_items % pacing["items_per_batch"] == 0
+                    # 自检后的首次等待是链接间隔，不占批次名额，也不误算成批次间隔。
+                    batch_boundary = self._opened_items > 0 and self._opened_items % pacing["items_per_batch"] == 0
                     gap = "batch_gap" if batch_boundary else "item_gap"
                     bounds = pacing["batch_gap_seconds"] if batch_boundary else pacing["gap_seconds"]
                     seconds = self.random_uniform(*bounds)

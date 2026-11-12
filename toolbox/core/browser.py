@@ -202,6 +202,10 @@ class BrowserSession:
                 return page
         raise DriverError("login_expired", "等待扫码超时（3 分钟），请重试并在弹出浏览器中完成登录")
 
+    def recheck_login(self):
+        """新批次自检重新验证登录；只重置缓存，不访问页面或改变登录状态。"""
+        self._login_checked = False
+
     async def _guard_login_page(self, page, allow_login=False):
         # 来源：services/task-runner/task_runner/executors/taobao_list_real.py::guard_page，
         # 直接调用既有检查；只在首次扫码等待中容许它明确识别出的普通登录页。

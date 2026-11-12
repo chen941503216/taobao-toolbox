@@ -3,9 +3,21 @@ import json
 from pathlib import Path
 
 from toolbox.models import MODULE_LABELS, MODULE_ORDER
+from toolbox.engine.plan import default_plan
 
 
 REGISTRY_PATH = Path(__file__).resolve().parents[1] / "drivers" / "verified_modules.json"
+
+
+def real_pacing_errors(plan):
+    """真实页面访问的节奏下限；界面与引擎共用，不允许命令行绕过。"""
+    defaults = default_plan()["pacing"]
+    problems = []
+    for key, label in (("gap_seconds", "链接间隔"), ("batch_gap_seconds", "批次间隔")):
+        minimum = defaults[key][0]
+        if plan["pacing"][key][0] < minimum:
+            problems.append("真实模式的{}最小值不能低于默认值 {} 秒，请恢复默认节奏".format(label, minimum))
+    return problems
 
 
 def verified_modules(path=None):
@@ -32,7 +44,7 @@ def guard_driver_plan(driver, plan, registry_path=None):
     enabled = [name for name in MODULE_ORDER if plan["modules"][name]["enabled"]]
     implemented = getattr(driver, "implemented_modules", frozenset())
     missing = [name for name in enabled if name not in implemented]
-    problems = []
+    problems = real_pacing_errors(plan)
     if missing:
         problems.append("真实驱动尚未实现这些模块：{}；尚未接入真实页面".format(
             "、".join("{}({})".format(MODULE_LABELS[name], name) for name in missing)))

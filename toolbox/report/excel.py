@@ -15,6 +15,22 @@ def _category(status):
             "attention": "待人工"}.get(status, "未完成")
 
 
+def relocated_report_paths(store, value):
+    """迁移后只映射模拟历史的返回副本，绝不重写只追加的审计记录。"""
+    if store.path.parent.name != "fake":
+        return value
+    from toolbox.gui.data_layout import relocated_legacy_path
+    root = store.path.parent.parent
+    if isinstance(value, dict):
+        return {key: (relocated_legacy_path(root, entry)
+                      if key in {"report_path", "baseline_path", "screenshot_path"}
+                      and isinstance(entry, str) else relocated_report_paths(store, entry))
+                for key, entry in value.items()}
+    if isinstance(value, list):
+        return [relocated_report_paths(store, entry) for entry in value]
+    return value
+
+
 def report_data(store, run_id):
     run = store.get_run(run_id)
     if run is None:
@@ -30,10 +46,10 @@ def report_data(store, run_id):
                 item["item_id"] not in failed_items or item.get("unprocessed")):
             failures.append(dict(item, module="", attempt=item.get("attempts", ""),
                                  updated_at=item.get("finished_at", item["started_at"])))
-    return {"run": run, "items": items, "details": details,
+    return relocated_report_paths(store, {"run": run, "items": items, "details": details,
             "failures": failures,
             "item_counts": dict(Counter(_category(row["status"]) for row in items)),
-            "module_counts": dict(Counter(_category(row["status"]) for row in details))}
+            "module_counts": dict(Counter(_category(row["status"]) for row in details))})
 
 
 def _text(value):
@@ -60,6 +76,9 @@ def export_report(store, run_id, path):
     summary.title = "汇总"
     _append(summary, ["项目", "值"])
     for key, value in (("运行编号", run_id), ("方案", run["plan"]["name"]),
+                       ("数据模式", "真实" if run.get("driver") == "real" else "模拟"),
+                       ("店铺名", run.get("shop_name") or "未确认"),
+                       ("运行模式", {"dry": "演练（不提交）", "confirm": "逐品确认", "auto": "自动"}[run["plan"]["run_mode"]]),
                        ("开始时间", run["started_at"]), ("结束时间", run.get("finished_at", "")),
                        ("耗时（秒）", run.get("elapsed_seconds", "")),
                        ("出现验证次数", run.get("verification_count", 0)),

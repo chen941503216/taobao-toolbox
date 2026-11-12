@@ -11,14 +11,18 @@ import sys
 import threading
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 from toolbox.compat import sanitize, setup_legacy_paths
 from toolbox.core.lock import SingleInstanceLock
-from toolbox.core.paths import data_dir
+from toolbox.core.paths import data_dir, default_lock_path
+from toolbox.core.browser import BrowserSettings, BrowserSession
 from toolbox.engine import Engine, FakeDriver, Fault
 from toolbox.engine.plan import checked_plan, default_plan, load_plan, save_plan
 from toolbox.engine.tasks import register_tasks
+from toolbox.engine.driver import DriverError
+from toolbox.engine.real_gate import guard_driver_plan, verified_modules
 from toolbox.materials import import_tasks, scan_root
 from toolbox.materials.naming import content_fingerprint
 from toolbox.materials.precheck import save_reviewed_chart
@@ -26,6 +30,7 @@ from toolbox.models import MODULE_ORDER, Task
 from toolbox.report import export_report, report_data
 from toolbox.state import StateStore
 from toolbox.gui.fake import GuiFakeDriver
+from toolbox.gui.data_layout import prepare_data_layout, mode_data_path, relocated_legacy_path
 
 
 class ToolboxService:
@@ -37,13 +42,26 @@ class ToolboxService:
     """
 
     def __init__(self, data_path=None, *, driver_factory=GuiFakeDriver, engine_options=None,
-                 ocr_parser=None):
-        self.data_path = Path(data_path) if data_path is not None else data_dir()
+                 ocr_parser=None, real_driver_factory=None, session_factory=BrowserSession,
+                 registry_path=None):
+        self.root_path = Path(data_path) if data_path is not None else data_dir()
+        self.data_path = mode_data_path(self.root_path, "fake")
         self.db_path = self.data_path / "state.sqlite3"
         self.events = queue.Queue()
         self.ready = Future()
         self._closed_future = Future()
         self._driver_factory = driver_factory
+        self._real_driver_factory = real_driver_factory
+        self._session_factory = session_factory
+        self._registry_path = registry_path
+        self.driver_mode = "fake"
+        self._session = None
+        self._store = None
+        self._engine = None
+        self._selfcheck_confirmation = None
+        self._mode_changing = False
+        self._confirmed_shop = ""
+        self._cleanup_error = ""
         self._engine_options = dict(engine_options or {})
         self._ocr_parser = ocr_parser
         self._running = threading.Event()
@@ -106,6 +124,8 @@ class ToolboxService:
 
     def close(self):
         if not self._closing.is_set():
+            if self._closed_future.done() and not self._closed.is_set():
+                self._closed_future = Future()
             self._closing.set()
 
             def enqueue(_):
@@ -135,31 +155,142 @@ class ToolboxService:
                 self._closed_future.set_result(None)
 
     async def _serve(self):
-        self.data_path.mkdir(parents=True, exist_ok=True)
-        self._store = StateStore(self.db_path)
+        with SingleInstanceLock(self._engine_options.get("lock_path") or default_lock_path()):
+            prepare_data_layout(self.root_path)
         self._ocr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="toolbox-ocr")
         self._shutdown_requested = asyncio.Event()
         try:
-            driver = self._driver_factory()
-            if not isinstance(driver, FakeDriver) or not driver.is_fake:
-                raise ValueError("本阶段仅允许假驱动；真实驱动尚未接入")
-            self._engine = Engine(driver, self._store, event_callback=self.events.put,
-                                  confirm_callback=self._confirm,
-                                  run_dir=self.data_path / "runs", **self._engine_options)
-            self.ready.set_result({"db_path": str(self.db_path), "data_path": str(self.data_path)})
-            self.events.put({"type": "ready", "db_path": str(self.db_path)})
-            await self._shutdown_requested.wait()
-            self._engine.stop()
-            # 不取消任何运行；提交后保存确认、回读和报告必须正常收尾。
-            while self._commands:
-                await asyncio.gather(*list(self._commands), return_exceptions=True)
-                await asyncio.sleep(0)
+            self._activate_mode(self._read_settings()["driver"])
+            self.ready.set_result(self._mode_info())
+            self.events.put(dict(self._mode_info(), type="ready"))
+            while True:
+                await self._shutdown_requested.wait()
+                self._engine.stop()
+                self._cancel_selfcheck()
+                # 不取消任何运行；提交后保存确认、回读和报告必须正常收尾。
+                while self._commands:
+                    await asyncio.gather(*list(self._commands), return_exceptions=True)
+                    await asyncio.sleep(0)
+                try:
+                    await self._close_session()
+                except Exception as exc:
+                    # Keep the live event loop and session ownership so closing can
+                    # be retried; never exit while abandoning a browser or its tabs.
+                    self._cleanup_error = sanitize(str(exc))
+                    self.events.put({"type": "attention", "error_type": "close_failed",
+                                     "message": self._cleanup_error, "driver": self.driver_mode})
+                    failed = self._closed_future
+                    self._shutdown_requested.clear()
+                    self._closing.clear()
+                    failed.set_exception(exc)
+                    continue
+                break
         finally:
             self._ocr_pool.shutdown(wait=True)
+            try:
+                await self._close_session()
+            finally:
+                if self._store is not None:
+                    self._store.close()
+
+    def _mode_info(self):
+        return {"driver": self.driver_mode, "db_path": str(self.db_path),
+                "data_path": str(self.data_path), "root_path": str(self.root_path),
+                "shop_name": self._confirmed_shop}
+
+    def _build_mode(self, mode, browser=None):
+        target = mode_data_path(self.root_path, mode)
+        target.mkdir(parents=True, exist_ok=True)
+        store = StateStore(target / "state.sqlite3")
+        session = None
+        try:
+            if mode == "fake":
+                driver = self._driver_factory()
+                if not isinstance(driver, FakeDriver) or not driver.is_fake:
+                    raise ValueError("模拟模式必须使用假驱动")
+            else:
+                from toolbox.drivers.real import RealDriver
+                settings = BrowserSettings(**(browser or self._read_settings()["browser"]))
+                session = self._session_factory(settings, status_callback=self._browser_status,
+                                                data_root=target)
+                driver = (self._real_driver_factory or RealDriver)(
+                    session, output_dir=target / "uploads", status_callback=self._browser_status)
+                if getattr(driver, "is_fake", True):
+                    raise ValueError("真实模式必须使用真实驱动")
+            options = dict(self._engine_options)
+            options["registry_path"] = self._registry_path or options.get("registry_path")
+            engine = Engine(driver, store, event_callback=self.events.put,
+                            confirm_callback=self._confirm, run_dir=target / "runs", **options)
+        except BaseException:
+            store.close()
+            raise
+        return target, store, engine, session
+
+    def _activate_mode(self, mode, configuration=None):
+        target, store, engine, session = configuration or self._build_mode(mode)
+        if self._store is not None:
             self._store.close()
+        self._store, self._engine = store, engine
+        self._session = session
+        self.driver_mode, self.data_path = mode, target
+        self.db_path = target / "state.sqlite3"
+        self._precheck = None
+        self._confirmed_shop = ""
+
+    async def _change_mode(self, mode, settings):
+        # Constructing BrowserSession/RealDriver is lazy. Validate the complete new
+        # assembly before closing the active session or replacing persisted settings.
+        configuration = self._build_mode(mode, settings["browser"])
+        old_session = self._session
+        try:
+            await self._close_session()
+            self._write_json(self.root_path / "settings.json", settings)
+        except BaseException:
+            configuration[1].close()
+            # A successfully closed old session can reconnect on the next explicit
+            # run; a failed close retains its ownership for a later retry.
+            self._session = old_session
+            raise
+        self._activate_mode(mode, configuration)
+
+    async def _close_session(self):
+        if self._session is not None:
+            # BrowserSession owns only its pages; CDP disconnect never closes user tabs.
+            await self._session.close()
+            self._session = None
+
+    def _browser_status(self, message):
+        self.events.put({"type": "browser_status", "message": sanitize(str(message)),
+                         "driver": self.driver_mode})
+
+    def _cancel_selfcheck(self):
+        pending = self._selfcheck_confirmation
+        if pending is not None and not pending[1].done():
+            pending[1].set_result(False)
+
+    def _capabilities(self):
+        from toolbox.drivers.real import RealDriver
+        from toolbox.gui.mode_policy import module_states
+        implementation = (self._engine.driver if self.driver_mode == "real" else
+                          (self._real_driver_factory or RealDriver))
+        error = ""
+        try:
+            registered = verified_modules(self._engine.registry_path)
+        except ValueError as exc:
+            registered, error = frozenset(), str(exc)
+        return {"modules": module_states(getattr(implementation, "implemented_modules", ()), registered),
+                "registry_error": error}
+
+    def _validate_mode_plan(self, plan):
+        from toolbox.gui.mode_policy import validate_mode_plan
+        capabilities = self._capabilities()
+        return validate_mode_plan(plan, self.driver_mode, capabilities["modules"],
+                                  capabilities["registry_error"])
 
     def _idle(self):
-        if self.is_running:
+        if self._cleanup_error:
+            raise RuntimeError("浏览器尚未安全关闭，请再次关闭程序：" + self._cleanup_error)
+        if self.is_running or self._mode_changing:
             raise RuntimeError("正在运行，请等待批次结束后再修改任务、方案数据或审核结果")
 
     def _task(self, item_id):
@@ -169,6 +300,16 @@ class ToolboxService:
         raise ValueError("未登记宝贝ID：" + str(item_id))
 
     async def _confirm(self, evidence):
+        evidence = copy.deepcopy(evidence)
+        if self.driver_mode == "real":
+            # Only a material directory crosses the transient confirmation channel.
+            # Raw chart cells are read by the GUI and never enter event logs.
+            for module in evidence.get("modules", []):
+                current = module.get("current_summary")
+                if isinstance(current, dict) and module.get("module") == "size_chart":
+                    module["current_summary"] = self._current_summary("size_chart", current)
+            evidence.update(driver="real", shop_name=self._confirmed_shop,
+                            material_dir=str(self._task(evidence["item_id"]).material_dir))
         request_id = uuid.uuid4().hex
         future = self._loop.create_future()
         self._confirmation = (request_id, future)
@@ -187,7 +328,17 @@ class ToolboxService:
             raise RuntimeError("程序正在安全退出，已排队操作不再开始")
         if command in ("pause", "resume", "stop"):
             getattr(self._engine, command)()
+            if command == "stop":
+                self._cancel_selfcheck()
             return {"action": command}
+        if command == "selfcheck_confirm":
+            pending = self._selfcheck_confirmation
+            if not pending or pending[0] != args.get("request_id") or pending[1].done():
+                raise ValueError("这次自检确认已结束，请重新预检并运行")
+            if not isinstance(args.get("confirmed"), bool):
+                raise ValueError("请明确确认或取消本次自检")
+            pending[1].set_result(args["confirmed"])
+            return {"confirmed": args["confirmed"]}
         if command == "confirm":
             decision = args.get("decision")
             if decision not in ("submit", "skip"):
@@ -205,10 +356,33 @@ class ToolboxService:
             return self._store.add_note(args["item_id"], text.strip(), args.get("module"))
         if command == "settings_get":
             return self._read_settings()
+        if command == "capabilities":
+            return self._capabilities()
+        if command == "mode_switch":
+            self._idle()
+            if self._review_jobs:
+                raise RuntimeError("尺码识别尚未结束，不能切换模式")
+            target = args.get("driver")
+            mode_data_path(self.root_path, target)
+            if target == self.driver_mode:
+                return self._mode_info()
+            if target == "real" and args.get("confirmed") is not True:
+                raise ValueError("切换真实模式须确认：会打开浏览器、操作千牛后台、修改店铺里的链接")
+            self._mode_changing = True
+            try:
+                settings = self._settings_candidate({"driver": target}, mode=target)
+                await self._change_mode(target, settings)
+                result = self._mode_info()
+                self.events.put(dict(result, type="mode_changed"))
+                return result
+            finally:
+                self._mode_changing = False
         if command == "open_path":
             path = Path(args["path"]).expanduser().resolve()
+            if self.driver_mode == "fake":
+                path = Path(relocated_legacy_path(self.root_path, path))
             try:
-                path.relative_to(self.data_path.resolve())
+                path.relative_to(self.root_path.resolve())
             except ValueError:
                 raise ValueError("只允许打开数据目录内的文件夹或 Excel 报告")
             if not path.exists() or not (path.is_dir() or (path.is_file() and path.suffix.lower() == ".xlsx")):
@@ -219,9 +393,22 @@ class ToolboxService:
                 subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
             return {"path": str(path)}
         if command == "settings_save":
+            if self._mode_changing:
+                raise RuntimeError("正在切换模式，请稍候")
+            settings = self._settings_candidate(args["settings"])
+            if "browser" in args["settings"]:
+                if settings["browser"] != self._read_settings()["browser"]:
+                    self._idle()
+                    self._mode_changing = True
+                    try:
+                        await self._change_mode(self.driver_mode, settings)
+                        self.events.put({"type": "shop_confirmed", "shop_name": "", "driver": self.driver_mode})
+                        return settings
+                    finally:
+                        self._mode_changing = False
             return self._save_settings(args["settings"])
         if command == "plan_list":
-            return sorted(path.stem for path in (self.data_path / "plans").glob("*.json"))
+            return sorted(path.stem for path in (self.root_path / "plans").glob("*.json"))
         if command == "plan_load":
             return load_plan(self._plan_path(args["name"]))
         if command == "plan_save":
@@ -308,7 +495,7 @@ class ToolboxService:
         raise ValueError("未知服务命令：" + str(command))
 
     def _build_precheck(self, plan, scope, selected_ids):
-        plan = checked_plan(plan)
+        plan = self._validate_mode_plan(checked_plan(plan))
         if scope not in ("all", "selected", "failed", "unfinished"):
             raise ValueError("请选择有效运行范围")
         tasks = self._store.list_tasks()
@@ -369,7 +556,8 @@ class ToolboxService:
         old = self._precheck
         if not old or args.get("precheck_token") != old["token"]:
             raise ValueError("请先在预检页查看本次方案和范围的预检结果")
-        plan = checked_plan(args["plan"])
+        plan = self._validate_mode_plan(checked_plan(args["plan"]))
+        guard_driver_plan(self._engine.driver, plan, self._engine.registry_path)
         if plan["run_mode"] == "auto" and args.get("confirm_auto") is not True:
             raise ValueError("自动模式需要再次勾选确认")
         current = self._build_precheck(plan, args.get("scope", "all"), args.get("selected_ids"))
@@ -383,6 +571,8 @@ class ToolboxService:
                      "mandatory_fields": [Fault("submit", "mandatory_fields", message="模拟平台原文：请补填必填属性")],
                      "readback_mismatch": [Fault("readback", "mismatch")]}
         if scenario is not None:
+            if self.driver_mode != "fake":
+                raise ValueError("真实模式不能使用模拟场景")
             if scenario not in scenarios:
                 raise ValueError("未知模拟场景")
             self._engine.driver.faults = scenarios[scenario]
@@ -391,16 +581,122 @@ class ToolboxService:
             raise RuntimeError("程序正在安全退出，不能开始运行")
         self._engine.reset_controls()
         self._running.set()
-        self.events.put({"type": "run_started", "total": len(current["items"]),
-                         "item_ids": [item["item_id"] for item in current["items"]]})
+        phase = "selfcheck" if self.driver_mode == "real" else "run"
         try:
+            if self.driver_mode == "real":
+                # The machine lock covers all readonly browser work and the confirmation.
+                # No other uploader/engine may enter while the first page is inspected.
+                with SingleInstanceLock(self._engine.lock_path):
+                    accepted = await self._selfcheck(current)
+                if not accepted:
+                    result = {"status": "stopped", "items": [], "reason": "自检未确认，未开始处理链接",
+                              "driver": "real", "shop_name": ""}
+                    self.events.put({"type": "run_finished", "result": result})
+                    return result
+                # Materials can change while the user is reading the self-check.
+                fresh = self._build_precheck(plan, current["scope"], current["selected_ids"])
+                if any(fresh[key] != current[key] for key in ("plan", "rows", "identities", "items")):
+                    raise ValueError("自检确认期间任务或素材已变化，请重新预检并运行")
+            self.events.put({"type": "run_started", "total": len(current["items"]),
+                             "item_ids": [item["item_id"] for item in current["items"]],
+                             "driver": self.driver_mode, "shop_name": self._confirmed_shop})
+            phase = "run"
             result = await self._engine.run_batch(plan=plan, scope=current["scope"],
-                                                   selected_ids=current["selected_ids"])
+                                                   selected_ids=current["selected_ids"],
+                                                   initial_gap=self.driver_mode == "real",
+                                                   shop_name=self._confirmed_shop)
             result["summary"] = report_data(self._store, result["run_id"])["item_counts"]
             self.events.put({"type": "run_finished", "result": copy.deepcopy(result)})
             return result
+        except Exception as exc:
+            self.events.put({"type": "attention", "driver": self.driver_mode,
+                             "action": phase,
+                             "error_type": getattr(exc, "kind", "selfcheck_failed"),
+                             "message": sanitize(str(exc))})
+            raise
         finally:
             self._running.clear()
+
+    @staticmethod
+    def _current_summary(module, current):
+        """Expose counts only; chart values remain in the local baseline, never events."""
+        if not isinstance(current, dict):
+            return {"summary": "已读取现有内容"}
+        count = current.get("count")
+        if module == "size_chart":
+            chart = current.get("form", current.get("value", current))
+            if isinstance(chart, dict):
+                rows = chart.get("rows")
+                if isinstance(rows, (list, tuple)):
+                    count = len(rows)
+        if isinstance(count, int):
+            return {"count": count, "summary": "现有 {} {}".format(count, "行" if module == "size_chart" else "张")}
+        return {"summary": "入口存在，已读取现有内容"}
+
+    async def _selfcheck(self, current):
+        runnable = [row for row in current["items"] if row["status"] == "runnable"]
+        if not runnable:
+            raise ValueError("本次没有可运行链接，请检查预检结果")
+        task = self._task(runnable[0]["item_id"])
+        driver = self._engine.driver
+        # A fresh check asks the user to confirm the current shop. Only that explicit
+        # confirmation becomes the expected identity for every subsequent open().
+        self._confirmed_shop = ""
+        self.events.put({"type": "shop_confirmed", "shop_name": "", "driver": "real"})
+        self._session.settings = replace(self._session.settings, expected_shop_name=None)
+        self._session.recheck_login()
+        self._browser_status("正在只读自检：连接浏览器、确认登录并读取第一个链接")
+        modules = []
+        failure = None
+        try:
+            checks = self._engine.prechecker(task)
+            ready = {m: checks[m] for m in MODULE_ORDER
+                     if current["plan"]["modules"][m]["enabled"] and checks[m].status == "ready"}
+            await driver.validate_materials(task, ready)
+            await driver.open(task.item_id)
+            await driver.check_page(readonly=True)
+            shop = str(getattr(driver, "shop_name", "") or "").strip()
+            if not shop:
+                raise DriverError("account_mismatch", "自检未读取到店铺名，不能确认账号，请检查登录后重新预检并运行")
+            for module in MODULE_ORDER:
+                if current["plan"]["modules"][module]["enabled"]:
+                    existing = await driver.read_current(module)
+                    summary = self._current_summary(module, existing)
+                    modules.append({"module": module, "entry": True,
+                                    "current_summary": summary, "summary": summary["summary"]})
+            await driver.check_page(readonly=True)
+        except Exception as exc:
+            failure = exc
+        finally:
+            try:
+                await driver.close()
+            except Exception as exc:
+                if failure is None:
+                    failure = exc
+                else:
+                    failure = DriverError(getattr(failure, "kind", "close_failed"),
+                                          "{}；关闭自检页也失败：{}".format(failure, exc),
+                                          getattr(failure, "screenshot_path", ""))
+        if failure is not None:
+            raise failure
+        if self._closing.is_set() or self._engine._stopped.is_set():
+            return False
+        request_id, future = uuid.uuid4().hex, self._loop.create_future()
+        self._selfcheck_confirmation = (request_id, future)
+        evidence = {"shop_name": shop, "item_id": task.item_id, "modules": modules,
+                    "total": len(runnable), "run_mode": current["plan"]["run_mode"], "driver": "real"}
+        self.events.put({"type": "selfcheck_confirmation", "request_id": request_id, "evidence": evidence})
+        try:
+            accepted = await future
+        finally:
+            self._selfcheck_confirmation = None
+            self.events.put({"type": "selfcheck_confirmation_closed", "request_id": request_id})
+        if not accepted or self._closing.is_set() or self._engine._stopped.is_set():
+            return False
+        self._confirmed_shop = shop
+        self._session.settings = replace(self._session.settings, expected_shop_name=shop)
+        self.events.put({"type": "shop_confirmed", "shop_name": shop, "driver": "real"})
+        return True
 
     @staticmethod
     def _screenshot(task):
@@ -464,30 +760,48 @@ class ToolboxService:
         if name.endswith(".") or name.upper().split(".")[0] in {"CON", "PRN", "AUX", "NUL"}.union(
                 {"COM" + str(i) for i in range(1, 10)}, {"LPT" + str(i) for i in range(1, 10)}):
             raise ValueError("方案名称不能使用 Windows 保留文件名")
-        return self.data_path / "plans" / (name + ".json")
+        return self.root_path / "plans" / (name + ".json")
 
     def _read_settings(self):
-        path = self.data_path / "settings.json"
+        path = self.root_path / "settings.json"
         if not path.exists():
-            return {"material_root": "", "plan": default_plan(), "geometry": "1280x820", "driver": "fake"}
-        data = json.loads(path.read_text(encoding="utf-8"))
+            data = {}
+        else:
+            data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("设置文件格式不合格")
-        return dict({"material_root": "", "plan": default_plan(), "geometry": "1280x820", "driver": "fake"}, **data)
+        result = dict({"material_root": "", "plan": default_plan(), "geometry": "1280x820", "driver": "fake",
+                       "browser": {"connection": "launch", "cdp_url": None, "channel": None}}, **data)
+        mode_data_path(self.root_path, result["driver"])
+        result["browser"] = self._checked_browser(result["browser"])
+        return result
 
-    def _save_settings(self, updates):
-        if not isinstance(updates, dict) or set(updates) - {"material_root", "plan", "geometry", "driver"}:
+    @staticmethod
+    def _checked_browser(value):
+        if not isinstance(value, dict) or set(value) - {"connection", "cdp_url", "channel"}:
+            raise ValueError("浏览器设置字段不合格")
+        normalized = dict({"connection": "launch", "cdp_url": None, "channel": None}, **value)
+        BrowserSettings(**normalized)
+        return normalized
+
+    def _settings_candidate(self, updates, mode=None):
+        if not isinstance(updates, dict) or set(updates) - {"material_root", "plan", "geometry", "driver", "browser"}:
             raise ValueError("设置字段不合格")
         settings = self._read_settings()
         settings.update(updates)
-        if settings.get("driver") != "fake":
-            raise ValueError("真实驱动尚未接入")
+        if settings.get("driver") != (mode or self.driver_mode):
+            raise ValueError("切换真实驱动或模拟驱动必须使用模式切换并完成确认")
+        settings["browser"] = self._checked_browser(settings["browser"])
         checked_plan(settings["plan"])
         if not isinstance(settings["material_root"], str):
             raise ValueError("素材根目录必须是文字路径")
         if not isinstance(settings["geometry"], str) or not re.fullmatch(r"\d+x\d+(?:[+-]\d+[+-]\d+)?", settings["geometry"]):
             raise ValueError("窗口大小不合格")
-        self._write_json(self.data_path / "settings.json", settings)
+        return settings
+
+    def _save_settings(self, updates):
+        settings = self._settings_candidate(updates)
+        self._write_json(self.root_path / "settings.json", settings)
         return settings
 
     @staticmethod

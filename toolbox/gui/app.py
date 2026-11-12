@@ -15,6 +15,10 @@ from toolbox.gui.presentation import (
     EventLogFormatter, batch_result_text, recent_event_lines, run_status_text,
     PRECHECK_FILTER_LABELS, precheck_groups,
 )
+from toolbox.gui.mode_policy import (
+    REAL_MODE_CONFIRMATION, mode_identity, filter_real_plan, validate_mode_plan,
+    browser_form, selfcheck_text, attention_message, load_confirmation_chart,
+)
 from toolbox.gui.reader import GuiReader
 from toolbox.models import MODULE_LABELS, MODULE_ORDER, STATUS_LABELS
 
@@ -105,12 +109,19 @@ class ToolboxApp:
         self.log_formatter = EventLogFormatter()
         self.last_root = ""
         self.settings = {}
+        self.driver_mode = "fake"
+        self.confirmed_shop = ""
+        self.capability_states = {}
+        self.registry_error = ""
+        self.mode_switching = False
+        self.task_windows = []
         root.title("淘宝链接优化工具 · 模拟模式")
         root.geometry("1240x850")
         root.minsize(960, 660)
         configure_display(root)
-        tk.Label(root, text="模拟模式：不会操作真实店铺", background="#fff2cc", foreground="#754500",
-                 anchor="w", padx=16, pady=10, font=font.nametofont("TkHeadingFont")).pack(fill="x")
+        self.mode_banner = tk.Label(root, text="模拟模式：不会操作真实店铺", background="#fff2cc", foreground="#754500",
+                                    anchor="w", padx=16, pady=10, font=font.nametofont("TkHeadingFont"))
+        self.mode_banner.pack(fill="x")
         self.notebook = ttk.Notebook(root)
         self.notebook.pack(fill="both", expand=True, padx=10, pady=8)
         self.tabs = {}
@@ -144,8 +155,11 @@ class ToolboxApp:
             messagebox.showerror("操作未完成", str(error), parent=self.root)
 
     def _ready(self, result):
-        self.reader = GuiReader(self.service.db_path)
+        self.driver_mode = result.get("driver", "fake")
+        self.reader = GuiReader(result.get("db_path", self.service.db_path))
+        self._update_mode_view()
         self.refresh()
+        self._send("capabilities", self._capabilities_loaded)
         self._send("settings_get", self._restore_settings)
         self._send("plan_list", self._plans_loaded)
         self.status.set("已准备好，请添加任务并预检。")
@@ -161,6 +175,9 @@ class ToolboxApp:
             except Exception as exc:
                 if command == "start":
                     self.running = False
+                if command == "mode_switch":
+                    self.mode_switching = False
+                    self.driver_var.set(getattr(self, "driver_mode", "fake"))
                 self._error(exc)
         for _ in range(150):
             try:
@@ -201,6 +218,8 @@ class ToolboxApp:
 
     def _build_tasks(self):
         tab = self.tabs["任务"]
+        self.task_mode_var = tk.StringVar(value=mode_identity("fake")["tasks"])
+        ttk.Label(tab, textvariable=self.task_mode_var).pack(anchor="w", pady=(0, 8))
         bar = ttk.Frame(tab)
         bar.pack(fill="x")
         for label, callback in (("扫描素材根目录", self.scan), ("导入表格", self.import_table), ("手动添加", self.add_task), ("删除所选任务", self.delete_tasks), ("刷新", self.refresh)):
@@ -237,8 +256,8 @@ class ToolboxApp:
                 self._invalidate()
 
     def _idle(self):
-        if self.running:
-            self._error("正在运行，请先停止并等待安全收尾。")
+        if self.running or getattr(self, "mode_switching", False):
+            self._error("正在运行或切换模式，请先等待安全收尾。")
             return False
         return True
 
@@ -318,6 +337,7 @@ class ToolboxApp:
         item_id = ids[0]
         data = self.reader.detail(item_id)
         win = tk.Toplevel(self.root)
+        self.task_windows.append(win)
         win.title("链接详情 · " + item_id)
         win.geometry("850x650")
         frame = ttk.Frame(win, padding=12)
@@ -363,6 +383,7 @@ class ToolboxApp:
         self.saved_combo.pack(side="left")
         ttk.Button(bar, text="读取已存方案", command=self.load_saved_plan).pack(side="left", padx=6)
         ttk.Button(bar, text="另存方案", command=self.save_plan).pack(side="left")
+        ttk.Button(bar, text="刷新可用功能", command=lambda: self._send("capabilities", self._capabilities_loaded)).pack(side="left", padx=6)
         self.form_vars = {}
         self.pacing_warning_labels = {}
         fields = (("name", "方案名称"), ("max_attempts", "总尝试次数（含第一次）"), ("backoff_seconds", "重试等待秒数（逗号分隔）"), ("gap_min", "链接间隔最小秒数"), ("gap_max", "链接间隔最大秒数"), ("items_per_batch", "每批实际开页数量"), ("batch_gap_min", "批次间隔最小秒数"), ("batch_gap_max", "批次间隔最大秒数"), ("daily_limit", "每日上限"), ("stop_after_consecutive_failures", "连续失败停批阈值"))
@@ -387,10 +408,13 @@ class ToolboxApp:
         modules = ttk.LabelFrame(tab, text="要更换的内容（固定顺序）", padding=10)
         modules.pack(fill="x", pady=6)
         self.module_vars = {}
+        self.module_checks = {}
         for i, module in enumerate(MODULE_ORDER):
             var = tk.BooleanVar(value=True)
             self.module_vars[module] = var
-            ttk.Checkbutton(modules, text=MODULE_LABELS[module], variable=var, command=self._invalidate).grid(row=i // 4, column=i % 4, sticky="w", padx=15, pady=6)
+            control = ttk.Checkbutton(modules, text=MODULE_LABELS[module], variable=var, command=self._invalidate)
+            control.grid(row=i // 4, column=i % 4, sticky="w", padx=15, pady=6)
+            self.module_checks[module] = control
         self.mode_var = tk.StringVar(value="逐品确认")
         self.no_entry_var = tk.StringVar(value="跳过并备注")
         for label, var, values in (("运行模式", self.mode_var, list(MODES)), ("没有入口时", self.no_entry_var, ["跳过并备注", "中止这个链接"])):
@@ -401,7 +425,8 @@ class ToolboxApp:
             combo.pack(side="left")
             combo.bind("<<ComboboxSelected>>", lambda event: self._mode_changed())
         self.auto_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(tab, text="我确认使用自动模式：本批符合条件的模拟链接将自动提交", variable=self.auto_var).pack(anchor="w", pady=10)
+        self.auto_label = ttk.Checkbutton(tab, text="我确认使用自动模式：本批符合条件的模拟链接将自动提交", variable=self.auto_var)
+        self.auto_label.pack(anchor="w", pady=10)
         self.plan_error = tk.StringVar()
         tk.Label(tab, textvariable=self.plan_error, foreground="#b42318", justify="left", wraplength=1000).pack(anchor="w")
         ttk.Button(tab, text="校验方案", command=self.validate_form).pack(anchor="w", pady=5)
@@ -425,6 +450,9 @@ class ToolboxApp:
         self._invalidate()
 
     def _load_form(self, plan):
+        removed = []
+        if getattr(self, "driver_mode", "fake") == "real":
+            plan, removed = filter_real_plan(plan, getattr(self, "capability_states", {}))
         form = plan_to_form(plan)
         for key, var in self.form_vars.items():
             var.set(form[key])
@@ -433,7 +461,7 @@ class ToolboxApp:
         self.mode_var.set(next(k for k, v in MODES.items() if v == form["run_mode"]))
         self.no_entry_var.set("跳过并备注" if form["no_entry"] == "skip_note" else "中止这个链接")
         self.auto_var.set(False)
-        self.plan_error.set("")
+        self.plan_error.set("已取消尚未接入的模块：" + "、".join(MODULE_LABELS[m] for m in removed) if removed else "")
         self._invalidate()
 
     def _plan(self, for_run=False):
@@ -443,6 +471,8 @@ class ToolboxApp:
                     no_entry={"跳过并备注": "skip_note", "中止这个链接": "abort_item"}.get(self.no_entry_var.get(), ""))
         try:
             plan = form_to_plan(form, auto_confirmed=self.auto_var.get(), for_run=for_run)
+            validate_mode_plan(plan, getattr(self, "driver_mode", "fake"),
+                               getattr(self, "capability_states", {}), getattr(self, "registry_error", ""))
         except PlanError as exc:
             self.plan_error.set(str(exc))
             raise
@@ -504,7 +534,8 @@ class ToolboxApp:
         self.precheck_result = None
         self.seen_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(tab, text="我已查看本次预检结果，了解无素材、不合格和待人工链接会被跳过", variable=self.seen_var).pack(anchor="w", pady=8)
-        ttk.Button(tab, text="按当前方案开始模拟运行", command=self.start_run).pack(anchor="w")
+        self.start_button = ttk.Button(tab, text="按当前方案开始模拟运行", command=self.start_run)
+        self.start_button.pack(anchor="w")
 
     def _invalidate(self):
         self.check_revision = getattr(self, "check_revision", 0) + 1
@@ -581,6 +612,7 @@ class ToolboxApp:
         for label, command in (("暂停", "pause"), ("继续", "resume"), ("停止", "stop")):
             ttk.Button(bar, text=label, command=lambda cmd=command: self._control_run(cmd)).pack(side="left", padx=5)
         practice = ttk.LabelFrame(tab, text="仅模拟模式可用的练习选项", padding=8)
+        self.practice_frame = practice
         practice.pack(fill="x", pady=(0, 6))
         ttk.Label(practice, text="模拟场景").pack(side="left", padx=(0, 5))
         self.scenario_var = tk.StringVar(value="正常成功")
@@ -636,18 +668,40 @@ class ToolboxApp:
         self._set_alert("")
         self.log_formatter = EventLogFormatter()
         self.summary_var.set("")
-        self.status.set("正在启动本批模拟运行…")
+        self.status.set("正在进行真实模式只读自检…" if getattr(self, "driver_mode", "fake") == "real" else "正在启动本批模拟运行…")
         self.current_run = None
         self.notebook.select(self.tabs["运行"])
-        self._send("start", self._finished, **context, precheck_token=token, confirm_auto=self.auto_var.get(), scenario=SCENARIOS[self.scenario_var.get()])
+        self._send("start", self._finished, **context, precheck_token=token, confirm_auto=self.auto_var.get(), scenario=(SCENARIOS[self.scenario_var.get()] if getattr(self, "driver_mode", "fake") == "fake" else None))
 
     def _event(self, event):
         kind = event.get("type", "")
-        if kind in ("ready", "closed"):
+        if kind in ("ready", "closed", "mode_changed"):
+            return
+        if kind == "selfcheck_confirmation":
+            if self.running and not self.closing:
+                self._selfcheck_confirmation(event)
+            return
+        if kind == "selfcheck_confirmation_closed":
+            if self.confirm_window and self.confirm_request_id == event.get("request_id"):
+                self.confirm_window.destroy()
+                self.confirm_window = None
+                self.confirm_request_id = None
+            return
+        if kind == "browser_status":
+            if not self.closing:
+                self.status.set(event.get("message", ""))
+                self._set_alert(event.get("message", ""))
+            self._append_log([event.get("message", "")])
+            return
+        if kind == "shop_confirmed":
+            self.confirmed_shop = event.get("shop_name", "")
+            self._update_mode_view()
             return
         if kind == "confirmation" and (not self.running or self.closing):
             return
         status = run_status_text(event)
+        if getattr(self, "driver_mode", "fake") == "real" and kind in ("run_started", "resumed"):
+            status = "本批真实运行已开始。" if kind == "run_started" else "已继续真实运行。"
         if status and not self.closing:
             self.status.set(status)
         if not hasattr(self, "log_formatter"):
@@ -681,7 +735,7 @@ class ToolboxApp:
         if kind in ("wait_end", "resumed", "batch_end"):
             self.countdown_var.set("下一个：无等待")
         if kind in ("attention", "save_unknown", "close_failed"):
-            self._set_alert("需要核查：{}\n提交前遇到验证码或登录问题：处理现场后重新预检运行。提交后结果不明：等待回读结果；仍待人工时到“待人工”登记核查结论。本次为模拟，无需打开真实店铺。".format(event.get("message") or event.get("reason") or "请查看日志"))
+            self._set_alert(attention_message(event, getattr(self, "driver_mode", "fake")))
         if kind == "run_finished" and self.confirm_window:
             self.confirm_window.destroy()
             self.confirm_window = None
@@ -705,11 +759,25 @@ class ToolboxApp:
         win = tk.Toplevel(self.root)
         self.confirm_window = win
         self.confirm_request_id = event["request_id"]
-        win.title("逐品确认 · 仅模拟")
+        win.title("逐品确认 · 真实店铺" if event["evidence"].get("driver") == "real" else "逐品确认 · 仅模拟")
         win.geometry("780x580")
         win.transient(self.root)
         box = text_box(win, 22)
-        set_text(box, confirmation_text(event["evidence"]))
+        evidence = event["evidence"]
+        content = confirmation_text(evidence)
+        chart_error = ""
+        size_row = next((row for row in evidence.get("modules", []) if row.get("module") == "size_chart"), None)
+        if evidence.get("driver") == "real" and size_row is not None:
+            try:
+                fingerprint = size_row.get("fingerprint")
+                if not isinstance(fingerprint, str) or not fingerprint:
+                    raise ValueError("本次素材指纹缺失，请跳过并重新预检")
+                content += "\n\n" + load_confirmation_chart(evidence.get("material_dir", ""),
+                    expected_fingerprint=fingerprint, item_id=evidence.get("item_id"))
+            except (OSError, ValueError, TypeError) as exc:
+                chart_error = "完整尺码表无法读取，本次不能提交：{}".format(exc)
+                content += "\n\n" + chart_error
+        set_text(box, content)
         def answer(decision):
             self._send("confirm", lambda result: None, request_id=event["request_id"], decision=decision)
             win.destroy()
@@ -718,7 +786,7 @@ class ToolboxApp:
                 self.confirm_request_id = None
         bar = ttk.Frame(win, padding=10)
         bar.pack(fill="x")
-        ttk.Button(bar, text="提交", command=lambda: answer("submit")).pack(side="left", padx=10)
+        ttk.Button(bar, text="提交", command=lambda: answer("submit"), state="disabled" if chart_error else "normal").pack(side="left", padx=10)
         ttk.Button(bar, text="跳过", command=lambda: answer("skip")).pack(side="left")
         win.protocol("WM_DELETE_WINDOW", lambda: answer("skip"))
 
@@ -728,7 +796,7 @@ class ToolboxApp:
             self.confirm_window.destroy()
             self.confirm_window = None
             self.confirm_request_id = None
-        self.current_run = result["run_id"]
+        self.current_run = result.get("run_id")
         self.report_path = result.get("report_path")
         summary = batch_result_text(result)
         self.summary_var.set(summary)
@@ -737,27 +805,31 @@ class ToolboxApp:
         self.countdown_var.set("下一个：无等待")
         self.progress_var.set("本批结束 · 已记录 {} / {} 个链接".format(len(result.get("items", [])), getattr(self, "run_total", 0)))
         self.refresh()
-        self.run_var.set(result["run_id"])
+        self.run_var.set(result.get("run_id") or "")
 
     def select_report(self):
         row = self.runs_by_id.get(self.run_var.get(), {})
         self.report_path = row.get("report_path")
         if row:
             result = self.reader.run_result(self.run_var.get())
-            self.summary_var.set(batch_result_text(result))
+            prefix = ""
+            if row.get("driver"):
+                prefix = "{} · 店铺：{}\n".format("真实模式" if row["driver"] == "real" else "模拟模式", row.get("shop_name") or "未记录")
+            self.summary_var.set(prefix + batch_result_text(result))
         else:
             self.summary_var.set("")
 
     def export_report(self):
         run_id = self.run_var.get()
         if not run_id:
-            self._error("请先完成一批模拟运行，再选择要导出的运行记录。")
+            self._error("请先完成一批运行，再选择要导出的运行记录。")
             return
         self._send("export", lambda result: (setattr(self, "report_path", result["path"]), self.status.set("报告已导出")), run_id=run_id)
 
     def _build_attention(self):
         tab = self.tabs["待人工"]
-        ttk.Label(tab, text=ATTENTION_HELP, wraplength=1040).pack(anchor="w")
+        self.attention_help_label = ttk.Label(tab, text=ATTENTION_HELP, wraplength=1040)
+        self.attention_help_label.pack(anchor="w")
         self.attention_tree = table(tab, [("item_id", "宝贝ID", 140), ("modules", "涉及模块", 200), ("reason", "原因", 360), ("platform", "平台原文", 300)], 14)
         bar = ttk.Frame(tab)
         bar.pack(fill="x")
@@ -783,7 +855,8 @@ class ToolboxApp:
             return
         row = self.attention_by_id[ids[0]]
         if row["pre_submit"]:
-            self._error("此链接在提交前中止，没有需要核查的提交结果。" + row["guidance"] + "本次是模拟场景，可切换到“正常成功”后重新预检运行。")
+            extra = "本次是模拟场景，可切换到“正常成功”后重新预检运行。" if getattr(self, "driver_mode", "fake") == "fake" else "请到浏览器处理验证、登录或店铺问题，再重新预检运行。"
+            self._error("此链接在提交前中止，没有需要核查的提交结果。" + row["guidance"] + extra)
             return
         self.manual_dialog(ids[0], action, row["modules"])
 
@@ -794,6 +867,7 @@ class ToolboxApp:
             self._error("上次提交结果未确认，请到“待人工”先登记已保存或未保存的核查结论，再决定是否重置。")
             return
         win = tk.Toplevel(self.root)
+        self.task_windows.append(win)
         win.title("登记核查结论" if action == "resolve" else "重置为待办")
         win.geometry("670x420")
         frame = ttk.Frame(win, padding=15)
@@ -802,7 +876,7 @@ class ToolboxApp:
         outcome = tk.StringVar(value="未保存")
         module_vars = {}
         if action == "resolve":
-            ttk.Label(frame, text="已保存：按上次提交的素材标记完成。未保存：退回待办，下次重新预检。\n这里登记人工结论，不自动访问页面；模拟练习请根据场景选择。", wraplength=620).pack(anchor="w", pady=8)
+            ttk.Label(frame, text="已保存：按上次提交的素材标记完成。未保存：退回待办，下次重新预检。\n这里登记人工结论，不自动访问页面；请核对本次模式和上次提交结果。", wraplength=620).pack(anchor="w", pady=8)
             ttk.Combobox(frame, textvariable=outcome, values=["已保存", "未保存"], state="readonly").pack(anchor="w")
         else:
             ttk.Label(frame, text="勾选要重新更换的模块。不会立即保存页面；下次运行才处理。").pack(anchor="w", pady=8)
@@ -844,16 +918,179 @@ class ToolboxApp:
 
     def _build_settings(self):
         tab = self.tabs["设置"]
-        ttk.Label(tab, text="页面驱动").pack(anchor="w", pady=5)
-        driver = tk.StringVar(value="fake")
-        ttk.Radiobutton(tab, text="模拟驱动", variable=driver, value="fake").pack(anchor="w")
-        ttk.Radiobutton(tab, text="真实驱动 — 尚未接入", variable=driver, value="real", state="disabled").pack(anchor="w")
-        ttk.Label(tab, text="数据目录：{}\n状态库、运行记录、报告、方案和窗口设置均保存在此。".format(self.service.db_path.parent), wraplength=1000).pack(anchor="w", pady=20)
-        ttk.Button(tab, text="打开数据目录", command=lambda: self.open_path(self.service.db_path.parent)).pack(anchor="w")
-        ttk.Label(tab, text="程序会记住上次素材根目录、有效方案和窗口大小。\n此版本供模拟练习；浏览器、真实店铺、系统通知和安装包尚未接入。", wraplength=1000).pack(anchor="w", pady=20)
+        ttk.Label(tab, text="工作模式（任务和运行记录分别保存）").pack(anchor="w", pady=5)
+        self.driver_var = tk.StringVar(value="fake")
+        for value, label in (("fake", "模拟模式"), ("real", "真实模式")):
+            ttk.Radiobutton(tab, text=label, variable=self.driver_var, value=value,
+                            command=self.switch_mode).pack(anchor="w")
+        self.browser_frame = ttk.LabelFrame(tab, text="真实模式浏览器设置", padding=12)
+        self.browser_connection = tk.StringVar(value="launch")
+        ttk.Radiobutton(self.browser_frame, text="程序自己启动浏览器（Windows：Edge；macOS：Chrome）",
+                        variable=self.browser_connection, value="launch", command=self._browser_connection_changed).pack(anchor="w")
+        ttk.Radiobutton(self.browser_frame, text="接入已经开着的浏览器",
+                        variable=self.browser_connection, value="cdp", command=self._browser_connection_changed).pack(anchor="w")
+        address = ttk.Frame(self.browser_frame)
+        address.pack(fill="x", pady=8)
+        ttk.Label(address, text="调试地址").pack(side="left")
+        self.browser_address = tk.StringVar()
+        self.browser_address_entry = ttk.Entry(address, textvariable=self.browser_address, width=55)
+        self.browser_address_entry.pack(side="left", padx=8)
+        self.browser_error = tk.StringVar()
+        tk.Label(self.browser_frame, textvariable=self.browser_error, foreground="#b42318", wraplength=950).pack(anchor="w")
+        ttk.Button(self.browser_frame, text="保存浏览器设置", command=self.save_browser_settings).pack(anchor="w")
+        self.data_path_var = tk.StringVar()
+        ttk.Label(tab, textvariable=self.data_path_var, wraplength=1000).pack(anchor="w", pady=20)
+        ttk.Button(tab, text="打开当前模式数据目录", command=lambda: self.open_path(self.service.db_path.parent)).pack(anchor="w")
+        ttk.Label(tab, text="程序会记住上次工作模式、素材根目录、有效方案和窗口大小。\n"
+                  "真实模式会修改正在出售的链接。尺寸表目前只在一个类目、一个链接上验证过。",
+                  wraplength=1000).pack(anchor="w", pady=20)
+        self._browser_connection_changed()
+
+    def _browser_connection_changed(self):
+        self.browser_address_entry.configure(state="normal" if self.browser_connection.get() == "cdp" else "disabled")
+
+    def save_browser_settings(self):
+        if not self._idle():
+            return
+        try:
+            browser = browser_form(self.browser_connection.get(), self.browser_address.get())
+        except ValueError as exc:
+            self.browser_error.set(str(exc))
+            return
+        def saved(settings):
+            self.settings = settings
+            self.browser_error.set("")
+            self.confirmed_shop = ""
+            self._update_mode_view()
+            self._invalidate()
+            self.status.set("浏览器设置已保存，下次运行先自检并确认店铺。")
+        self._send("settings_save", saved, settings=dict(self.settings, browser=browser))
+
+    def switch_mode(self):
+        current = getattr(self, "driver_mode", "fake")
+        requested = self.driver_var.get()
+        if requested == current:
+            return
+        if not self._idle():
+            self.driver_var.set(current)
+            return
+        if self.review_window and not self.review_window.closed:
+            self.driver_var.set(current)
+            self._error("请先完成或关闭尺码审核窗口，再切换模式。")
+            return
+        confirmed = requested != "real" or messagebox.askyesno("切换到真实模式", REAL_MODE_CONFIRMATION, parent=self.root)
+        if not confirmed:
+            self.driver_var.set(current)
+            return
+        self.mode_switching = True
+        self._send("mode_switch", self._switched_mode, driver=requested, confirmed=confirmed)
+
+    def _switched_mode(self, result):
+        self.mode_switching = False
+        self.driver_mode = result["driver"]
+        self.settings["driver"] = self.driver_mode
+        if hasattr(self, "auto_var"):
+            self.auto_var.set(False)
+        self.confirmed_shop = ""
+        for window in getattr(self, "task_windows", []):
+            if window.winfo_exists():
+                window.destroy()
+        self.task_windows = []
+        if self.reader:
+            self.reader.close()
+        self.reader = GuiReader(result["db_path"])
+        self.current_run = None
+        self.report_path = None
+        self.processed = set()
+        self.last_selection = ()
+        self.tasks_tree.selection_set([])
+        self.precheck_result = None
+        self._invalidate()
+        self._render_precheck()
+        self.run_var.set("")
+        self.summary_var.set("")
+        self.progress_var.set("尚未开始")
+        self.countdown_var.set("下一个：无等待")
+        self._set_alert("")
+        self.log_formatter = EventLogFormatter()
+        set_text(self.run_log, "")
+        set_text(self.import_log, "已切换任务数据源，请在当前模式下导入要处理的链接。")
+        self._update_mode_view()
+        self.refresh()
+        self._send("capabilities", self._capabilities_loaded)
+        self.status.set(mode_identity(self.driver_mode)["tasks"] + "；请重新预检。")
+
+    def _capabilities_loaded(self, result):
+        self.capability_states = result.get("modules", {})
+        self.registry_error = result.get("registry_error", "")
+        removed = []
+        for name, control in self.module_checks.items():
+            state = self.capability_states.get(name, "unavailable") if self.driver_mode == "real" else "verified"
+            suffix = {"unavailable": "（尚未接入）", "dry": "（仅演练）", "verified": ""}.get(state, "（尚未接入）")
+            control.configure(text=MODULE_LABELS[name] + suffix, state="disabled" if state == "unavailable" else "normal")
+            if state == "unavailable" and self.module_vars[name].get():
+                self.module_vars[name].set(False)
+                removed.append(name)
+        if removed:
+            self.plan_error.set("已取消尚未接入的模块：" + "、".join(MODULE_LABELS[name] for name in removed))
+        elif self.registry_error and self.driver_mode == "real":
+            self.plan_error.set(self.registry_error + "；已接入模块仍可演练。")
+        self._invalidate()
+
+    def _update_mode_view(self):
+        identity = mode_identity(self.driver_mode, self.confirmed_shop)
+        self.root.title(identity["title"])
+        self.mode_banner.configure(text=identity["banner"], background=identity["background"], foreground=identity["foreground"])
+        self.task_mode_var.set(identity["tasks"])
+        self.driver_var.set(self.driver_mode)
+        self.data_path_var.set("当前模式数据目录：{}\n状态库、运行记录、留底、报告和预传台账分别保存；方案、窗口设置共用。".format(self.service.db_path.parent))
+        if self.driver_mode == "real":
+            self.practice_frame.pack_forget()
+            self.browser_frame.pack(fill="x", pady=12)
+        else:
+            self.practice_frame.pack(fill="x", after=self.run_controls, pady=(0, 6))
+            self.browser_frame.pack_forget()
+        self.start_button.configure(text="按当前方案开始运行（先自检）" if self.driver_mode == "real" else "按当前方案开始模拟运行")
+        self.auto_label.configure(text="我确认使用自动模式：本批符合条件的{}链接将自动提交".format("真实店铺" if self.driver_mode == "real" else "模拟"))
+        help_text = ATTENTION_HELP
+        if self.driver_mode == "real":
+            help_text = help_text.replace("本阶段为模拟模式，提示和保存结果均来自假驱动。", "真实模式：请在浏览器核对店铺和提交结果，不确定时不要登记已保存。")
+        self.attention_help_label.configure(text=help_text)
+
+    def _selfcheck_confirmation(self, event):
+        evidence = event["evidence"]
+        win = tk.Toplevel(self.root)
+        self.confirm_window = win
+        self.confirm_request_id = event["request_id"]
+        win.title("真实模式 · 确认店铺及只读自检结果")
+        win.geometry("800x570")
+        win.transient(self.root)
+        set_text(text_box(win, 21), selfcheck_text(evidence))
+        self.status.set("只读自检已通过，等待确认店铺后开始运行。")
+        def answer(confirmed):
+            if confirmed:
+                self.confirmed_shop = evidence.get("shop_name", "")
+                self._update_mode_view()
+            self._send("selfcheck_confirm", lambda result: None, request_id=event["request_id"], confirmed=confirmed)
+            win.destroy()
+            if self.confirm_request_id == event["request_id"]:
+                self.confirm_window = None
+                self.confirm_request_id = None
+        bar = ttk.Frame(win, padding=12)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="确认店铺，开始本批运行", command=lambda: answer(True)).pack(side="left", padx=8)
+        ttk.Button(bar, text="取消，不运行", command=lambda: answer(False)).pack(side="left")
+        win.protocol("WM_DELETE_WINDOW", lambda: answer(False))
 
     def _restore_settings(self, settings):
         self.settings = settings
+        if hasattr(self, "driver_var"):
+            self.driver_mode = settings.get("driver", getattr(self, "driver_mode", "fake"))
+            self._update_mode_view()
+            browser = settings.get("browser", {})
+            self.browser_connection.set(browser.get("connection", "launch"))
+            self.browser_address.set(browser.get("cdp_url") or "")
+            self._browser_connection_changed()
         self.last_root = settings.get("material_root", "")
         geometry = settings.get("geometry", "")
         if geometry:
@@ -870,7 +1107,7 @@ class ToolboxApp:
 
     def open_path(self, path):
         if not path:
-            self._error("还没有可打开的报告，请先完成一批模拟运行。")
+            self._error("还没有可打开的报告，请先完成一批运行。")
             return
         self._send("open_path", lambda result: None, path=str(path))
 

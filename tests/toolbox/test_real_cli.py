@@ -58,8 +58,9 @@ def test_real_cli_dry_lifecycle_and_browser_parameters(tmp_path, monkeypatch, ca
         is_fake = False
         implemented_modules = frozenset(("size_chart",))
 
-        def __init__(self, session, output_dir=None, status_callback=None):
+        def __init__(self, session, output_dir=None, status_callback=None, template_path=None):
             super().__init__()
+            self.template_path = template_path
             drivers.append(self)
 
         async def open(self, item_id):
@@ -79,10 +80,12 @@ def test_real_cli_dry_lifecycle_and_browser_parameters(tmp_path, monkeypatch, ca
     assert main(common + ["run", "--driver", "real", "--mode", "dry",
                           "--plan", str(size_plan(tmp_path)), "--browser-connection", "cdp",
                           "--cdp-url", "http://127.0.0.1:19222",
+                          "--size-chart-template", str(tmp_path / "template.xls"),
                           "--expected-shop-name", "预期店铺"]) == (2 if close_error else 0)
     assert sessions[0].settings.connection == "cdp"
     assert sessions[0].settings.cdp_url == "http://127.0.0.1:19222"
     assert sessions[0].settings.expected_shop_name == "预期店铺"
+    assert drivers[0].template_path == tmp_path / "template.xls"
     assert sessions[0].closed
     assert sessions[0].loop is drivers[0].loop
     assert drivers[0].count("submit") == 0
@@ -103,4 +106,19 @@ def test_real_cli_rejects_scenarios_and_bad_browser_settings_without_database(tm
     assert main(common + ["--scenario", "unused.json"]) == 2
     assert main(common + ["--browser-connection", "cdp"]) == 2
     assert main(common + ["--cdp-url", "http://127.0.0.1:19222"]) == 2
+    assert not db.exists()
+
+
+def test_real_cli_missing_template_fails_before_database_or_page(tmp_path, monkeypatch, capsys):
+    from toolbox.core import browser
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError('模板缺失时禁止打开页面')
+
+    monkeypatch.setattr(browser.BrowserSession, 'new_page', forbidden)
+    db = tmp_path / 'never.sqlite3'
+    assert main(['--db', str(db), 'run', '--driver', 'real', '--mode', 'dry',
+                 '--plan', str(size_plan(tmp_path)), '--size-chart-template',
+                 str(tmp_path / 'missing.xls')]) == 2
+    assert '尺寸表模板文件不存在' in capsys.readouterr().err
     assert not db.exists()

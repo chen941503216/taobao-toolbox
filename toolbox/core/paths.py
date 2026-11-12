@@ -3,6 +3,17 @@ import os
 from pathlib import Path
 
 
+def size_chart_template_path(path=None):
+    """按包内位置定位模板；分发时须保留 toolbox/assets 下的资源。"""
+    # 从模块文件定位也适用于保留包目录的冻结分发，不依赖启动时的 cwd。
+    template = (Path(path).expanduser() if path is not None else
+                Path(__file__).resolve().parents[1] / "assets" / "尺码模板.xls")
+    template = template.resolve()
+    if not template.is_file():
+        raise ValueError("尺寸表模板文件不存在或不是文件：{}；请检查模板路径或分发资源".format(template))
+    return template
+
+
 def data_dir():
     if os.name == "nt":
         base = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local")))

@@ -34,6 +34,16 @@ class ShopLocator:
             return 0
         raise AssertionError("未预期的选择器：" + self.selector)
 
+    async def wait_for(self, *, state, timeout):
+        assert self.selector == SHOP_SELECTOR
+        assert state == "visible"
+        self.page.calls.append(("shop_wait", {"state": state, "timeout": timeout}))
+        # 推进虚拟时钟，绝不等待真实时间或启动浏览器。
+        if not self.page.shop_present or self.page.shop_appears_after_ms > timeout:
+            self.page.elapsed_ms += timeout
+            raise TimeoutError("模拟店铺名在等待期限内未出现")
+        self.page.elapsed_ms += self.page.shop_appears_after_ms
+
     async def inner_text(self, **kwargs):
         assert self.selector == SHOP_SELECTOR
         self.page.calls.append(("shop_text", kwargs))
@@ -49,10 +59,12 @@ class ShopLocator:
 
 
 class ShopPage:
-    def __init__(self, text="预期店铺", present=True, error=False):
+    def __init__(self, text="预期店铺", present=True, error=False, appears_after_ms=0):
         self.shop_text = text
         self.shop_present = present
         self.shop_error = error
+        self.shop_appears_after_ms = appears_after_ms
+        self.elapsed_ms = 0
         self.url = "about:blank"
         self.frames = []
         self.calls = []
@@ -121,10 +133,39 @@ def test_matching_shop_is_reported_once_and_allows_page_check(tmp_path):
     assert driver.shop_name == "预期店铺"
     assert messages == ["当前登录店铺：预期店铺"]
     assert page.calls.count(("locator", SHOP_SELECTOR)) == 1
+    assert page.calls.count(("shop_wait", {"state": "visible", "timeout": 15000})) == 1
     assert page.calls.count(("shop_text", {"timeout": 2000})) == 1
     assert page.calls.index(("load", "domcontentloaded")) < page.calls.index(("locator", SHOP_SELECTOR))
     assert not page.modifications
     assert not page.closed
+
+
+def test_delayed_shop_name_is_read_after_appearing_without_real_wait(tmp_path):
+    page = ShopPage(" 预期店铺 ", appears_after_ms=3000)
+    driver = RealDriver(ShopSession([page], "预期店铺"), output_dir=tmp_path)
+
+    asyncio.run(driver.open(ITEM))
+
+    assert page.elapsed_ms == 3000
+    assert driver.shop_name == "预期店铺"
+    wait = ("shop_wait", {"state": "visible", "timeout": 15000})
+    read = ("shop_text", {"timeout": 2000})
+    assert page.calls.index(wait) < page.calls.index(read)
+    assert not page.closed
+    assert not page.modifications
+
+
+def test_missing_shop_name_times_out_at_fifteen_seconds_without_real_wait(tmp_path):
+    page = ShopPage(present=False)
+    driver = RealDriver(ShopSession([]), output_dir=tmp_path)
+    driver.page = page
+
+    assert asyncio.run(driver.read_shop_name()) == ""
+
+    assert page.elapsed_ms == 15000
+    assert page.calls.count(("shop_wait", {"state": "visible", "timeout": 15000})) == 1
+    assert not any(call[0] == "shop_text" for call in page.calls)
+    assert not page.modifications
 
 
 @pytest.mark.parametrize("page", [None, "missing", "error", "blank"])
@@ -149,6 +190,8 @@ def test_no_expected_shop_only_records_without_blocking(tmp_path, expected, actu
     assert messages == ["当前登录店铺：" + (actual or "未读取到")]
     assert not page.closed
     assert not page.modifications
+    if not actual:
+        assert page.elapsed_ms == 15000
 
 
 @pytest.mark.parametrize("case", ["wrong", "missing", "error", "blank"])
@@ -200,6 +243,8 @@ def test_wrong_or_unreadable_shop_stops_batch_before_any_page_modification(tmp_p
     assert not first.modifications and not second.calls and not second.modifications
     assert driver.shop_name == ("另一店铺" if case == "wrong" else "")
     assert messages == ["当前登录店铺：" + (driver.shop_name or "未读取到")]
+    if case == "missing":
+        assert first.elapsed_ms == 15000
 
 
 def test_reopening_reads_shop_again_and_does_not_keep_previous_name(tmp_path):

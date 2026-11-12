@@ -5,12 +5,11 @@
 """
 import functools
 import random
-import tempfile
 import time
 from pathlib import Path
 
 from toolbox.compat import sanitize, setup_legacy_paths
-from toolbox.core.paths import data_dir
+from toolbox.core.paths import data_dir, size_chart_template_path
 from toolbox.core.validation import validate_item_id
 from toolbox.engine.driver import DriverError
 from toolbox.models import MODULE_ORDER
@@ -80,7 +79,9 @@ class RealDriver:
     implemented_modules = frozenset(('size_chart',))
 
     def __init__(self, session=None, *, output_dir=None, status_callback=None,
-                 clock=time.monotonic, random_uniform=random.uniform):
+                 clock=time.monotonic, random_uniform=random.uniform, template_path=None):
+        # 配置错误在创建会话或打开任何页面之前暴露。
+        self.template_path = size_chart_template_path(template_path)
         if session is None:
             from toolbox.core.browser import BrowserSession
             session = BrowserSession(status_callback=status_callback)
@@ -138,10 +139,10 @@ class RealDriver:
         if self.page is None:
             return ''
         try:
-            # 依据：真实页面探查记录第 7 条；构建哈希后缀不能写死。
+            # 依据：真实页面探查记录第 7、11 条；构建哈希后缀不能写死。
+            # 编辑页就绪不保证店铺区域已渲染，最多等 15 秒再读取。
             names = self.page.locator('[class*="UserArea_shopName"]')
-            if not await names.count():
-                return ''
+            await names.first.wait_for(state='visible', timeout=15000)
             return (await names.first.inner_text(timeout=2000) or '').strip()
         except Exception:
             return ''
@@ -151,6 +152,8 @@ class RealDriver:
         validate_item_id(item_id)
         if self.page is not None:
             raise DriverError('add_failed', '已有未关闭编辑页，不能打开另一个链接')
+        # 构造后资源也可能被移走；每次开页前重新检查。
+        size_chart_template_path(self.template_path)
         self.item_id = item_id
         self.shop_name = ''
         self.expected_chart = None
@@ -301,9 +304,10 @@ class RealDriver:
     async def add(self, module, material):
         self._module(module)
         chart = self._chart(material)
+        template = size_chart_template_path(self.template_path)
         page = self.page
         upload_btn = await self._entry()
-        # 以下页面步骤全部来自 taobao_flow._open_publish_and_upload，顺序/等待不变。
+        # 以下页面步骤来自 taobao_flow._open_publish_and_upload；除下载外顺序/等待不变。
         await self._enable_range_mode(chart)
         await self._pause(1.2, 3.0)
         await upload_btn.scroll_into_view_if_needed()
@@ -316,16 +320,12 @@ class RealDriver:
         await self._pause(0.8, 2.0)
         await self._guard()
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory() as td:
-            async with page.expect_download(timeout=30000) as download_info:
-                await dlg.get_by_text('点此下载模版').click(force=True)
-            template = Path(td) / 'cat_template.xls'
-            download = await download_info.value
-            await download.save_as(str(template))
-            # 纯逻辑直接导入调用，不复制模板手术或数值归一化。
-            xls_path, dropped, unmatched = write_surgery(chart, self.item_id or '尺码表', self.output_dir, template)
-            if dropped or unmatched:
-                raise DriverError('add_failed', '官方模板生成丢失字段或尺码，停止上传')
+        # 对旧流程的偏离：依据真实页面探查记录第 10 条及「用户更正」，
+        # 官方模板可复用并追加列头，改用包内/配置的模板，不再点击或等待下载。
+        # 仍直接调用模板手术；不支持的尺码由原函数明确拒绝，不上传。
+        xls_path, dropped, unmatched = write_surgery(chart, self.item_id or '尺码表', self.output_dir, template)
+        if dropped or unmatched:
+            raise DriverError('add_failed', '官方模板生成丢失字段或尺码，停止上传')
         await self._pause(1.5, 3.5)
         self._target()
         await self._guard()

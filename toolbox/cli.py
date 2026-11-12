@@ -56,6 +56,8 @@ def parser():
     run.add_argument("--browser-channel", choices=("msedge", "chrome"),
                      help="启动的浏览器；默认 Windows Edge、macOS Chrome")
     run.add_argument("--expected-shop-name", help="真实驱动：预期店铺名；不一致或读不到时停整批")
+    run.add_argument("--size-chart-template", type=Path,
+                     help="真实驱动：尺寸表模板路径；默认使用包内 assets/尺码模板.xls")
     sub.add_parser("status", help="读取任务及七个模块状态")
     report = sub.add_parser("report", help="重新导出某次运行的 Excel 报告")
     report.add_argument("--run-id", help="省略则导出最近一次运行")
@@ -182,6 +184,7 @@ def execute(args):
             session = BrowserSession(settings, status_callback=lambda message: _events({
                 "type": "browser_status", "message": message}))
             driver = RealDriver(session, output_dir=(args.run_dir or args.db.parent / "runs") / "real",
+                                template_path=args.size_chart_template,
                                 status_callback=lambda message: _events({"type": "browser_status", "message": message}))
         else:
             driver = FakeDriver(**scenario)

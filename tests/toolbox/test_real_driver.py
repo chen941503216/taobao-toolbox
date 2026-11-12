@@ -80,30 +80,6 @@ class Locator:
         self.page.snapshot = deepcopy(SNAPSHOT)
 
 
-class Download:
-    def __init__(self, page):
-        self.page = page
-
-    async def save_as(self, path):
-        self.page.calls.append(('download', path))
-        Path(path).write_bytes(b'template')
-
-
-class DownloadContext:
-    def __init__(self, page):
-        self.page = page
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *args):
-        return False
-
-    @property
-    def value(self):
-        return asyncio.sleep(0, result=Download(self.page))
-
-
 class Page:
     def __init__(self, clock=None):
         self.url = URL
@@ -174,8 +150,7 @@ class Page:
         self.clock.value += milliseconds / 1000
 
     def expect_download(self, **kwargs):
-        self.calls.append(('expect_download', kwargs))
-        return DownloadContext(self)
+        raise AssertionError('添加尺寸表不应等待下载')
 
     def is_closed(self):
         return self.closed
@@ -308,9 +283,11 @@ def test_all_other_modules_reject_without_page_calls(module, action):
     assert value.page.calls == []
 
 
-def surgery_stub(monkeypatch, dropped=False):
+def surgery_stub(monkeypatch, dropped=False, calls=None, template_path=None):
     def surgery(chart, name, directory, template):
-        assert template.read_bytes() == b'template'
+        assert template == (template_path or real.size_chart_template_path())
+        if calls is not None:
+            calls.append(('generate', str(template)))
         output = directory / 'output.xls'
         output.write_bytes(b'output')
         return output, (['衣长'] if dropped else []), []
@@ -318,18 +295,47 @@ def surgery_stub(monkeypatch, dropped=False):
 
 
 def test_add_order_and_original_pacing(tmp_path, monkeypatch):
-    surgery_stub(monkeypatch)
     value = driver(tmp_path=tmp_path)
+    surgery_stub(monkeypatch, calls=value.page.calls)
     run(value.add('size_chart', material()))
-    actions = [c[0:2] for c in value.page.calls if c[0] in ('click', 'download', 'file')]
-    assert actions[0] == ('click', 'button.upload-button')
-    assert actions[1] == ('click', '点此下载模版')
-    assert actions[2][0] == 'download'
-    assert actions[3] == ('file', str(tmp_path / 'output.xls'))
-    assert actions[4] == ('click', '确定')
+    actions = [c[0:2] for c in value.page.calls if c[0] in ('click', 'download', 'generate', 'file')]
+    assert actions == [('click', 'button.upload-button'),
+                       ('generate', str(value.template_path)),
+                       ('file', str(tmp_path / 'output.xls')),
+                       ('click', '确定')]
+    dialog_wait = ('wait', '.next-dialog', {'state': 'visible', 'timeout': 15000})
+    file_wait = ('wait', 'input[type=file][accept=".xls,.xlsx"]', {'state': 'attached', 'timeout': 10000})
+    assert value.page.calls.index(dialog_wait) < value.page.calls.index(file_wait)
+    assert value.page.calls.index(file_wait) < value.page.calls.index(actions[1])
     assert [c[1] for c in value.page.calls if c[0] == 'pause'] == [1200, 800, 1500, 800]
     assert value.expected_chart.headers == ['尺寸', '衣长']
     assert not any(c == ('click', '提交宝贝信息') for c in value.page.calls)
+
+
+def test_add_uses_configured_template_without_download(tmp_path, monkeypatch):
+    template = tmp_path / 'custom.xls'
+    template.write_bytes(real.size_chart_template_path().read_bytes())
+    page = Page()
+    value = real.RealDriver(Session(page), output_dir=tmp_path, template_path=template,
+                            clock=page.clock, random_uniform=lambda lo, hi: lo)
+    value.page, value.item_id = page, ITEM
+    surgery_stub(monkeypatch, calls=page.calls, template_path=template)
+    run(value.add('size_chart', material()))
+    assert ('generate', str(template)) in page.calls
+    assert ('click', '点此下载模版') not in page.calls
+
+
+@pytest.mark.parametrize('sizes', [['3XL'], ['S', '3XL']])
+def test_add_unsupported_size_stops_before_selecting_file(tmp_path, sizes):
+    value = driver(tmp_path=tmp_path)
+    chart_material = material()
+    chart_material.payload['rows'] = [[size, '60'] for size in sizes]
+    with pytest.raises(DriverError, match='模板不支持以下尺码：3XL') as error:
+        run(value.add('size_chart', chart_material))
+    assert error.value.kind == 'add_failed'
+    assert not any(c[0] == 'file' or c == ('click', '确定') or
+                   c == ('click', '提交宝贝信息') for c in value.page.calls)
+    assert list(tmp_path.glob('*.xls')) == []
 
 
 def test_range_mode_uses_existing_script_before_upload(tmp_path, monkeypatch):

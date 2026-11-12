@@ -1,4 +1,4 @@
-"""尺码表保存校验的逐步异步适配；选择器、监听脚本和文案与原实现一致。"""
+"""商品保存校验的异步适配；有尺寸表时保留原表单校验路径。"""
 import copy
 import threading
 import uuid
@@ -18,7 +18,8 @@ async def verify_filled(page, chart):
         raise UploadError(f'无法读取商品尺寸表，未验证填入：{exc}') from exc
 
 
-# 来源：sizechart-tool/uploader/verification.py::pending_result；仅将 Playwright 调用改为 await。
+# 来源：sizechart-tool/uploader/verification.py::pending_result。
+# chart 非空时脚本与原实现完全相同；纯图片提交只省略表单快照读取。
 async def pending_result(page, chart, path, message):
     token = uuid.uuid4().hex
     script = r"""token => { // sizechart-install-save-watch
@@ -55,7 +56,7 @@ async def pending_result(page, chart, path, message):
       state.dispose = () => { observer.disconnect(); document.removeEventListener('click', onClick, true); };
       window.__sizechartSaveWatch = state;
       return true;
-    }""".replace('FORM_FUNCTION', FORM_READER)
+    }""".replace('FORM_FUNCTION', FORM_READER if chart is not None else '() => null')
     try:
         if await page.evaluate(script, token) is not True:
             raise UploadError('无法启用本次保存校验，请保留页面人工核对')
@@ -88,14 +89,16 @@ async def confirm_saved(result):
             raise UploadError(f'平台保存失败：{proof["error"]}')
         if not proof.get('clicked') or not proof.get('success'):
             raise UploadError('尚未检测到本次提交后的明确保存成功提示，请保存后再次检查')
-        assert_chart_matches(proof.get('submitted'), result.expected_chart)
-        await verify_filled(page, result.expected_chart)
+        if result.expected_chart is not None:
+            assert_chart_matches(proof.get('submitted'), result.expected_chart)
+            await verify_filled(page, result.expected_chart)
     except UploadError:
         raise
     except Exception as exc:
         raise UploadError(f'保存证据读取失败，未验证保存：{exc}') from exc
     result.saved = True
-    result.message = '已核对尺码表并验证本次商品保存成功'
+    result.message = ('已核对尺码表并验证本次商品保存成功' if result.expected_chart is not None
+                      else '已验证本次商品保存成功')
     return result
 
 

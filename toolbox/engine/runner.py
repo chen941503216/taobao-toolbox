@@ -396,6 +396,26 @@ class Engine:
                                      screenshot_path=error.screenshot_path, stop_batch=True)
         return result
 
+    async def _validate_driver_materials(self, task, materials, run_id, attempts):
+        """驱动专有限制在等待/开页前检查；不合格不进入页面重试。"""
+        try:
+            await self.driver.validate_materials(task, materials)
+        except DriverError as error:
+            if error.kind not in ("invalid_material", "deterministic"):
+                raise
+            targets = [error.module] if error.module in materials else list(materials)
+            for module in materials:
+                if module not in targets:
+                    self._set(task, module, "pending", run_id, reason="本链接尚未提交", attempt=attempts)
+            for module in targets:
+                await self._result(task, module, "invalid", run_id, reason=str(error),
+                                   error_type=error.kind, action="driver_material_check", attempt=attempts,
+                                   screenshot_path=error.screenshot_path, platform_text=str(error))
+            return self._finish_item(task, run_id, "invalid", "素材不合格，本次未打开链接：" + str(error),
+                                     attempts, action="driver_material_check", error_type=error.kind,
+                                     platform_text=str(error), screenshot_path=error.screenshot_path)
+        return None
+
     async def _run_item(self, task, plan, run_id, checks, close_interventions):
         self.store.record_item(run_id, task.item_id, "running", started_at=self.clock().isoformat(), counted=False)
         await self._emit("item_start", run_id, item_id=task.item_id, result="running")
@@ -422,6 +442,10 @@ class Engine:
             completed = any(self.store.get_module(task.item_id, m)["status"] == "done" for m in enabled)
             reason = "有素材的启用模块均已完成，其余模块无素材，跳过" if completed else "没有需要更换的素材"
             return self._finish_item(task, run_id, "skipped", reason, 0)
+        rejected = await self._validate_driver_materials(
+            task, {module: checks[module] for module in ready}, run_id, 0)
+        if rejected is not None:
+            return rejected
         for attempt in range(1, plan["retry"]["max_attempts"] + 1):
             current, action = None, "open"
             baseline_paths = {}
@@ -440,6 +464,11 @@ class Engine:
                     for current in ready:
                         if fresh[current].status != "ready" or fresh[current].fingerprint != checks[current].fingerprint:
                             raise DriverError("material_changed", "打开链接前素材发生变化或已不合格，请重新预检：" + "；".join(fresh[current].reasons))
+                    current, action = None, "driver_material_check"
+                    rejected = await self._validate_driver_materials(
+                        task, {module: fresh[module] for module in ready}, run_id, attempt - 1)
+                    if rejected is not None:
+                        return rejected
                     current, action = None, "open"
                     record = next(row for row in self.store.list_run_items(run_id) if row["item_id"] == task.item_id)
                     pacing = plan["pacing"]
@@ -611,6 +640,7 @@ class Engine:
                 await self._result(task, module, "attention", run_id, reason="提交后关闭编辑页失败，未继续访问页面", action="close", attempt=attempt)
             return self._finish_item(task, run_id, "attention", "提交后关闭编辑页失败，结果待人工核查", attempt, stop_batch=True)
         try:
+            await self.driver.validate_materials(task, {module: checks[module] for module in prepared})
             await self.driver.open(task.item_id)
             await self.driver.check_page()
         except Exception as exc:

@@ -1,7 +1,7 @@
-"""页面驱动契约。阶段 2 没有真实浏览器实现。"""
-from typing import Any, Dict, Protocol
+"""页面驱动契约：离线素材检查与统一页面事务。"""
+from typing import Any, Dict, Mapping, Protocol
 
-from toolbox.models import Precheck
+from toolbox.models import Precheck, Task
 
 
 ATTENTION_KINDS = frozenset(("captcha", "slider", "login_expired", "account_mismatch", "attention"))
@@ -10,14 +10,19 @@ ATTENTION_KINDS = frozenset(("captcha", "slider", "login_expired", "account_mism
 class DriverError(Exception):
     """驱动只携带证据，不替执行引擎决定重试或补填。"""
 
-    def __init__(self, kind, message, screenshot_path=""):
+    def __init__(self, kind, message, screenshot_path="", *, module=None):
         super().__init__(message)
         self.kind = kind
         self.screenshot_path = screenshot_path
+        self.module = module
 
 
 class PageDriver(Protocol):
     is_fake: bool
+
+    async def validate_materials(self, task: Task, materials: Mapping[str, Precheck]) -> None:
+        """仅离线检查；不合格抛 invalid_material，可用 module 指明具体模块。"""
+        ...
 
     async def open(self, item_id: str) -> None: ...
     async def check_page(self) -> None: ...

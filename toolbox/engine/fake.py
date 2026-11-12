@@ -90,6 +90,10 @@ class FakeDriver:
         if self.working is None:
             raise DriverError("deterministic", "没有打开编辑页")
 
+    async def validate_materials(self, task, materials):
+        """假驱动没有额外素材限制，也不产生页面调用。"""
+        pass
+
     async def open(self, item_id):
         if self.working is not None:
             raise DriverError("deterministic", "上一张编辑页尚未关闭")

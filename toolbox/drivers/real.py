@@ -1,4 +1,4 @@
-"""按宝贝 ID 操作编辑副本；只接入尺寸表。
+"""按宝贝 ID 操作编辑副本；接入尺寸表和四个图片模块。
 
 页面操作来自旧实现或已记录的真实页面探查。
 未登记真实验证的模块由引擎放行规则限制为演练。导入和构造不启动浏览器。
@@ -23,8 +23,11 @@ from uploader.verification import FORM_READER, product_id
 from task_runner.executor_base import AttentionRequired
 from task_runner.executors.taobao_list_real import (
     EDIT_URL, guard_page, risk_widget_visible, required_fields_from_errors,
+    sniff_image,
 )
 from .size_chart_verification import pending_result, confirm_saved, verify_filled, read_save_proof
+from .image_adapter import (IMAGE_CARDS, IMAGE_MODULES, ImagePublisherAdapter,
+                            image_file_key, validate_image_names)
 
 
 def map_error(exc):
@@ -76,7 +79,7 @@ async def wait_publish_ready(page, clock=time.monotonic):
 
 class RealDriver:
     is_fake = False
-    implemented_modules = frozenset(('size_chart',))
+    implemented_modules = frozenset(('size_chart',)) | IMAGE_MODULES
 
     def __init__(self, session=None, *, output_dir=None, status_callback=None,
                  clock=time.monotonic, random_uniform=random.uniform, template_path=None):
@@ -100,6 +103,32 @@ class RealDriver:
         self._guides_cleared = False
         self._before_errors = set()
         self.notes = []
+        self.expected_image_keys = {}
+        self._image_fingerprints = {}
+        self._old_image_keys = {}
+
+    async def validate_materials(self, task, materials):
+        """仅本地检查：真实图片入口目前只允许 JPEG，先于任何开页或删除。"""
+        for module, material in materials.items():
+            self._module(module)
+            if module not in IMAGE_MODULES:
+                continue
+            try:
+                if material.module != module or material.status != 'ready' or not material.files:
+                    raise ValueError('图片必须先通过素材预检，且有可用文件')
+                for path in material.files:
+                    with Path(path).open('rb') as stream:
+                        kind = sniff_image(stream.read(12))
+                    if kind != 'jpeg':
+                        raise ValueError('{}：真实页面目前只支持 JPG，PNG 尚未验证（内容为 {}）'.format(
+                            Path(path).name, kind or '未知格式'))
+                validate_image_names(task.item_id, module, material)
+            except DriverError as exc:
+                if exc.module is None:
+                    exc.module = module
+                raise
+            except (OSError, ValueError) as exc:
+                raise DriverError('invalid_material', str(exc), module=module) from exc
 
     def _say(self, message):
         if self.status_callback is not None:
@@ -154,6 +183,11 @@ class RealDriver:
             raise DriverError('add_failed', '已有未关闭编辑页，不能打开另一个链接')
         # 构造后资源也可能被移走；每次开页前重新检查。
         size_chart_template_path(self.template_path)
+        # 提交后重开必须保留刚填入的图片身份；新链接/未提交重试重新留底。
+        if item_id != self.item_id or not self._submitted:
+            self.expected_image_keys = {}
+            self._image_fingerprints = {}
+        self._old_image_keys = {}
         self.item_id = item_id
         self.shop_name = ''
         self.expected_chart = None
@@ -246,6 +280,12 @@ class RealDriver:
     @operation
     async def read_current(self, module):
         self._module(module)
+        if module in IMAGE_MODULES:
+            snapshot = await self._image_snapshot(module, strict=False)
+            self._old_image_keys[module] = list(snapshot['file_keys'])
+            if module == 'detail':
+                snapshot['replacement'] = '由填写步骤先清空'
+            return snapshot
         await self._entry()
         # 来源：verification.verify_filled 的 FORM_READER；留底与比较读同一表单。
         snapshot = await self.page.evaluate(FORM_READER)
@@ -257,9 +297,95 @@ class RealDriver:
     async def delete(self, module):
         self._module(module)
         self._target()
+        if module in IMAGE_MODULES:
+            await self._guard()
+            if module == 'detail':
+                self.notes.append('详情页图片：由填写步骤先清空')
+                self._say(self.notes[-1])
+                return
+            adapter = self._image_adapter(module)
+            if not await self._image_call(adapter._clear_card(IMAGE_CARDS[module][0])):
+                raise DriverError('delete_failed', '图片卡没有删空，停止更换')
+            if (await self._image_snapshot(module, strict=False))['count'] != 0:
+                raise DriverError('delete_failed', '删除后回读图片卡仍有图片，停止更换')
+            return
         # 旧尺寸表工具无删除操作；上传覆盖是否完整仍须真实页面确认。
         self.notes.append('商品尺寸表：由上传覆盖（没有执行清空页面操作）')
         self._say(self.notes[-1])
+
+    def _image_adapter(self, module, material=None):
+        return ImagePublisherAdapter(self.page, self.item_id, module, material,
+                                     self.output_dir / 'images', log=self._say)
+
+    async def _image_call(self, action):
+        # 旧图片方法并非所有失败分支都检查人工介入；不能把验证码/失效
+        # 造成的普通错误或 False 记成可继续下一链接的失败。
+        try:
+            result = await action
+        except (AttentionRequired, LoginExpiredError):
+            raise  # 已有明确人工介入证据，不能被后续读页异常覆盖。
+        except Exception:
+            await self._guard()
+            raise
+        await self._guard()
+        return result
+
+    async def _image_snapshot(self, module, strict=True):
+        # strict=False 只用于更换前的留底：原有老图的地址格式不保证能提取文件键，
+        # 读不出来就留空并保留原地址，不能因此拒绝更换。新图一律 strict。
+        self._target()
+        await self._guard()
+        if module in IMAGE_CARDS:
+            # 原方法读所有槽；None 代表没有 img 的空槽，不是图片地址。
+            sources = await self._image_adapter(module)._card_tile_srcs(IMAGE_CARDS[module][0])
+            if sources is not None:
+                sources = [src for src in sources if src is not None]
+        else:
+            # 只读来源：SkuFiller.verify_saved 的详情 img / SVG 过滤；
+            # 探查第 5、6 条确认详情 img.src 可读文件键。缺区域与空区域分开。
+            sources = await self.page.evaluate(r"""() => {
+                if (!document.querySelector('#sell-field-descRepublicOfSell')) return null;
+                return [...document.querySelectorAll('#sell-field-descRepublicOfSell img')]
+                    .filter(i => !/\.svg/i.test(i.src)).map(i => i.src);
+            }""")
+        if sources is None:
+            raise DriverError('no_entry', module + ' 没有图片入口')
+        keys = [image_file_key(src) for src in sources]
+        if strict and any(not key for key in keys):
+            raise DriverError('mismatch', module + ' 图片地址无法提取文件键，无法核对')
+        return {'count': len(sources), 'sources': sources, 'file_keys': keys}
+
+    async def _add_images(self, module, material):
+        # 直接调用驱动时也不能绕过本地限制；引擎已在开页前做过同样检查。
+        from toolbox.models import Task
+        await self.validate_materials(Task(self.item_id, self.output_dir), {module: material})
+        self._target()
+        await self._guard()
+        if module in IMAGE_CARDS and (await self._image_snapshot(module, strict=False))['count']:
+            raise DriverError('add_failed', '图片卡未完全清空，拒绝添加')
+        result = await self._image_call(self._image_adapter(module, material).upload())
+        if module == 'detail':
+            if not isinstance(result, dict) or 'skipped' in result:
+                raise DriverError('add_failed', '详情填写被跳过：' + str(result))
+        elif result != len(material.files):
+            raise DriverError('add_failed', '图片填入张数不符：{}/{}'.format(result, len(material.files)))
+        snapshot = await self._image_snapshot(module)
+        if snapshot['count'] != len(material.files):
+            raise DriverError('add_failed', '添加后图片张数不符：{}/{}'.format(snapshot['count'], len(material.files)))
+        self.expected_image_keys[module] = list(snapshot['file_keys'])
+        self._image_fingerprints[module] = material.fingerprint
+        if self._old_image_keys.get(module) == snapshot['file_keys']:
+            self.notes.append(module + '：新旧文件键完全相同，素材和页面原有的是同一批图')
+            self._say(self.notes[-1])
+        self._say(module + ' 已填入并记录各槽文件键')
+
+    async def _verify_images(self, module, material):
+        snapshot = await self._image_snapshot(module)
+        expected = self.expected_image_keys.get(module)
+        return bool(expected and material.module == module and material.status == 'ready'
+                    and self._image_fingerprints.get(module) == material.fingerprint
+                    and snapshot['count'] == len(material.files)
+                    and snapshot['file_keys'] == expected)
 
     async def _enable_range_mode(self, chart):
         # 来源：sizechart-tool/uploader/taobao_flow.py::_enable_range_mode；脚本原样搬运。
@@ -342,6 +468,8 @@ class RealDriver:
     @operation
     async def add(self, module, material):
         self._module(module)
+        if module in IMAGE_MODULES:
+            return await self._add_images(module, material)
         chart = self._chart(material)
         template = size_chart_template_path(self.template_path)
         page = self.page
@@ -427,6 +555,8 @@ class RealDriver:
     @operation
     async def verify(self, module, material):
         self._module(module)
+        if module in IMAGE_MODULES:
+            return await self._verify_images(module, material)
         self._target()
         await self._guard()
         chart = self._chart(material)
@@ -449,7 +579,7 @@ class RealDriver:
         await self._guard()
         if self._submitted:
             raise DriverError('unknown', '这个编辑副本已经尝试提交，禁止重复提交')
-        if self.expected_chart is None:
+        if self.expected_chart is None and not self.expected_image_keys:
             raise DriverError('add_failed', '没有已填入且核对过的尺寸表，拒绝提交')
         # 来源：verification.pending_result；监听在点击前安装，旧提示不算本次保存。
         self.pending = await pending_result(self.page, self.expected_chart, self.upload_path, '等待本次保存确认')
@@ -496,6 +626,8 @@ class RealDriver:
     @operation
     async def readback(self, module, material):
         self._module(module)
+        if module in IMAGE_MODULES:
+            return await self._verify_images(module, material)
         await self._entry()
         return await self.verify(module, material)
 

@@ -283,7 +283,7 @@ def test_read_delete_verify_and_readback_reuse_actual_form():
     assert not run(value.verify('size_chart', material()))
 
 
-@pytest.mark.parametrize('module', MODULE_ORDER[:-1])
+@pytest.mark.parametrize('module', ['video', 'sku_images'])
 @pytest.mark.parametrize('action', ['read_current', 'delete', 'add', 'verify', 'readback'])
 def test_all_other_modules_reject_without_page_calls(module, action):
     value = driver()

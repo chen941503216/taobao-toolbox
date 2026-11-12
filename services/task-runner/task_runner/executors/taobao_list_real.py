@@ -861,6 +861,15 @@ def disguised_image(path: Path) -> Optional[str]:
     return kind if kind in ('webp', 'gif') else None
 
 
+def main_image_dir(folder: Path, ratio: str) -> Path:
+    """兼容 Windows 目录名和旧素材目录；两套同时存在时不猜选哪一套。"""
+    current = folder / ('主图' + ratio.replace(':', 'x'))
+    legacy = folder / (ratio + '主图')
+    if current.is_dir() and legacy.is_dir():
+        raise ValueError(f'主图目录同时存在：{current.name}、{legacy.name}，请只保留一套')
+    return current if current.is_dir() else legacy
+
+
 def upload_manifest(folder: Path, info: Dict[str, Any]) -> Dict[str, Any]:
     """一个品要传的全部图：预传（scripts/preupload.py）与发布共用，保证名字和顺序一致。
     素材原样、不做任何处理（用户 2026-11-07 定）。返回
@@ -868,8 +877,8 @@ def upload_manifest(folder: Path, info: Dict[str, Any]) -> Dict[str, Any]:
     规则与发布侧一致：3:4/1:1 取「应有张数」（≤5）、长图=竖图.jpg、SKU 按 sku_image_map、详情 ≤100。"""
     items: List[Dict[str, Any]] = []
     problems: List[str] = []
-    img34 = sorted((folder / '3:4主图').glob('*.jpg'))
-    img11 = sorted((folder / '1:1主图').glob('*.jpg'))
+    img34 = sorted(main_image_dir(folder, '3:4').glob('*.jpg'))
+    img11 = sorted(main_image_dir(folder, '1:1').glob('*.jpg'))
     e34, _ = expected_image_count(info, 'm34', len(img34), MAX_MAIN_IMAGES)
     if e34 < 1 or len(img34) < e34:
         problems.append(f'3:4 主图素材不全：本地 {len(img34)} 张 / 应有 {e34} 张')
@@ -1117,7 +1126,7 @@ def scan_products(material_root: Path, products: Optional[List[str]],
         leaf = str(info.get('category_path') or '').split('->')[-1].strip()
         variant, brand_required = leaf_map.get(
             (cat.get('kb_leaf') if cat else None) or leaf, ('AB', False))
-        img34 = sorted((d / '3:4主图').glob('*.jpg')) if (d / '3:4主图').is_dir() else []
+        img34 = sorted(main_image_dir(d, '3:4').glob('*.jpg'))
         out.append({
             'folder': str(d), 'name': d.name, 'title': str(info.get('title') or d.name),
             'category_leaf': leaf, 'variant': variant, 'brand_required': brand_required,
@@ -1143,8 +1152,8 @@ class RealPublisher:
         self.page = page
         self.folder = folder
         self.info = json.loads((folder / '商品信息.json').read_text(encoding='utf-8'))
-        self.img34 = sorted((folder / '3:4主图').glob('*.jpg'))
-        self.img11 = sorted((folder / '1:1主图').glob('*.jpg'))
+        self.img34 = sorted(main_image_dir(folder, '3:4').glob('*.jpg'))
+        self.img11 = sorted(main_image_dir(folder, '1:1').glob('*.jpg'))
         self.out = task_dir / 'shots' / folder.name[:24]
         self.out.mkdir(parents=True, exist_ok=True)
         self.region = tuple(region) if region else DEFAULT_REGION  # 发货地设置项

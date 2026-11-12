@@ -324,15 +324,19 @@ def test_response_without_file_identity_cannot_use_search_fallback(tmp_path, mon
     assert caught.value.kind == 'mismatch'
 
 
-def test_scripts_paths_and_symlinks_are_rejected_before_ledger_io(tmp_path):
+def test_scripts_paths_are_rejected_before_ledger_io(tmp_path):
     scripts = Path(__file__).resolve().parents[2] / 'scripts'
-    (tmp_path / 'alias').symlink_to(scripts, target_is_directory=True)
     for ledger, stage in [(scripts / 'anything.jsonl', tmp_path),
-                          (tmp_path / 'safe.jsonl', scripts / 'stage'),
-                          (tmp_path / 'alias' / 'anything.jsonl', tmp_path)]:
+                          (tmp_path / 'safe.jsonl', scripts / 'stage')]:
         with pytest.raises(DriverError, match='不能位于 scripts/'):
             ImagePreuploader(ledger, stage)
 
+
+def test_scripts_symlink_is_rejected_before_ledger_io(tmp_path, make_symlink):
+    scripts = Path(__file__).resolve().parents[2] / 'scripts'
+    make_symlink(tmp_path / 'alias', scripts, target_is_directory=True)
+    with pytest.raises(DriverError, match='不能位于 scripts/'):
+        ImagePreuploader(tmp_path / 'alias' / 'anything.jsonl', tmp_path)
 
 def test_pick_only_policy_retains_original_body_and_timing_without_global_patch(tmp_path):
     adapter = ImagePublisherAdapter(EditPage(), ITEM, 'images_34', output_dir=tmp_path)

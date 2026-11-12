@@ -158,7 +158,7 @@ def test_modes_isolate_tasks_status_runs_reports_and_restart(service_factory, tm
     assert receipt["summary"]["runnable"] == 1
     with StateStore(service.db_path, readonly=True) as store:
         assert store.get_module(ITEM, "images_11")["status"] == "pending"
-    assert "/fake/" in fake_result["report_path"]
+    assert Path(fake_result["report_path"]).parents[2] == fake_db.parent
     assert service._engine.run_dir == tmp_path / "data" / "real" / "runs"
     assert service._engine.driver.output_dir == tmp_path / "data" / "real" / "uploads"
     session = service._session
@@ -194,7 +194,7 @@ def test_readonly_selfcheck_requires_confirmation_and_initial_gap(service_factor
     result = running.result(timeout=10)
     assert sum(service.waits) >= 90
     assert result["driver"] == "real" and result["shop_name"] == "甲店"
-    assert "/real/" in result["report_path"]
+    assert Path(result["report_path"]).parents[2] == service.db_path.parent
     assert service._session.settings.expected_shop_name == "甲店"
     assert driver.count("submit") == 1
     assert service._session.closed == 0

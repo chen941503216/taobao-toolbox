@@ -132,21 +132,21 @@ def test_unknown_mode_rejected(tmp_path, driver):
 
 
 @pytest.mark.parametrize("location", ["fake", "real", "runs", "state.sqlite3", "fake/runs"])
-def test_symlink_mode_or_asset_is_rejected(tmp_path, location):
+def test_symlink_mode_or_asset_is_rejected(tmp_path, location, make_symlink):
     external = tmp_path / "outside"
     external.mkdir()
     target = tmp_path / "data" / location
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.symlink_to(external, target_is_directory=True)
+    make_symlink(target, external, target_is_directory=True)
     with pytest.raises(ValueError, match="符号链接|普通目录"):
         prepare_data_layout(tmp_path / "data")
     assert target.is_symlink()
 
 
-def test_nested_symlink_prevents_moving_entire_batch(tmp_path):
+def test_nested_symlink_prevents_moving_entire_batch(tmp_path, make_symlink):
     (tmp_path / "state.sqlite3").write_bytes(b"untouched")
     (tmp_path / "runs").mkdir()
-    (tmp_path / "runs" / "link").symlink_to(tmp_path / "missing")
+    make_symlink(tmp_path / "runs" / "link", tmp_path / "missing")
     with pytest.raises(ValueError, match="符号链接"):
         prepare_data_layout(tmp_path)
     assert (tmp_path / "state.sqlite3").read_bytes() == b"untouched"

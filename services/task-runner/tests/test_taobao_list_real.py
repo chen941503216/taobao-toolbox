@@ -76,9 +76,9 @@ def material_root(tmp_path: Path) -> Path:
     root = tmp_path / '素材412'
     for name, cat in (('青丘', '女装->连衣裙'), ('套装A', '女装->时尚套装')):
         d = root / name
-        (d / '3:4主图').mkdir(parents=True)
-        (d / '1:1主图').mkdir()
-        (d / '3:4主图' / '01.jpg').write_bytes(b'fake-jpg')
+        (d / '主图3x4').mkdir(parents=True)
+        (d / '主图1x1').mkdir()
+        (d / '主图3x4' / '01.jpg').write_bytes(b'fake-jpg')
         (d / '商品信息.json').write_text(
             json.dumps(_product_info(title=name, category_path=cat), ensure_ascii=False),
             encoding='utf-8')
@@ -122,6 +122,7 @@ def test_scan_products_batch_root(material_root: Path):
     assert names['套装A']['variant'] == 'C'
     assert names['套装A']['brand_required'] is True
     assert names['青丘']['sku_count'] == 1
+    assert names['青丘']['img34_count'] == 1
     assert out['skipped'] == [{'folder': '杂物', 'reason': '缺少 商品信息.json'}]
 
 
@@ -1313,7 +1314,7 @@ def test_source_attrs_missing():
 def test_scan_products_skips_empty_y(tmp_path):
     for name, attrs in (('HERLAND【有属性】休闲裤', '风格：休闲'), ('HERLAND【新品】休闲裤', '')):
         d = tmp_path / name
-        (d / '3:4主图').mkdir(parents=True)
+        (d / '主图3x4').mkdir(parents=True)
         (d / '商品信息.json').write_text(json.dumps(
             {'title': name, 'attributes': attrs, 'category_path': '女装->休闲裤'}, ensure_ascii=False), encoding='utf-8')
     r = scan_products(tmp_path, None, {})

@@ -9,6 +9,7 @@
 """
 import re
 import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -179,14 +180,89 @@ def _parse_template(sheet_xml: str, sst: SharedStrings):
     return headers, sizes, rows
 
 
+def _exact_template(sheet_xml, sst, headers, size_rows, row_matches, chart, entries, remove_h):
+    """将简单官方模板的数据区域缩为审核行列，再共用原有数值写入逻辑。
+
+    这里只解析 XML 做结构检查；最终仍拼接原始片段，不序列化工作簿。
+    """
+    ns = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+    root = ET.fromstring(sheet_xml)
+    allowed = {'dimension', 'sheetViews', 'sheetFormatPr', 'sheetData', 'pageMargins'}
+    if any(child.tag not in {ns + tag for tag in allowed} for child in root):
+        raise ValueError('模板含精确导出无法安全调整的工作表结构')
+    if (len(root.findall(ns + 'dimension')) != 1 or
+            not re.search(r'<dimension ref="A1(?::[A-Z]+\d+)?"/>', sheet_xml)):
+        raise ValueError('模板数据范围无法安全调整')
+    workbook = ET.fromstring(entries['xl/workbook.xml'])
+    if (len(workbook.findall(ns + 'sheets/' + ns + 'sheet')) != 1 or
+            list(workbook.iter(ns + 'definedName'))):
+        raise ValueError('模板含其他工作表或命名范围，无法安全精确导出')
+    sheet_data = root.find(ns + 'sheetData')
+    if sheet_data is None or len(root.findall(ns + 'sheetData')) != 1:
+        raise ValueError('模板数据区结构不明，无法安全精确导出')
+    expected_rows = set(range(1, 5)) | set(size_rows.values())
+    row_numbers = []
+    for row in sheet_data:
+        number = row.get('r', '')
+        if row.tag != ns + 'row' or not number.isdigit():
+            raise ValueError('模板存在未知行结构，无法安全精确导出')
+        number = int(number)
+        row_numbers.append(number)
+        if number not in expected_rows or number not in row_matches:
+            raise ValueError('模板包含尺码表外数据，无法安全精确导出')
+        seen_cells = set()
+        for cell in row:
+            ref = cell.get('r', '')
+            if (cell.tag != ns + 'c' or ref in seen_cells or
+                    not re.fullmatch(r'[A-Z]+%d' % number, ref) or
+                    any(child.tag != ns + 'v' for child in cell)):
+                raise ValueError('模板包含公式或未知单元格结构，无法安全精确导出')
+            seen_cells.add(ref)
+            if number >= 4:
+                col = re.match(r'[A-Z]+', ref).group()
+                # 已知旧模板的 H 列为重复体重占位，由调用方按原规则移除。
+                allowed_cols = {letter for letter, _ in headers}
+                if col not in allowed_cols and not (col == 'H' and remove_h):
+                    raise ValueError('模板包含尺码表外列，无法安全精确导出')
+    if len(row_numbers) != len(set(row_numbers)) or set(row_numbers) != expected_rows:
+        raise ValueError('模板行号重复或缺失，无法安全精确导出')
+
+    def opening(row_xml, number):
+        attrs = re.match(r'<row [^>]*?>', row_xml).group()
+        return re.sub(r'\br="\d+"', 'r="%d"' % number, attrs, count=1)
+
+    def text_cell(prototype, reference, value):
+        attrs = prototype[:prototype.index('>')].rstrip('/')
+        attrs = re.sub(r'\br="[A-Z]+\d+"', 'r="%s"' % reference, attrs, count=1)
+        attrs = re.sub(r'\s+t="[^"]*"', '', attrs)
+        return attrs + ' t="s"><v>%d</v></c>' % sst.index_of(value)
+
+    header_xml = row_matches[4].group()
+    header_cells = {header: re.search(r'<c r="%s4"[^>]*>.*?</c>' % col,
+                                     header_xml, re.S).group()
+                    for col, header in headers}
+    new_header = opening(header_xml, 4) + ''.join(
+        text_cell(header_cells.get(header, header_cells[headers[-1][1]]),
+                  _col_letter(index + 1) + '4', header)
+        for index, header in enumerate(chart.headers)) + '</row>'
+    prototype = row_matches[max(size_rows.values())].group()
+    label_cell = re.search(r'<c r="A\d+"[^>]*>.*?</c>', prototype, re.S).group()
+    new_rows = ''.join(opening(prototype, number) + text_cell(label_cell, 'A%d' % number, row[0]) + '</row>'
+                       for number, row in enumerate(chart.rows, 5))
+    return _ROW_RE.sub(lambda match: (match.group() if int(match.group(1)) < 4 else
+                                     new_header + new_rows if int(match.group(1)) == 4 else ''), sheet_xml)
+
+
 def write_surgery(chart: Chart, product_name: str, out_dir: Optional[Path],
                   template_path: Path, allow_extra_columns: bool = True,
+                  *, exact_chart: bool = False,
                   ) -> Tuple[Path, List[str], List[str]]:
     """官方模板 + 图片数据 → 手术生成文件。返回 (路径, 丢弃字段, 未匹配尺码)。
 
     allow_extra_columns=True：图片有而模板默认列没有的字段，按模板说明
     「可直接新增列头」追加为自定义列（用户实测模板通用、可直接加列）。
     模板没有的尺码按图片顺序追加；模板已有而图片没有的尺码仍保留标签、清空数据。
+    exact_chart=True：只保留 Chart 的行列及顺序，供已与实际页面匹配的上传使用。
     """
     validate_chart(chart)
     template_path = Path(template_path)
@@ -212,6 +288,14 @@ def write_surgery(chart: Chart, product_name: str, out_dir: Optional[Path],
         raise ValueError("模板存在重复列头，请使用正确的官方模板")
     if [col for col, _ in headers] != [_col_letter(i + 1) for i in range(len(headers))]:
         raise ValueError("模板表头不连续，无法安全写入")
+    if exact_chart:
+        if not allow_extra_columns and any(header not in cols for header in chart.headers[1:]):
+            raise ValueError('模板不支持以下字段：' + '、'.join(
+                header for header in chart.headers[1:] if header not in cols))
+        sheet_xml = _exact_template(sheet_xml, sst, headers, size_rows, row_matches, chart, entries, remove_h)
+        headers, size_rows, row_matches = _parse_template(sheet_xml, sst)
+        cols = [header for _, header in headers]
+        remove_h = False
     # 追加图片独有字段为自定义列
     extra = [h for h in chart.headers[1:] if h not in cols] if allow_extra_columns else []
     extra_cols = [_col_letter(len(headers) + 1 + i) for i in range(len(extra))]

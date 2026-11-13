@@ -27,6 +27,7 @@ from task_runner.executors.taobao_list_real import (
     sniff_image,
 )
 from .size_chart_verification import pending_result, confirm_saved, verify_filled, read_save_proof
+from .size_chart_upload import bind_chart_to_page, validate_upload_chart
 from .image_adapter import (IMAGE_CARDS, IMAGE_MODULES, ImagePublisherAdapter,
                             image_file_key, own_data_path, validate_image_names)
 from .preupload_adapter import ImagePreuploader
@@ -221,9 +222,15 @@ class RealDriver:
             raise failure
 
     async def validate_materials(self, task, materials):
-        """仅本地检查：真实图片入口目前只允许 JPEG，先于任何开页或删除。"""
+        """仅本地检查审核数据和图片，先于任何开页或删除。"""
         for module, material in materials.items():
             self._module(module)
+            if module == 'size_chart':
+                try:
+                    validate_upload_chart(self._chart(material))
+                except (ValueError, DriverError) as exc:
+                    raise DriverError('invalid_material', str(exc), module=module) from exc
+                continue
             if module not in IMAGE_MODULES:
                 continue
             try:
@@ -668,7 +675,7 @@ class RealDriver:
             if '部分数据识别失败' in message:
                 raise DriverError(
                     'template_rejected',
-                    '平台报「{}」。这个类目的尺寸表要求的列，尺码表里可能缺了。'.format(message))
+                    '平台报「{}」。请核对上传表格与页面的尺码和数据列是否一致。'.format(message))
 
     async def _wait_upload_dialog_closed(self, dlg, before):
         # 依据：探查第 12 条弹窗自动关闭，第 8 条确认 Escape 能关弹窗。
@@ -701,11 +708,20 @@ class RealDriver:
         template = size_chart_template_path(self.template_path)
         page = self.page
         upload_btn = await self._entry()
+        # 入口等待和表格读取均可能跨越导航；后续操作不能沿用等待前的身份。
+        self._target()
+        try:
+            snapshot = await page.evaluate(FORM_READER)
+            self._target()
+            upload_chart = bind_chart_to_page(chart, snapshot)
+        except ValueError as exc:
+            raise DriverError('invalid_material', str(exc), module=module) from exc
         # 以下页面步骤来自 taobao_flow._open_publish_and_upload；除下载外顺序/等待不变。
         await self._enable_range_mode(chart)
         await self._pause(1.2, 3.0)
         await upload_btn.scroll_into_view_if_needed()
         await self._guard()
+        self._target()
         await upload_btn.click(force=True)
         dlg = page.locator('.next-dialog')
         await dlg.wait_for(state='visible', timeout=15000)
@@ -713,17 +729,19 @@ class RealDriver:
         await file_input.wait_for(state='attached', timeout=10000)
         await self._pause(0.8, 2.0)
         await self._guard()
+        self._target()
         self.output_dir.mkdir(parents=True, exist_ok=True)
         # 对旧流程的偏离：依据真实页面探查记录「更正第 10 条」及用户确认，
-        # 官方模板可复用并追加列头、尺码行；使用包内/配置模板，不再下载。
-        # 直接调用模板手术；生成丢失任何字段或尺码仍停止，不上传。
-        xls_path, dropped, unmatched = write_surgery(chart, self.item_id or '尺码表', self.output_dir, template)
+        # 官方模板可复用；只输出与页面绑定的审核行列，避免夹带模板占位行列。
+        # 原始审核 chart 仍用于填入及保存核对，生成丢失字段或尺码仍停止。
+        xls_path, dropped, unmatched = write_surgery(
+            upload_chart, self.item_id or '尺码表', self.output_dir, template, exact_chart=True)
         if dropped or unmatched:
             raise DriverError('add_failed', '官方模板生成丢失字段或尺码，停止上传')
         await self._pause(1.5, 3.5)
-        self._target()
         await self._guard()
         before_messages = await self._upload_messages()
+        self._target()
         await file_input.set_input_files(str(xls_path))
         deadline = self.clock() + 60
         accepted = False
@@ -752,6 +770,7 @@ class RealDriver:
         if len(visible_buttons) > 1:
             raise DriverError('add_failed', '上传弹窗包含多个确定按钮，无法安全继续')
         if visible_buttons:
+            self._target()
             await visible_buttons[0].click(force=True)
         deadline = self.clock() + 30
         while self.clock() < deadline:

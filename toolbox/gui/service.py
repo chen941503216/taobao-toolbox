@@ -718,10 +718,16 @@ class ToolboxService:
 
     @staticmethod
     def _screenshot(task):
+        context = "{}：绑定素材目录【{}】".format(task.item_id, task.material_dir)
+        if not task.material_dir.is_dir():
+            raise ValueError(context + "：素材目录不存在或不是文件夹，请重新扫描素材根目录，或手动添加同一宝贝ID并重新绑定正确目录")
         paths = [task.material_dir / name for name in ("尺码表.png", "尺码表.jpg")
                  if (task.material_dir / name).is_file()]
-        if len(paths) != 1:
-            raise ValueError("{}：需要且只能有一张 尺码表.png 或 尺码表.jpg".format(task.item_id))
+        if not paths:
+            raise ValueError(context + "：未找到尺码截图，请放入一张 尺码表.png 或 尺码表.jpg（仅支持这两个文件名）")
+        if len(paths) > 1:
+            raise ValueError(context + "：找到 {} 张尺码截图：{}；请只保留一张用于审核".format(
+                len(paths), "、".join(path.name for path in paths)))
         return paths[0]
 
     def _review_candidates(self, item_ids, include_reviewed):

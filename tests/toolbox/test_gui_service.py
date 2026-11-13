@@ -267,6 +267,69 @@ def test_ocr_off_loop_review_invalidates_and_guards_changed_source(tmp_path, ser
                 screenshot_sha256=loaded["screenshot_sha256"])
 
 
+@pytest.mark.parametrize("include_reviewed", [False, True])
+@pytest.mark.parametrize("problem", ["missing_directory", "missing_image", "duplicate_images"])
+def test_review_paths_report_bound_directory_and_distinct_problem(
+        tmp_path, service_factory, include_reviewed, problem):
+    service = service_factory()
+    bound = tmp_path / (A + "_原绑定素材")
+    bound.mkdir()
+    command(service, "add", item_id=A, material_dir=str(bound))
+    if problem == "missing_directory":
+        # A matching image elsewhere must not silently repair the task binding.
+        moved = bound.rename(tmp_path / (A + "_移动后的素材"))
+        Image.new("RGB", (40, 40), "white").save(moved / "尺码表.png")
+        expected = ("素材目录不存在", "重新扫描", "手动", "绑定")
+    elif problem == "missing_image":
+        Image.new("RGB", (40, 40), "white").save(bound / "尺码表.jpeg")
+        Image.new("RGB", (40, 40), "white").save(bound / "其他截图.png")
+        expected = ("未找到尺码截图", "尺码表.png", "尺码表.jpg")
+    else:
+        for name in ("尺码表.png", "尺码表.jpg"):
+            Image.new("RGB", (40, 40), "white").save(bound / name)
+        expected = ("找到 2 张尺码截图", "尺码表.png", "尺码表.jpg", "保留一张")
+
+    result = command(service, "review_candidates", item_ids=[A], include_reviewed=include_reviewed)
+    assert result["candidates"] == []
+    assert len(result["errors"]) == 1
+    error = result["errors"][0]
+    assert A in error and str(bound) in error
+    assert all(fragment in error for fragment in expected)
+    with pytest.raises(ValueError) as raised:
+        command(service, "ocr", item_id=A)
+    assert str(raised.value) == error
+    with StateStore(service.db_path, readonly=True) as reader:
+        assert reader.list_tasks()[0].material_dir == bound
+
+
+@pytest.mark.parametrize("name", ["尺码表.png", "尺码表.jpg"])
+def test_review_paths_accept_single_png_or_jpg_and_include_reviewed(
+        tmp_path, service_factory, name):
+    def parse(path):
+        from sizechart.parse_chart import Chart
+        return Chart(["尺寸", "衣长"], [["S", "60"]])
+
+    service = service_factory(ocr_parser=parse)
+    bound = tmp_path / (A + "_有效素材")
+    bound.mkdir()
+    screenshot = bound / name
+    Image.new("RGB", (40, 40), "white").save(screenshot)
+    command(service, "add", item_id=A, material_dir=str(bound))
+    candidates = command(service, "review_candidates", item_ids=[A])
+    assert candidates["errors"] == []
+    assert candidates["candidates"][0]["screenshot"] == str(screenshot)
+    recognized = command(service, "ocr", item_id=A)
+    assert recognized["screenshot"] == str(screenshot)
+    assert recognized["rows"] == [["S", "60"]]
+    command(service, "save_review", item_id=A, headers=recognized["headers"], rows=recognized["rows"],
+            screenshot_sha256=recognized["screenshot_sha256"], processing=recognized["processing"])
+    assert command(service, "review_candidates", item_ids=[A]) == {"candidates": [], "errors": []}
+    reopened = command(service, "review_candidates", item_ids=[A], include_reviewed=True)
+    assert reopened["errors"] == []
+    assert reopened["candidates"][0]["screenshot"] == str(screenshot)
+    assert command(service, "ocr", item_id=A)["approved"] is True
+
+
 def test_settings_and_plan_persist_under_data_dir(tmp_path, service_factory):
     service = service_factory()
     saved = command(service, "settings_save", settings={"material_root": "中文素材", "geometry": "1000x700+10+20", "plan": plan()})

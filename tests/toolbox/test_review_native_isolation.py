@@ -15,6 +15,7 @@ def without_tk(name, *args, **kwargs):
 builtins.__import__ = without_tk
 import tests.toolbox.test_review_weight
 import tests.toolbox.test_review_crop
+import tests.toolbox.test_review_empty
 '''
     result = subprocess.run([sys.executable, '-c', script],
                             cwd=Path(__file__).resolve().parents[2],

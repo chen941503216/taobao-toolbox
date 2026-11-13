@@ -526,6 +526,8 @@ def test_removed_task_ignores_ocr_and_invalidation_callbacks():
     from unittest.mock import Mock
     window = review_window(); key = window.current
     window.ids = [key]; window.tree = Mock(); window._render = Mock()
+    window.requested_ids = [key]; window.loading_candidates = False
+    window.reviewed_button = Mock(); window._candidate_notice = Mock()
     window.ocr_generations[key] = 3
     old = window.drafts[key]
     window.ocr_requests[key] = (3, old, old.revision, True)

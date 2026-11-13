@@ -1,4 +1,4 @@
-"""真实页面放行登记；只能由审核人在完成真实验证后修改仓库登记。"""
+"""真实页面放行：图片可逐品人工确认；自动提交仍须真实验证登记。"""
 import json
 from pathlib import Path
 
@@ -7,6 +7,8 @@ from toolbox.engine.plan import default_plan
 
 
 REGISTRY_PATH = Path(__file__).resolve().parents[1] / "drivers" / "verified_modules.json"
+# 用户授权以逐品确认完成首次图片保存验证；不写入虚假的 verified 证据。
+MANUAL_CONFIRM_MODULES = frozenset(("images_34", "images_11", "long_image", "detail"))
 
 
 def real_pacing_errors(plan):
@@ -50,9 +52,10 @@ def guard_driver_plan(driver, plan, registry_path=None):
             "、".join("{}({})".format(MODULE_LABELS[name], name) for name in missing)))
     if plan["run_mode"] != "dry":
         verified = verified_modules(registry_path)
-        unverified = [name for name in enabled if name not in verified]
+        unverified = [name for name in enabled if name not in verified
+                      and not (plan["run_mode"] == "confirm" and name in MANUAL_CONFIRM_MODULES)]
         if unverified:
-            problems.append("以下模块尚未在真实页面验证，只允许演练模式 dry：{}".format(
+            problems.append("以下模块尚未在真实页面验证；未登记图片请使用逐品确认或演练，其他模块只允许演练：{}".format(
                 "、".join("{}({})".format(MODULE_LABELS[name], name) for name in unverified)))
     if problems:
         raise ValueError("；".join(problems))

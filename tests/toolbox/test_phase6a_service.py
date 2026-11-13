@@ -299,9 +299,10 @@ def test_registry_reloaded_and_real_scenario_blocked(service_factory, tmp_path):
     service = service_factory(registry_path=registry)
     real(service)
     add(service, tmp_path)
-    assert cmd(service, "capabilities")["modules"]["images_11"] == "dry"
+    assert cmd(service, "capabilities")["modules"]["images_11"] == "manual"
+    cmd(service, "precheck", plan=plan("confirm"))
     with pytest.raises(ValueError, match="演练"):
-        cmd(service, "precheck", plan=plan("confirm"))
+        cmd(service, "precheck", plan=plan("auto"))
     receipt = cmd(service, "precheck", plan=plan())
     with pytest.raises(ValueError, match="模拟场景"):
         cmd(service, "start", plan=plan(), precheck_token=receipt["token"], scenario="success")

@@ -108,3 +108,27 @@ def test_repository_registration_has_valid_review_schema():
     path = real_gate.Path(__file__).resolve().parents[2] / "toolbox/drivers/verified_modules.json"
     # 初始为空是本次交付核查，不阻止审核人之后合法登记真实验证证据。
     assert real_gate.verified_modules(path).issubset(MODULE_ORDER)
+
+
+@pytest.mark.parametrize("decision,status,submits", [("skip", "skipped", 0), ("submit", "done", 1)])
+@pytest.mark.asyncio
+async def test_manual_image_submission_still_requires_confirmation_and_readback(tmp_path, registry, decision, status, submits):
+    driver = WiredDriver()
+    driver.implemented_modules = frozenset(("images_34",))
+    plan = plan_for("confirm")
+    for name in MODULE_ORDER:
+        plan["modules"][name]["enabled"] = name == "images_34"
+    confirmations = []
+    with StateStore(tmp_path / "state.sqlite3") as store:
+        engine = build(tmp_path, store, driver)
+        def confirm(evidence):
+            assert driver.count("submit") == 0
+            confirmations.append(evidence)
+            return decision
+        engine.confirm_callback = confirm
+        result = await engine.run_batch([Task("123456789", tmp_path)], plan)
+        assert result["items"][0]["status"] == status
+        assert len(confirmations) == 1
+        assert driver.count("submit") == submits
+        assert driver.count("readback", module="images_34") == submits
+    assert registry.read_text(encoding="utf-8") == "{}"

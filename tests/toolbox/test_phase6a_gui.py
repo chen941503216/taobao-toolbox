@@ -33,7 +33,7 @@ def states():
 def test_states_follow_capability_and_registration_not_module_name():
     current = states()
     assert current["size_chart"] == "verified"
-    assert current["images_11"] == "dry"
+    assert current["images_11"] == "manual"
     assert current["video"] == "unavailable"
     changed = module_states(set(MODULE_ORDER), {"video"})
     assert changed["video"] == "verified"
@@ -51,7 +51,7 @@ def test_preset_filter_removes_only_unimplemented_without_mutation(name):
     assert not set(removed) & {"images_11", "size_chart"}
 
 
-@pytest.mark.parametrize("run_mode", ["confirm", "auto"])
+@pytest.mark.parametrize("run_mode", ["auto"])
 def test_unregistered_error_names_modules_and_remedy(run_mode):
     plan = preset_plan("只换主图")
     plan["run_mode"] = run_mode
@@ -59,7 +59,16 @@ def test_unregistered_error_names_modules_and_remedy(run_mode):
         validate_mode_plan(plan, "real", states())
     text = str(exc.value)
     assert "3:4 主图" in text and "1:1 主图" in text
-    assert "改成演练" in text and "取消勾选" in text
+    assert "逐品确认" in text and "演练" in text
+
+
+def test_unregistered_images_can_use_confirm_without_becoming_verified():
+    plan = preset_plan("只换主图")
+    plan["run_mode"] = "confirm"
+    assert validate_mode_plan(plan, "real", states()) is plan
+    assert states()["images_11"] == "manual"
+    with pytest.raises(PlanError, match="登记损坏"):
+        validate_mode_plan(plan, "real", states(), "登记损坏")
 
 
 def test_verified_submit_and_unregistered_dry_allowed():
@@ -262,7 +271,7 @@ def test_capability_refresh_changes_checkbox_state_without_static_table():
     dynamic = module_states({"video", "images_11"}, {"video"})
     app._capabilities_loaded({"modules": dynamic, "registry_error": ""})
     assert app.module_checks["video"].configure.call_args.kwargs == {"text": "主图视频", "state": "normal"}
-    assert "仅演练" in app.module_checks["images_11"].configure.call_args.kwargs["text"]
+    assert app.module_checks["images_11"].configure.call_args.kwargs["text"] == "1:1 主图"
     assert app.module_checks["size_chart"].configure.call_args.kwargs["state"] == "disabled"
     assert app.module_vars["size_chart"].get() is False
     assert "商品尺寸表" in app.plan_error.get()

@@ -1060,7 +1060,7 @@ class ToolboxApp:
         removed = []
         for name, control in self.module_checks.items():
             state = self.capability_states.get(name, "unavailable") if self.driver_mode == "real" else "verified"
-            suffix = {"unavailable": "（尚未接入）", "dry": "（仅演练）", "verified": ""}.get(state, "（尚未接入）")
+            suffix = {"unavailable": "（尚未接入）", "dry": "（仅演练）", "manual": "", "verified": ""}.get(state, "（尚未接入）")
             control.configure(text=MODULE_LABELS[name] + suffix, state="disabled" if state == "unavailable" else "normal")
             if state == "unavailable" and self.module_vars[name].get():
                 self.module_vars[name].set(False)

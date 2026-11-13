@@ -1001,6 +1001,56 @@ SELECTOR_TITLES_JS = """
 """
 
 
+# 2026-11-13 Mac 现场：上传最后一张 3:4 后，body 下的该图菜单仍可见；
+# 随后清空 1:1 的首次全页 .first 点击会删掉这张 3:4。菜单不能靠 closest 卡片归属。
+CARD_IMAGE_SOURCES_JS = r"""() => {
+    const cards = {};
+    for (const w of document.querySelectorAll('.sell-component-info-wrapper-wrap')) {
+        if (!w.offsetParent) continue;
+        const label = (w.querySelector('.sell-component-info-wrapper-label')?.textContent || '').replace(/[*\s]/g, '');
+        if (!['1:1主图', '3:4主图', '宝贝长图'].includes(label)) continue;
+        if (Object.prototype.hasOwnProperty.call(cards, label)) return null;
+        cards[label] = [...w.querySelectorAll('.drag-item')].filter(t => t.offsetParent)
+            .map(t => t.querySelector('img')?.getAttribute('src')).filter(Boolean);
+    }
+    return cards;
+}"""
+
+
+CARD_IMAGE_TRIGGER_JS = r"""({label, sources}) => {
+    const norm = t => (t || '').replace(/[*\s]/g, '');
+    const cards = [...document.querySelectorAll('.sell-component-info-wrapper-wrap')]
+        .filter(w => w.offsetParent && norm(w.querySelector('.sell-component-info-wrapper-label')?.textContent) === label);
+    if (cards.length !== 1) return null;
+    const tiles = [...cards[0].querySelectorAll('.drag-item')].filter(t => t.offsetParent && t.querySelector('img'));
+    if (!tiles.length || JSON.stringify(tiles.map(t => t.querySelector('img').getAttribute('src'))) !== JSON.stringify(sources)) return null;
+    const triggers = [...tiles[0].querySelectorAll('[aria-haspopup="true"]')].filter(t => t.querySelector('img'));
+    return triggers.length === 1 ? triggers[0] : null;
+}"""
+
+
+CARD_DELETE_MENU_JS = r"""({label, sources}) => {
+    const visible = e => !!e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+    const norm = t => (t || '').replace(/[*\s]/g, '');
+    const cards = [...document.querySelectorAll('.sell-component-info-wrapper-wrap')].filter(visible);
+    const targets = cards.filter(w => norm(w.querySelector('.sell-component-info-wrapper-label')?.textContent) === label);
+    if (targets.length !== 1) return null;
+    const tiles = [...targets[0].querySelectorAll('.drag-item')].filter(t => visible(t) && t.querySelector('img'));
+    if (!tiles.length || JSON.stringify(tiles.map(t => t.querySelector('img').getAttribute('src'))) !== JSON.stringify(sources)) return null;
+    const expanded = cards.flatMap(w => [...w.querySelectorAll('.drag-item [aria-haspopup="true"][aria-expanded="true"]')]).filter(visible);
+    if (expanded.length !== 1 || expanded[0].closest('.drag-item') !== tiles[0]) return null;
+    if ([...document.querySelectorAll('.next-dialog')].some(visible)) return null;
+    const menus = [...document.querySelectorAll('ul.sell-component-material-item-media-operator')].filter(visible);
+    if (menus.length !== 1) return null;
+    const trigger = expanded[0].getBoundingClientRect(), menu = menus[0].getBoundingClientRect();
+    const overlap = Math.min(trigger.right, menu.right) - Math.max(trigger.left, menu.left);
+    const gap = Math.min(Math.abs(menu.top - trigger.bottom), Math.abs(menu.bottom - trigger.top));
+    if (overlap <= 0 || gap > Math.max(20, trigger.height / 4)) return null;
+    const items = [...menus[0].querySelectorAll('li')].filter(e => visible(e) && norm(e.textContent) === '删除');
+    return items.length === 1 ? items[0] : null;
+}"""
+
+
 def missing_titles(names: List[str], titles: List[str]) -> List[str]:
     """names 里在选择器标题集中找不到的（标题可能带或不带 .jpg）。"""
     have = set(titles) | {re.sub(r'\.(jpe?g|png|webp)$', '', t, flags=re.I) for t in titles}
@@ -1786,42 +1836,82 @@ class RealPublisher:
           } return null; }""", label)
 
     async def _clear_card(self, label: str, limit: int = 12) -> bool:
-        """逐张删掉卡里的图：悬停图槽 → 菜单「删除」（有确认就点确定）。返回是否已删空。"""
+        """逐张删除；先确认菜单属于目标首图，每次只允许该图减少且其他卡不变。"""
         page = self.page
-        xy_js = """(label) => { for (const w of document.querySelectorAll('.sell-component-info-wrapper-wrap')) {
-            if (!w.offsetParent) continue;
-            const lab = w.querySelector('.sell-component-info-wrapper-label');
-            const t = lab ? (lab.textContent || '').replace(/[*\\s]/g, '') : '';
-            if (t !== label) continue;
-            const d = [...w.querySelectorAll('.drag-item')].filter(x => x.offsetParent && x.querySelector('img'))[0];
-            if (!d) return null;
-            d.scrollIntoView({block: 'center'});
-            const r = d.getBoundingClientRect(); return {x: r.x + r.width / 2, y: r.y + r.height / 2};
-          } return null; }"""
+
+        async def guard():
+            # 清菜单、删除和确认前都检查，不能用 Escape 清掉新出现的验证/登录提示。
+            await guard_page(page)
+            hit = await risk_widget_visible(page)
+            if hit:
+                raise AttentionRequired('captcha', f'图片操作出现验证码/风控元素（{hit}），请人工处理后继续')
+
         for _ in range(limit):
-            xy = await page.evaluate(xy_js, label)
-            if not xy:
+            await guard()
+            before = await page.evaluate(CARD_IMAGE_SOURCES_JS)
+            if before is None or label not in before:
+                return False
+            if not before[label]:
                 self.log(6, f'[{label}] 已清空')
                 return True
+            # 上传选择器销毁后可能残留上一张图的悬停菜单，先真正移出再悬停。
+            if await page.locator('.next-dialog:visible').count():
+                return False
+            await page.mouse.move(0, 0, steps=5)
+            await page.keyboard.press('Escape')
+            await _sleep(0.8)
             await _sleep(0.4)
-            xy = await page.evaluate(xy_js, label)
-            await page.mouse.move(xy['x'] - 50, xy['y'], steps=4)
-            await page.mouse.move(xy['x'], xy['y'], steps=8)
+            target = {'label': label, 'sources': before[label]}
+            trigger_handle = await page.evaluate_handle(CARD_IMAGE_TRIGGER_JS, target)
+            try:
+                trigger = trigger_handle.as_element()
+                if trigger is None:
+                    return False
+                # 原坐标悬停在跨模块时未切换菜单；由 Playwright 等待目标稳定、滚入视口。
+                await trigger.hover()
+            finally:
+                await trigger_handle.dispose()
             await _sleep(1.0)
-            item = page.locator('ul.sell-component-material-item-media-operator li').filter(has_text='删除').first
-            if not await item.count() or not await item.is_visible():
-                await page.mouse.move(xy['x'], xy['y'] - 150, steps=5)
+            await guard()
+            # 返回已校验的具体 DOM 节点，点击时不重新全页选择另一张图的菜单。
+            handle = await page.evaluate_handle(CARD_DELETE_MENU_JS, target)
+            try:
+                item = handle.as_element()
+                if item is not None:
+                    await item.click()
+            finally:
+                await handle.dispose()
+            if item is None:
+                self.log(6, f'[{label}] 未确认删除菜单归属，不点击')
+                await page.mouse.move(0, 0, steps=5)
                 await _sleep(0.8)
                 continue
-            await item.click()
             await _sleep(1.0)
-            ok = page.locator('.next-dialog button').filter(has_text='确定').first
-            if await ok.count() and await ok.is_visible():
+            await guard()
+            # 点击前不存在可见弹窗；只接受本次删除新出现的唯一删除确认框。
+            dialogs = page.locator('.next-dialog:visible')
+            dialog_count = await dialogs.count()
+            if dialog_count > 1:
+                return False
+            if dialog_count:
+                dialog = dialogs.first
+                if '删除' not in await dialog.inner_text():
+                    return False
+                ok = dialog.locator('button').filter(has_text=re.compile(r'^确\s*定$'))
+                if await ok.count() != 1 or not await ok.is_visible():
+                    return False
                 await ok.click()
                 await _sleep(1.0)
-            await page.mouse.move(xy['x'], xy['y'] - 150, steps=5)
+            after = await page.evaluate(CARD_IMAGE_SOURCES_JS)
+            expected = dict(before)
+            expected[label] = before[label][1:]
+            if after != expected:
+                self.log(6, f'[{label}] 删除后目标图槽或其他图片卡变化不符，停止清空')
+                return False
+            await page.mouse.move(0, 0, steps=5)
             await _sleep(0.6)
-        return not await page.evaluate(xy_js, label)
+        final = await page.evaluate(CARD_IMAGE_SOURCES_JS)
+        return final is not None and label in final and not final[label]
 
     async def crop_11_from_34(self) -> None:
         """1:1 卡片原生「从3:4主图裁剪」按钮（发布页实测）；点后如有确认弹层自动确定。"""

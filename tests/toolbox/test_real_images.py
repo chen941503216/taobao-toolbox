@@ -38,7 +38,7 @@ class Locator:
         return self
 
     async def count(self):
-        return 0 if self.selector in ('.next-overlay-wrapper.opened', '.next-dialog button') else 1
+        return 0 if self.selector in ('.next-overlay-wrapper.opened', '.next-dialog button', '.next-dialog:visible') else 1
 
     async def is_visible(self):
         return True
@@ -51,6 +51,9 @@ class Locator:
 
     async def scroll_into_view_if_needed(self):
         self.page.calls.append(('scroll', self.selector))
+
+    async def hover(self):
+        self.page.calls.append(('hover', self.selector))
 
     async def click(self, **kwargs):
         self.page.calls.append(('click', self.selector))
@@ -76,6 +79,7 @@ class Page:
         self.save_error = ''
         self.body = self.after_body = ''
         self.mouse = SimpleNamespace(move=self.move)
+        self.keyboard = SimpleNamespace(press=self.move)
 
     async def move(self, *args, **kwargs):
         pass
@@ -95,6 +99,9 @@ class Page:
         return self.body
 
     async def evaluate(self, script, arg=None):
+        if script == legacy.CARD_IMAGE_SOURCES_JS:
+            return {pair[0]: deepcopy(self.sources[module]) for module, pair in IMAGE_CARDS.items()
+                    if self.sources[module] is not None}
         if 'sizechart-install-save-watch' in script:
             assert 'sizechart-read-form' not in script
             self.calls.append(('watch',))
@@ -120,6 +127,18 @@ class Page:
         if 'document.body.innerText' in script:
             return self.body
         return None
+
+    async def evaluate_handle(self, script, arg=None):
+        assert script in (legacy.CARD_IMAGE_TRIGGER_JS, legacy.CARD_DELETE_MENU_JS)
+        self.clearing = next(m for m, pair in IMAGE_CARDS.items() if pair[0] == arg['label'])
+        assert arg['sources'] == self.sources[self.clearing]
+        locator = Locator(self, 'ul.sell-component-material-item-media-operator li')
+        class Handle:
+            def as_element(self):
+                return locator
+            async def dispose(self):
+                pass
+        return Handle()
 
     async def goto(self, url, **kwargs):
         self.url, self.closed = url, False

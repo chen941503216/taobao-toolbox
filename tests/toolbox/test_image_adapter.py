@@ -117,12 +117,15 @@ class Locator:
         return self
 
     async def count(self):
-        return 1
+        return 0 if self.selector == '.next-dialog:visible' else 1
 
     async def is_visible(self):
         return True
 
     async def scroll_into_view_if_needed(self):
+        pass
+
+    async def hover(self):
         pass
 
     async def click(self):
@@ -165,6 +168,8 @@ class Selector:
         return Locator(self.page, selector, has_text)
 
     async def evaluate(self, script, arg=None):
+        if script == legacy.CAPTCHA_JS:
+            return None
         if script == legacy.SELECTOR_TITLES_JS:
             return list(self.page.library)
         if 'J_MIDDLEWARE_FRAME_WIDGET' in script:
@@ -190,6 +195,8 @@ class Page:
     def __init__(self):
         self.filled, self.detail, self.uploads, self.selected = [], [], [], []
         self.library = []
+        self.url = 'https://item.upload.taobao.com/sell/v2/publish.htm?itemId=' + ITEM
+        self.card_label = '3:4主图'
         self.frames = [Selector(self)]
         self.mouse = SimpleNamespace(move=self.mouse_action, click=self.mouse_action)
         self.keyboard = SimpleNamespace(press=self.mouse_action, type=self.mouse_action)
@@ -204,6 +211,12 @@ class Page:
         return ChooserContext(self)
 
     async def evaluate(self, script, arg=None):
+        if script == legacy.CAPTCHA_JS:
+            return None
+        if 'document.body' in script:
+            return ''
+        if script == legacy.CARD_IMAGE_SOURCES_JS:
+            return {self.card_label: list(self.filled)}
         if script in (legacy.LONG_SPLIT_JS, legacy.IMG_CROP_JS):
             return None
         if 'map(x => !!x.querySelector' in script:
@@ -211,6 +224,7 @@ class Page:
         if 'const d = [...w.querySelectorAll' in script:
             return {'x': 10, 'y': 10} if self.filled else None
         if 'i.getAttribute' in script:
+            self.card_label = arg
             return list(self.filled)
         if 'let xy = null' in script:
             return {'x': 10, 'y': 10}
@@ -224,6 +238,17 @@ class Page:
         if "img.getAttribute('src')" in script:
             return self.detail
         return True
+
+    async def evaluate_handle(self, script, arg=None):
+        assert script in (legacy.CARD_IMAGE_TRIGGER_JS, legacy.CARD_DELETE_MENU_JS)
+        assert arg == {'label': self.card_label, 'sources': list(self.filled)}
+        locator = Locator(self, 'ul.sell-component-material-item-media-operator li', '删除')
+        class Handle:
+            def as_element(self):
+                return locator
+            async def dispose(self):
+                pass
+        return Handle()
 
 
 @pytest.fixture
@@ -286,7 +311,7 @@ def test_original_card_read_delete_upload_with_isolated_ledger(tmp_path, monkeyp
     assert os.environ['PREUPLOAD_LEDGER'] == '/forbidden/scripts/preupload_ledger.jsonl'
     assert adapter.ledger_path.exists()
     assert page.uploads == []  # 原函数已预传分支只点取，不打开本地上传。
-    assert virtual_sleep[:4] == [0.4, 1.0, 1.0, 1.0]
+    assert virtual_sleep[:4] == [0.8, 0.4, 1.0, 1.0]
     assert any(record['step'] == '_upload_card_images' and record['ok'] for record in adapter.timings)
 
 

@@ -1343,7 +1343,14 @@ class RealPublisher:
                     return [...w.querySelectorAll('.drag-item')].filter(x => x.offsetParent).map(x => !!x.querySelector('img'));
             } }""", label)
 
-        async def _open_selector():
+        async def _guard_picker():
+            await guard_page(page)
+            hit = await risk_widget_visible(page)
+            if hit:
+                raise AttentionRequired('captcha', f'图片操作出现验证码/风控元素（{hit}），请人工处理后继续')
+
+        async def _open_selector(attempts=3):
+            await _guard_picker()
             xy = await _upload_text_xy()
             if not xy:
                 return None
@@ -1353,13 +1360,22 @@ class RealPublisher:
             xy = await _upload_text_xy()
             if not xy:
                 return None
-            for _try in range(3):
+            for _try in range(attempts):
+                await _guard_picker()
+                # 上一槽回填后旧 iframe 仍可能短暂留在 DOM。仅接受本次点击新建的 frame，
+                # 不能拿 page.frames 中第一个匹配项冒充本次选择器。
+                previous_frames = tuple(page.frames)
                 await page.mouse.click(xy['x'], xy['y'])
-                for _ in range(8):
+                for _ in range(10):
                     await _sleep(1)
-                    sel = next((fr for fr in page.frames if 'sucai-selector-ng' in fr.url), None)
-                    if sel:
-                        return sel
+                    await _guard_picker()
+                    candidates = [fr for fr in page.frames
+                                  if 'sucai-selector-ng' in fr.url and not fr.is_detached()
+                                  and all(fr is not old for old in previous_frames)]
+                    if len(candidates) == 1:
+                        return candidates[0]
+                    if len(candidates) > 1:
+                        raise RuntimeError(f'[{label}] 本次打开了多个素材选择器，停止点取')
                 await _sleep(2)
             return None
 
@@ -1372,6 +1388,7 @@ class RealPublisher:
             except Exception:
                 return []
 
+        prepared_selector = None
         filled = (await _tiles()) or []
         if not any(filled):
             sel = await _open_selector()
@@ -1438,6 +1455,8 @@ class RealPublisher:
                 if missing:
                     raise RuntimeError(f'[{label}] 上传失败且库中缺 {missing[:3]}')
                 self.log(2, f'[{label}] 上传器报失败但搜索复核全在库，放行')
+            # 预传检查/上传已经打开了选择器，首槽复用它，不再重复点击根页面入口。
+            prepared_selector = sel
 
         # 逐槽：开选择器 → 搜该槽唯一名 → 点卡（即选即关）；升序=槽序
         sec = _Sections()   # 阶段 0：按环节计时（只记录）
@@ -1446,29 +1465,25 @@ class RealPublisher:
             filled = (await _tiles()) or []
             if len(filled) >= j and filled[j - 1]:
                 continue  # 续跑：该槽已有图
-            xy = await _upload_text_xy()
-            if not xy:
-                break  # 无空槽（槽位已满）
-            await page.mouse.move(xy['x'], xy['y'])
-            await _sleep(0.5)
-            xy = await _upload_text_xy()
-            if not xy:
-                break
-            await page.mouse.click(xy['x'], xy['y'])
-            mk = sec.add('悬停点开', mk)
-            sel = None
-            # 提速阶段 2 曾改成每 0.25s 看一次 → 11-08 演练触发风控滑块（选择器每开一次都查图片
-            # 接口，开得太密）。主图点选保持原节奏，不再提速。
-            for _ in range(10):
+            await _guard_picker()
+            before = await self._card_tile_srcs(label)
+            if before is None or (len(before) >= j and before[j - 1]):
+                raise RuntimeError(f'[{label}] 第 {j} 槽点取前图片状态已变化，停止')
+            if prepared_selector is not None:
+                sel, prepared_selector = prepared_selector, None
+                if sel.is_detached():
+                    raise RuntimeError(f'[{label}] 第 {j} 槽初始选择器已关闭，停止')
+                # 保留原来开窗后的等待，不通过缩短搜索节奏解决生命周期问题。
                 await _sleep(1)
-                sel = next((fr for fr in page.frames if 'sucai-selector-ng' in fr.url), None)
-                if sel:
-                    break
+            else:
+                sel = await _open_selector(attempts=1)
+            mk = sec.add('悬停点开及等选择器', mk)
             if sel is None:
-                await self._pick_failed(label, f'第 {j} 槽选择器未开')
-                raise RuntimeError(f'[{label}] 第 {j} 槽选择器未开')
-            mk = sec.add('等选择器', mk)
+                await self._pick_failed(label, f'第 {j} 槽新选择器未开')
+                raise RuntimeError(f'[{label}] 第 {j} 槽新选择器未开，不使用缓存的旧窗口')
             stem = name.rsplit('.', 1)[0]
+            selection_error = None
+            self.log(2, f'[{label}] 第 {j} 槽点取 {name}')
             try:
                 await _sleep(1.5)                      # 等网格出来（可能保留着上次的搜索结果）
                 mk = sec.add('等网格', mk)
@@ -1488,6 +1503,7 @@ class RealPublisher:
                 if not await card.count():
                     raise RuntimeError(f'[{label}] 第 {j} 槽搜索无结果 [{stem}]')
                 mk = sec.add('搜索', mk)
+                await _guard_picker()
                 await card.scroll_into_view_if_needed()
                 await card.click()
                 # 两种卡型选择器（URL realTimeSelect 参数决定）：
@@ -1501,17 +1517,41 @@ class RealPublisher:
                         await okbtn.scroll_into_view_if_needed()
                         await okbtn.click()
                 except Exception as exc2:
-                    if 'Frame' not in type(exc2).__name__ and 'detached' not in str(exc2).lower():
+                    if 'detached' not in str(exc2).lower():
                         raise
+                    selection_error = exc2
             except Exception as exc:
-                if 'Frame' in type(exc).__name__ or 'detached' in str(exc).lower():
-                    pass
+                if not isinstance(exc, AttentionRequired) and 'detached' in str(exc).lower():
+                    selection_error = exc
                 else:
                     if not isinstance(exc, AttentionRequired):
                         await self._pick_failed(label, f'第 {j} 槽点图')
                     raise
             mk = sec.add('点卡', mk)
             await _sleep(1.5)
+            # 断开可能发生在正常回填后，也可能发生在点图前；以主页面的目标槽为准。
+            # 未回填绝不能继续下一张，否则第 3 张会占第 2 槽，最终只剩 1、3、4、5。
+            landed = False
+            for poll in range(21):
+                await _guard_picker()
+                after = await self._card_tile_srcs(label)
+                if after is not None:
+                    width = max(len(before), len(after), j)
+                    prior = list(before) + [None] * (width - len(before))
+                    current = list(after) + [None] * (width - len(after))
+                    if any(prior[k] != current[k] for k in range(width) if k != j - 1):
+                        await self._pick_failed(label, f'第 {j} 槽改变了其他图片')
+                        raise RuntimeError(f'[{label}] 第 {j} 槽点取后其他槽图片变化，停止')
+                    if current[j - 1] and sum(bool(src) for src in current) == sum(bool(src) for src in prior) + 1:
+                        landed = True
+                        break
+                if poll < 20:
+                    await _sleep(0.5)  # 只读主页面，不重开选择器、不重试点图
+            if not landed:
+                await self._pick_failed(label, f'第 {j} 槽未回填')
+                raise RuntimeError(f'[{label}] 第 {j} 槽 {name} 未回填，停止，不继续下一槽') from selection_error
+            suffix = '（选择器关闭后已核实回填）' if selection_error else ''
+            self.log(2, f'[{label}] 第 {j} 槽已回填{suffix}')
             sec.add('换槽前等', mk)
         tiles = (await _tiles()) or []
         got = sum(1 for t in tiles if t)

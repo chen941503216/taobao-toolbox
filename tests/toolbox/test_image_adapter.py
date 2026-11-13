@@ -164,6 +164,9 @@ class Selector:
     def __init__(self, page):
         self.page = page
 
+    def is_detached(self):
+        return False
+
     def locator(self, selector, has_text=None):
         return Locator(self.page, selector, has_text)
 
@@ -198,11 +201,14 @@ class Page:
         self.url = 'https://item.upload.taobao.com/sell/v2/publish.htm?itemId=' + ITEM
         self.card_label = '3:4主图'
         self.frames = [Selector(self)]
-        self.mouse = SimpleNamespace(move=self.mouse_action, click=self.mouse_action)
+        self.mouse = SimpleNamespace(move=self.mouse_action, click=self.open_picker)
         self.keyboard = SimpleNamespace(press=self.mouse_action, type=self.mouse_action)
 
     async def mouse_action(self, *args, **kwargs):
         pass
+
+    async def open_picker(self, *args, **kwargs):
+        self.frames = [Selector(self)]
 
     def locator(self, selector, has_text=None):
         return Locator(self, selector, has_text)

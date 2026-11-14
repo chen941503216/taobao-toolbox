@@ -132,3 +132,23 @@ async def test_manual_image_submission_still_requires_confirmation_and_readback(
         assert driver.count("submit") == submits
         assert driver.count("readback", module="images_34") == submits
     assert registry.read_text(encoding="utf-8") == "{}"
+
+
+@pytest.mark.parametrize("module", ["images_34", "images_11", "long_image", "detail", "sku_images", "video"])
+@pytest.mark.asyncio
+async def test_authorized_auto_submits_once_and_reads_back_without_registration(tmp_path, registry, module):
+    driver = WiredDriver()
+    driver.implemented_modules = frozenset((module,))
+    plan = plan_for("auto")
+    for name in MODULE_ORDER:
+        plan["modules"][name]["enabled"] = name == module
+    with StateStore(tmp_path / "state.sqlite3") as store:
+        engine = build(tmp_path, store, driver)
+        def forbidden_confirmation(evidence):
+            raise AssertionError("auto must not wait for per-item confirmation")
+        engine.confirm_callback = forbidden_confirmation
+        result = await engine.run_batch([Task("123456789", tmp_path)], plan)
+        assert result["items"][0]["status"] == "done"
+        assert driver.count("submit") == 1
+        assert driver.count("readback", module=module) == 1
+    assert registry.read_text(encoding="utf-8") == "{}"

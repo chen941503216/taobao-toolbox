@@ -1,7 +1,7 @@
-"""按宝贝 ID 操作编辑副本；SKU 颜色图及视频初始仅开放演练。
+"""按宝贝 ID 操作编辑副本；SKU 颜色图及视频可按用户授权提交。
 
 页面操作来自旧实现或已记录的真实页面探查。
-未登记真实验证的模块由引擎放行规则限制为演练。导入和构造不启动浏览器。
+提交权限与真实验证证据分开；导入和构造不启动浏览器。
 """
 import functools
 import random
@@ -928,10 +928,10 @@ class RealDriver:
         if self._submitted:
             raise DriverError('unknown', '这个编辑副本已经尝试提交，禁止重复提交')
         if self._sku_expected or self._video_expected:
-            # 本轮只有不提交探查授权；尚未登记的两项不能由直接调用绕过引擎门禁。
-            from toolbox.engine.real_gate import verified_modules
+            # 与引擎共用用户授权；仍拒绝损坏登记，不改保存和回读判断。
+            from toolbox.engine.real_gate import submission_modules
             pending_media = ({'sku_images'} if self._sku_expected else set()) | ({'video'} if self._video_expected else set())
-            if pending_media - verified_modules():
+            if pending_media - submission_modules():
                 raise DriverError('not_verified', 'SKU 图片与视频尚未完成真实保存验证，本版仅允许演练')
         if self.expected_chart is None and not self._has_media_expectations():
             raise DriverError('add_failed', '没有已填入且核对过的尺寸表，拒绝提交')

@@ -330,17 +330,14 @@ async def test_expectations_survive_only_same_item_submitted_reopen(wired, submi
 
 @pytest.mark.parametrize('module', ['sku_images', 'video'])
 @pytest.mark.parametrize('mode', ['confirm', 'auto'])
-def test_new_modules_are_dry_only_in_engine_and_gui(wired, tmp_path, module, mode):
+def test_new_modules_allow_authorized_confirm_and_auto_without_verification_claim(wired, tmp_path, module, mode):
     driver, session, calls = wired
     registry = tmp_path / 'unverified.json'
     registry.write_text('{}', encoding='utf-8')
     states = module_states(driver.implemented_modules, set())
-    assert states[module] == 'dry'
-    assert module not in MANUAL_CONFIRM_MODULES
-    with pytest.raises(ValueError, match='尚未在真实页面验证'):
-        guard_driver_plan(driver, media_plan(module, mode), registry)
-    with pytest.raises(ValueError, match='尚未完成真实保存验证'):
-        validate_mode_plan(media_plan(module, mode), 'real', states)
+    assert states[module] == 'authorized'
+    guard_driver_plan(driver, media_plan(module, mode), registry)
+    validate_mode_plan(media_plan(module, mode), 'real', states)
     guard_driver_plan(driver, media_plan(module), registry)
     validate_mode_plan(media_plan(module), 'real', states)
     assert calls == []
@@ -348,18 +345,32 @@ def test_new_modules_are_dry_only_in_engine_and_gui(wired, tmp_path, module, mod
 
 @pytest.mark.parametrize('module', ['sku_images', 'video'])
 @pytest.mark.asyncio
-async def test_direct_submit_cannot_bypass_new_module_gate(wired, module):
+async def test_authorized_media_submit_clicks_once_and_refuses_repeat(wired, module, monkeypatch):
     driver, session, calls = wired
     await driver.open(ITEM)
     if module == 'sku_images':
         driver._sku_expected = [SKU_KEY]
     else:
         driver._video_expected = VIDEO_ID
+    async def pending(*args):
+        return object()
+    async def errors():
+        return set()
+    class Button:
+        async def scroll_into_view_if_needed(self):
+            pass
+        async def click(self):
+            calls.append(('submit_click',))
+    monkeypatch.setattr(real, 'pending_result', pending)
+    monkeypatch.setattr(driver, '_mandatory_messages', errors)
+    driver.page.get_by_role = lambda role, name: Button()
+    await driver.submit()
+    assert driver._submitted is True
+    assert driver.pending is not None
     with pytest.raises(DriverError) as caught:
         await driver.submit()
-    assert caught.value.kind == 'not_verified'
-    assert driver._submitted is False
-    assert driver.pending is None
+    assert caught.value.kind == 'unknown'
+    assert calls.count(('submit_click',)) == 1
 
 
 def test_video_gui_summary_uses_video_count_unit():

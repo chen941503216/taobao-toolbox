@@ -33,7 +33,7 @@ def states():
 def test_states_follow_capability_and_registration_not_module_name():
     current = states()
     assert current["size_chart"] == "verified"
-    assert current["images_11"] == "manual"
+    assert current["images_11"] == "authorized"
     assert current["video"] == "unavailable"
     changed = module_states(set(MODULE_ORDER), {"video"})
     assert changed["video"] == "verified"
@@ -52,21 +52,18 @@ def test_preset_filter_removes_only_unimplemented_without_mutation(name):
 
 
 @pytest.mark.parametrize("run_mode", ["auto"])
-def test_unregistered_error_names_modules_and_remedy(run_mode):
+def test_authorized_unregistered_images_allow_auto(run_mode):
     plan = preset_plan("只换主图")
     plan["run_mode"] = run_mode
-    with pytest.raises(PlanError) as exc:
-        validate_mode_plan(plan, "real", states())
-    text = str(exc.value)
-    assert "3:4 主图" in text and "1:1 主图" in text
-    assert "逐品确认" in text and "演练" in text
+    assert validate_mode_plan(plan, "real", states()) is plan
+    assert states()["images_11"] != "verified"
 
 
 def test_unregistered_images_can_use_confirm_without_becoming_verified():
     plan = preset_plan("只换主图")
     plan["run_mode"] = "confirm"
     assert validate_mode_plan(plan, "real", states()) is plan
-    assert states()["images_11"] == "manual"
+    assert states()["images_11"] == "authorized"
     with pytest.raises(PlanError, match="登记损坏"):
         validate_mode_plan(plan, "real", states(), "登记损坏")
 

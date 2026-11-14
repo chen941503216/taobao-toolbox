@@ -5,7 +5,7 @@ from pathlib import Path
 
 from toolbox.core.browser import BrowserSettings
 from toolbox.engine.plan import PlanError
-from toolbox.engine.real_gate import real_pacing_errors, MANUAL_CONFIRM_MODULES
+from toolbox.engine.real_gate import real_pacing_errors, MANUAL_CONFIRM_MODULES, AUTO_SUBMIT_MODULES
 from toolbox.models import MODULE_LABELS, MODULE_ORDER
 
 
@@ -18,6 +18,7 @@ REAL_MODE_CONFIRMATION = (
 def module_states(implemented, verified):
     return {name: ("unavailable" if name not in implemented else
                    "verified" if name in verified else
+                   "authorized" if name in AUTO_SUBMIT_MODULES else
                    "manual" if name in MANUAL_CONFIRM_MODULES else "dry") for name in MODULE_ORDER}
 
 

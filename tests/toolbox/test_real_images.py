@@ -406,13 +406,9 @@ async def test_images_only_submit_watch_order_and_results(tmp_path, outcome):
 
 @pytest.mark.parametrize('module', sorted(IMAGE_MODULES))
 @pytest.mark.parametrize('mode', ['confirm', 'auto'])
-def test_images_allow_manual_confirmation_but_require_registration_for_auto(tmp_path, module, mode):
+def test_images_allow_authorized_confirmation_and_auto(tmp_path, module, mode):
     value = real.RealDriver(Session(Page()), output_dir=tmp_path)
-    if mode == 'auto':
-        with pytest.raises(ValueError, match='逐品确认'):
-            guard_driver_plan(value, plan([module], mode))
-    else:
-        guard_driver_plan(value, plan([module], mode))
+    guard_driver_plan(value, plan([module], mode))
     guard_driver_plan(value, plan([module], 'dry'))
     assert value.session.opens == 0
 

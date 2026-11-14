@@ -32,10 +32,12 @@ def test_cli_scan_precheck_status_dry_report(tmp_path, capsys):
         assert store.get_module("123456789", "images_11")["status"] != "done"
 
 
-def test_cli_real_driver_unverified_media_rejected_without_database(tmp_path, capsys):
+def test_cli_real_driver_unimplemented_media_rejected_without_database(tmp_path, capsys, monkeypatch):
+    from toolbox.drivers.real import RealDriver
+    monkeypatch.setattr(RealDriver, "implemented_modules", frozenset())
     db = tmp_path / "never.sqlite3"
     assert main(["--db", str(db), "run", "--driver", "real"]) == 2
-    assert "尚未在真实页面验证" in capsys.readouterr().err
+    assert "尚未实现" in capsys.readouterr().err
     assert not db.exists()
 
 

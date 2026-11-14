@@ -47,7 +47,7 @@ def parser():
     run.add_argument("--mode", choices=("dry", "confirm", "auto"))
     run.add_argument("--scope", choices=("all", "selected", "failed", "unfinished"), default="all")
     run.add_argument("--ids", nargs="+")
-    run.add_argument("--confirm-auto", action="store_true", help="再次确认自动模式；仍须通过真实页面验证登记")
+    run.add_argument("--confirm-auto", action="store_true", help="再次确认自动模式；已接入模块按用户授权放行，仍须素材与页面核对")
     run.add_argument("--scenario", type=Path, help="假驱动故障配置 JSON：initial / faults")
     run.add_argument("--run-dir", type=Path, help="留底和报告目录；默认在状态库旁的 runs")
     run.add_argument("--browser-connection", choices=("launch", "cdp"), default="launch",

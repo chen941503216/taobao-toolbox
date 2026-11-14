@@ -1,6 +1,9 @@
 """已探查的 SKU 颜色图添加与替换；不创建规格、不填写 SKU 搜索主图、不提交商品。"""
 from copy import deepcopy
+import re
 from urllib.parse import parse_qs, urlsplit
+
+from PIL import Image
 
 from toolbox.core.validation import validate_item_id
 from toolbox.engine.driver import DriverError
@@ -68,8 +71,8 @@ def model_colors(model):
     return result
 
 
-def check_model(before, after, replacements, *, drawer=False):
-    """允许目标颜色 img 改变；逐项保护所有原业务字段和未目标颜色。"""
+def check_model(before, after, replacements, *, drawer=False, expected_pix=None):
+    """仅允许目标颜色 img 和与源文件一致的 pix 改变，保护其他原字段。"""
     prior, current = model_colors(before), model_colors(after)
     if set(prior) != set(current) or len(before) != len(after):
         fail('SKU 颜色或行数发生变化')
@@ -83,6 +86,13 @@ def check_model(before, after, replacements, *, drawer=False):
                 if image_file_key(actual_prop.get('img')) != replacements[prop['text']]:
                     fail('SKU 颜色图片未按目标回填：' + prop['text'])
                 prop['img'] = actual_prop['img']
+                color = prop['text']
+                if expected_pix is not None and color in expected_pix and 'pix' in actual_prop:
+                    pix = expected_pix[color]
+                    if (not isinstance(pix, str) or not re.fullmatch(r'[1-9][0-9]*x[1-9][0-9]*', pix)
+                            or actual_prop['pix'] != pix):
+                        fail('SKU 目标图片尺寸元数据与本次素材不一致：' + color)
+                    prop['pix'] = pix
         extra = set(new) - set(expected)
         # 三个可选空元数据可在回填后的异步渲染中补齐，主页面/抽屉共用。
         # 只允许从缺失到严格 None；已存在字段仍走下方完整比较。
@@ -110,7 +120,12 @@ def expected_mapping(item_id, material, keys):
         fail('SKU 图片缺少与素材逐项对应的有效预传文件键', 'invalid_material')
     if len(set(keys)) != len(keys):
         fail('不同颜色的预传文件键重复，无法证明颜色映射', 'invalid_material')
-    return {color: {'name': name, 'key': key} for color, name, key in zip(colors, names, keys)}
+    result = {}
+    for color, name, key, path in zip(colors, names, keys, material.files):
+        with Image.open(path) as image:
+            width, height = image.size
+        result[color] = {'name': name, 'key': key, 'pix': '{}x{}'.format(width, height)}
+    return result
 
 
 class SkuImageAdapter:
@@ -441,7 +456,8 @@ class SkuImageAdapter:
             await self._replace_color(color, expected)
             applied[color] = expected['key']
             if self.drawer is None:
-                check_model(self.baseline['model'], await read_current_field(self.page, 'sku'), applied)
+                check_model(self.baseline['model'], await read_current_field(self.page, 'sku'), applied,
+                            expected_pix={name: item['pix'] for name, item in self._mapping.items()})
         if self.drawer is not None:
             await self._check()
             if await read_current_field(self.page, 'sku') != self.baseline['model']:
@@ -472,7 +488,8 @@ class SkuImageAdapter:
             fail('SKU 颜色图回读与预传身份不一致')
         before = baseline or self.baseline
         if before is not None:
-            check_model(before['model'], current['model'], keys, drawer=before['route'] == 'drawer')
+            check_model(before['model'], current['model'], keys, drawer=before['route'] == 'drawer',
+                        expected_pix={name: item['pix'] for name, item in mapping.items()})
             if before['sku_inputs'] != current['sku_inputs']:
                 fail('SKU 换图后规格表单输入或勾选项发生变化')
         return True

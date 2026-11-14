@@ -31,12 +31,14 @@ def rows():
     return result
 
 
-def changed(source, mapping, drawer=False):
+def changed(source, mapping, drawer=False, pix=None):
     result = deepcopy(source)
     for index, row in enumerate(result):
         prop = row['props'][0]
         if prop['text'] in mapping:
             prop['img'] = '//img.alicdn.com/' + mapping[prop['text']]
+            if pix is not None:
+                prop['pix'] = pix
         if drawer:
             row.update(_originalIndex=index, skuSpecification=None, skuTitle=None, skuUniqueName=None)
     return result
@@ -166,7 +168,7 @@ async def test_selector_rejects_ambiguity_unknown_route_and_stale_frames(frames)
 async def test_final_verify_preserves_sku_but_allows_later_other_module_inputs(tmp_path):
     mat = material(tmp_path)
     before = {'route': 'drawer', 'model': rows(), 'inputs': ['old chart'], 'sku_inputs': ['241.43', '1000']}
-    current = dict(before, model=changed(rows(), {'黑色': NEW_BLACK, '白色': NEW_WHITE}, drawer=True),
+    current = dict(before, model=changed(rows(), {'黑色': NEW_BLACK, '白色': NEW_WHITE}, drawer=True, pix='8x8'),
                    inputs=['new chart'])
     async def read():
         return current
@@ -211,7 +213,7 @@ def test_existing_null_metadata_cannot_be_deleted_or_changed(drawer, field, muta
 async def test_inline_final_verify_accepts_delayed_added_null_metadata(tmp_path):
     mat = material(tmp_path)
     baseline = {'route': 'inline', 'model': rows(), 'inputs': [], 'sku_inputs': ['241.43', '1000']}
-    current = dict(baseline, model=changed(rows(), {'黑色': NEW_BLACK, '白色': NEW_WHITE}))
+    current = dict(baseline, model=changed(rows(), {'黑色': NEW_BLACK, '白色': NEW_WHITE}, pix='8x8'))
     async def read():
         return current
     adapter = sku.SkuImageAdapter(None, ITEM)

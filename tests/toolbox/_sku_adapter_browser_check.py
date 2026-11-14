@@ -45,7 +45,7 @@ let batchValue=null;
 function renderBatch(d){d.querySelector('.sku-list').innerHTML=Object.entries(colors(batchValue)).map(([c,u])=>'<li class="sku-item'+(c===target?' focused':'')+'"><div class="sku-text">'+c+'</div><div class="sku-images-area"><div class="sku-image-container">'+(u?'<img style="width:36px;height:36px" src="'+u+'">':'<div class="image-placeholder">空</div>')+'</div></div></li>').join('');d.querySelectorAll('.sku-item').forEach(row=>row.onclick=()=>{target=row.querySelector('.sku-text').textContent;d.querySelectorAll('.sku-item').forEach(e=>e.classList.toggle('focused',e===row))})}
 function openEmpty(color){target=color;batchValue=clone(pending||current);const d=document.createElement('div');d.className='next-dialog batch-fill-sku-image-dialog';d.style.cssText='position:fixed;left:10px;top:10px;width:900px;height:600px;background:white;z-index:50';d.innerHTML='<div class="sku-list" style="position:absolute;left:680px;top:20px"></div><button class="apply" style="position:absolute;left:700px;top:500px">确定</button><button class="cancel" style="position:absolute;left:780px;top:500px">取消</button>';const iframe=document.createElement('iframe');iframe.style.cssText='position:absolute;left:0;top:0;width:650px;height:450px';iframe.src='https://fixture.test/sucai-selector-ng/index?type=pic&max=1&realTimeSelect=true&needClose=false&realtime=true&color='+encodeURIComponent(color);d.appendChild(iframe);document.body.appendChild(d);renderBatch(d);d.querySelector('.apply').disabled=!!cfg.disabledBatch;
  d.querySelector('.apply').onclick=()=>{if(pending){pending=clone(batchValue);colorRows(document.querySelector('.next-drawer .rows'),pending)}else{current=clone(batchValue);table();colorRows(document.getElementById('inline'),current)}batchValue=null;d.remove()};d.querySelector('.cancel').onclick=()=>{batchValue=null;d.remove()}}
-window.addEventListener('message',e=>{if(e.data.type!=='choose')return;if(batchValue){if(cfg.missingBatch)return;const color=cfg.wrongColor?Object.keys(colors(batchValue)).find(c=>c!==target):target;batchValue.filter(r=>r.props[0].text===color).forEach(r=>r.props[0].img='//img.alicdn.com/'+cfg.mapping[target].key);renderBatch(document.querySelector('.batch-fill-sku-image-dialog'));if(cfg.otherMedia)document.getElementById(cfg.otherMedia).src='https://img.alicdn.com/O1CN01cross_!!123.jpg';return}const map=pending||current;const chosen=cfg.mapping[target];if(cfg.wrongColor){map.filter(r=>r.props[0].text!==target).forEach(r=>r.props[0].img='//img.alicdn.com/'+chosen.key)}else{map.filter(r=>r.props[0].text===target).forEach(r=>r.props[0].img='//img.alicdn.com/'+chosen.key)}
+window.addEventListener('message',e=>{if(e.data.type!=='choose')return;if(batchValue){if(cfg.missingBatch)return;const color=cfg.wrongColor?Object.keys(colors(batchValue)).find(c=>c!==target):target;batchValue.filter(r=>r.props[0].text===color).forEach(r=>{r.props[0].img='//img.alicdn.com/'+cfg.mapping[target].key;if(cfg.writePix)r.props[0].pix=cfg.mapping[target].pix});renderBatch(document.querySelector('.batch-fill-sku-image-dialog'));if(cfg.otherMedia)document.getElementById(cfg.otherMedia).src='https://img.alicdn.com/O1CN01cross_!!123.jpg';return}const map=pending||current;const chosen=cfg.mapping[target];if(cfg.wrongColor){map.filter(r=>r.props[0].text!==target).forEach(r=>{r.props[0].img='//img.alicdn.com/'+chosen.key;if(cfg.writePix)r.props[0].pix=chosen.pix})}else{map.filter(r=>r.props[0].text===target).forEach(r=>{r.props[0].img='//img.alicdn.com/'+chosen.key;if(cfg.writePix)r.props[0].pix=chosen.pix})}
  if(pending)colorRows(document.querySelector('.next-drawer .rows'),pending);else{table();colorRows(document.getElementById('inline'),current)}
  if(cfg.delayedNulls && cfg.route==='inline' && Object.entries(cfg.mapping).every(([color,item])=>current.filter(r=>r.props[0].text===color).every(r=>r.props[0].img.endsWith(item.key)))){const later=()=>{if(!window.firstSkuVerifyDone){setTimeout(later,25);return}current.forEach(r=>Object.assign(r,{skuSpecification:null,skuTitle:null,skuUniqueName:null}));table();window.delayedNullsApplied=true};setTimeout(later,100)}
  if(cfg.otherMedia)document.getElementById(cfg.otherMedia).src='https://img.alicdn.com/O1CN01cross_!!123.jpg';if(cfg.keepOldFrame){document.querySelectorAll('iframe').forEach(f=>{f.style.display='none'})}else document.querySelectorAll('iframe').forEach(f=>f.remove());
@@ -63,7 +63,7 @@ def model():
             for i,color in enumerate(('黑色','黑色','白色','白色'))]
 
 
-async def case(browser, root, route, *, cancel=False, wrong=False, keep_old=False, stale=False, other_media=None, delayed_nulls=False, empty=(), missing_batch=False, disabled_batch=False):
+async def case(browser, root, route, *, cancel=False, wrong=False, keep_old=False, stale=False, other_media=None, delayed_nulls=False, empty=(), missing_batch=False, disabled_batch=False, write_pix=False):
     files=[]
     for color in ('白色','黑色'):
         path=root/(color+'.jpg');Image.new('RGB',(8,8)).save(path);files.append(path)
@@ -71,7 +71,10 @@ async def case(browser, root, route, *, cancel=False, wrong=False, keep_old=Fals
     keys=['O1CN01newwhite_!!123.jpg','O1CN01newblack_!!123.jpg']
     mapping=sku.expected_mapping(ITEM,mat,keys)
     cfg=dict(model=model(),route=route,mapping=mapping,wrongColor=wrong,keepOldFrame=keep_old,otherMedia=other_media,delayedNulls=delayed_nulls)
+    cfg['writePix']=write_pix
     for row in cfg['model']:
+        if write_pix:
+            row['props'][0]['pix']='1440x1440'
         if row['props'][0]['text'] in empty:
             row['props'][0]['img']=None
     cfg.update(missingBatch=missing_batch,disabledBatch=disabled_batch)
@@ -128,7 +131,7 @@ async def case(browser, root, route, *, cancel=False, wrong=False, keep_old=Fals
             result=await adapter.read()
             assert all(row.get(field, 'missing') is None for row in result['model']
                        for field in ('skuSpecification','skuTitle','skuUniqueName'))
-        assert sku.check_model(baseline['model'],result['model'],{c:v['key'] for c,v in mapping.items()},drawer=route=='drawer')
+        assert sku.check_model(baseline['model'],result['model'],{c:v['key'] for c,v in mapping.items()},drawer=route=='drawer',expected_pix={c:v['pix'] for c,v in mapping.items()})
         assert all(not row['skuPicture'] and row['skuStock']==1000 and row['skuPrice']=='241.43' for row in result['model'])
     if keep_old:
         assert await page.evaluate('Boolean(window.overlapObserved)'), 'old iframe overlap was not exercised'
@@ -145,6 +148,9 @@ async def main():
         try:
             with tempfile.TemporaryDirectory(prefix='toolbox-sku-dom-') as temp:
                 root=Path(temp)
+                await case(browser,root,'inline',write_pix=True)
+                await case(browser,root,'drawer',write_pix=True)
+                await case(browser,root,'inline',empty=('白色',),write_pix=True)
                 await case(browser,root,'inline',empty=('白色',))
                 await case(browser,root,'inline',empty=('白色','黑色'))
                 await case(browser,root,'drawer',empty=('白色',))

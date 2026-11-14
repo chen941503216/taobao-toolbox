@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8">
+<!-- Button markup captured from the Mac selector on 2026-11-14. Local CSS
+     reproduces the observed hidden loading helpers / empty accessible name. -->
+<style>
+body { margin: 24px; }
+.VideoList--videoItem--fixture { width: 180px; height: 220px; background: #eee; margin-bottom: 20px; }
+button { width: 150px; height: 40px; }
+.next-btn-loading .next-btn-helper { visibility: hidden; }
+</style>
+<div class="VideoList--videoItem--fixture"><span class="VideoList--card-title--fixture">1099824357325_uyolhs</span></div>
+<button type="button" class="next-btn next-medium next-btn-primary next-btn-loading Footer--button--rZ27U8p"><span class="next-btn-helper">确认上传</span><span class="next-btn-helper">(</span><span class="next-btn-helper">1</span><span class="next-btn-helper">)</span></button>
+<script>
+const card = document.querySelector('[class*="VideoList--videoItem"]');
+const button = document.querySelector('button');
+const root = {stateNode: {}};
+const host = {stateNode: card, key: '1835728379703134', return: root};
+root.child = host; root.stateNode.current = root;
+card.__reactFiber$fixture = {stateNode: card, key: 'stale-id', return: root};
+const cfg = new URLSearchParams(location.search);
+const mode = cfg.get('mode');
+let selected = false;
+button.classList.remove('next-btn-loading');
+button.querySelectorAll('span')[2].textContent = '0';
+if (mode === 'hidden-old') {
+ const old = button.cloneNode(true); old.style.display = 'none';
+ document.body.insertBefore(old, card);
+}
+card.onclick = () => {
+ if (selected) throw new Error('card clicked twice');
+ selected = true;
+ button.querySelectorAll('span')[2].textContent = mode === 'two-selected' ? '2' : '1';
+ button.classList.add('next-btn-loading');
+ if (mode === 'duplicate-visible') document.body.appendChild(button.cloneNode(true));
+ if (mode === 'disabled') button.disabled = true;
+ if (mode === 'aria-disabled') button.setAttribute('aria-disabled', 'true');
+ if (mode === 'wrong-identity') setTimeout(() => host.key = '999', 60);
+ if (mode !== 'stuck-loading') setTimeout(() => button.classList.remove('next-btn-loading'), 120);
+};
+button.onclick = () => {
+ const unsafe = button.classList.contains('next-btn-loading') || button.disabled || button.getAttribute('aria-disabled') === 'true';
+ parent.postMessage({type: 'confirm', unsafe, id: host.key}, '*');
+};
+</script>

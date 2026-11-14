@@ -648,7 +648,8 @@ class ToolboxService:
                 if isinstance(rows, (list, tuple)):
                     count = len(rows)
         if isinstance(count, int):
-            return {"count": count, "summary": "现有 {} {}".format(count, "行" if module == "size_chart" else "张")}
+            unit = "个视频" if module == "video" else ("行" if module == "size_chart" else "张")
+            return {"count": count, "summary": "现有 {} {}".format(count, unit)}
         return {"summary": "入口存在，已读取现有内容"}
 
     async def _selfcheck(self, current):

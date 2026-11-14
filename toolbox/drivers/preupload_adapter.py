@@ -152,6 +152,20 @@ class ImagePreuploader:
         return {'product': item_id, 'code': listing.image_code(_image_info(item_id, material)),
                 'items': items, 'todo': todo, 'have': have, 'conflicts': [], 'problems': []}
 
+    def response_keys(self, item_id, module, material):
+        """页面替换所需的强身份；不把旧查库/未知来源记录提升为上传回执。"""
+        done = self.legacy.load_ledger()
+        plan = self._plan(item_id, module, material, done)
+        keys = []
+        for item in plan['items']:
+            record = done.get(item['name'])
+            key = image_file_key(record.get('url')) if record else None
+            if (not record or record.get('via') != 'response' or not key
+                    or record.get('md5') != item['md5']):
+                raise DriverError('invalid_material', '缺少可核对的上传响应，不进入 SKU 编辑：' + item['name'], module=module)
+            keys.append(key)
+        return keys
+
     async def prepare(self, page, item_id, materials):
         done = self.legacy.load_ledger()
         plans = [(module, self._plan(item_id, module, materials[module], done))

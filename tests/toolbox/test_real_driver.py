@@ -283,12 +283,12 @@ def test_read_delete_verify_and_readback_reuse_actual_form():
     assert not run(value.verify('size_chart', material()))
 
 
-@pytest.mark.parametrize('module', ['video', 'sku_images'])
+@pytest.mark.parametrize('module', ['unknown', 'sku_search_images'])
 @pytest.mark.parametrize('action', ['read_current', 'delete', 'add', 'verify', 'readback'])
 def test_all_other_modules_reject_without_page_calls(module, action):
     value = driver()
     args = (module, material()) if action in ('add', 'verify', 'readback') else (module,)
-    with pytest.raises(DriverError, match='尚未接入真实页面') as error:
+    with pytest.raises(DriverError, match='未知模块') as error:
         run(getattr(value, action)(*args))
     assert error.value.kind == 'not_implemented'
     assert value.page.calls == []

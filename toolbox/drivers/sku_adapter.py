@@ -1,0 +1,393 @@
+"""已探查的 SKU 颜色图替换；不创建规格、不填写 SKU 搜索主图、不提交商品。"""
+from copy import deepcopy
+from urllib.parse import parse_qs, urlsplit
+
+from toolbox.core.validation import validate_item_id
+from toolbox.engine.driver import DriverError
+from .image_adapter import image_file_key, validate_image_names
+from .page_evidence import read_current_field, require_anchored_menu, validate_anchored_menu
+from task_runner.executors.taobao_list_real import (
+    CARD_IMAGE_SOURCES_JS, guard_page, risk_widget_visible, selector_search,
+)
+
+
+COLOR_INPUT = 'input[placeholder="主色(必选)"]'
+COLOR_ROW = '.sell-color-item-wrap'
+COLOR_IMAGE = '.sell-color-option-image-upload img.image-item'
+IMAGE_MENU = 'ul.sell-component-material-item-media-operator'
+COLOR_PROP = 'p-1627207'
+EXIT_TEXT = '您本次执行的操作未提交生效，确认退出？'
+INPUTS_JS = """es => es.filter(e => !e.closest('.next-drawer')).map(e => ({
+    name:e.name, type:e.type, placeholder:e.placeholder, value:e.value,
+    checked:e.checked, disabled:e.disabled
+}))"""
+DRAWER_INPUTS_JS = """es => es.map(e => ({name:e.name,type:e.type,placeholder:e.placeholder,
+    value:e.value,checked:e.checked,disabled:e.disabled}))"""
+
+
+def fail(message, kind='mismatch'):
+    raise DriverError(kind, message, module='sku_images')
+
+
+def model_colors(model):
+    """按真实属性身份归并同色多尺码；不把隐藏表格行当成额外颜色。"""
+    if not isinstance(model, list) or not model:
+        fail('SKU 当前模型为空或不是已知列表结构')
+    result = {}
+    identities = set()
+    for row in model:
+        if not isinstance(row, dict):
+            fail('SKU 行结构无法识别')
+        identity = (str(row.get('skuId', '')), row.get('salePropKey'))
+        if (not identity[0].isdigit() or int(identity[0]) <= 0
+                or not isinstance(identity[1], str) or not identity[1]
+                or identity in identities):
+            fail('SKU ID 或规格键缺失、重复，停止换图')
+        identities.add(identity)
+        props = row.get('props')
+        if not isinstance(props, list) or any(not isinstance(p, dict) for p in props):
+            fail('SKU 规格属性无法识别')
+        color_props = [p for p in props if p.get('name') == COLOR_PROP]
+        if len(color_props) != 1:
+            fail('SKU 颜色属性身份缺失或不唯一')
+        prop = color_props[0]
+        color = prop.get('text')
+        key = image_file_key(prop.get('img'))
+        if not isinstance(color, str) or not color:
+            fail('SKU 颜色名为空或无法识别')
+        if not key:
+            fail('颜色 {} 没有已验证可替换的原图'.format(color), 'no_entry')
+        evidence = {'color': color, 'key': key, 'url': prop['img'], 'value': prop.get('value')}
+        if color in result:
+            if any(result[color][field] != evidence[field] for field in ('key', 'value')):
+                fail('同色不同尺码的图片或属性身份不一致：' + color)
+        else:
+            result[color] = evidence
+    return result
+
+
+def check_model(before, after, replacements, *, drawer=False):
+    """允许目标颜色 img 改变；逐项保护所有原业务字段和未目标颜色。"""
+    prior, current = model_colors(before), model_colors(after)
+    if set(prior) != set(current) or len(before) != len(after):
+        fail('SKU 颜色或行数发生变化')
+    if set(replacements) - set(prior):
+        fail('替换颜色不在原 SKU 模型中')
+    for index, (old, new) in enumerate(zip(before, after)):
+        expected = deepcopy(old)
+        for prop in expected['props']:
+            if prop.get('name') == COLOR_PROP and prop['text'] in replacements:
+                actual_prop = next(p for p in new['props'] if p.get('name') == COLOR_PROP)
+                if image_file_key(actual_prop.get('img')) != replacements[prop['text']]:
+                    fail('SKU 颜色图片未按目标回填：' + prop['text'])
+                prop['img'] = actual_prop['img']
+        extra = set(new) - set(expected)
+        # 三个可选空元数据可在回填后的异步渲染中补齐，主页面/抽屉共用。
+        # 只允许从缺失到严格 None；已存在字段仍走下方完整比较。
+        allowed = {'skuSpecification', 'skuTitle', 'skuUniqueName'}
+        if drawer:
+            allowed.add('_originalIndex')
+        if extra - allowed:
+            fail('SKU 出现未识别新增字段，停止：' + '、'.join(sorted(extra - allowed)))
+        for field in extra:
+            valid = (type(new[field]) is int and new[field] == index
+                     if field == '_originalIndex' else new[field] is None)
+            if not valid:
+                fail('SKU 新增字段不符合探查值：' + field)
+            expected[field] = new[field]
+        if expected != new:
+            fail('SKU ID、规格、价格、库存或其他原有字段发生变化')
+    return True
+
+
+def expected_mapping(item_id, material, keys):
+    names = validate_image_names(item_id, 'sku_images', material)
+    colors = material.payload['colors']
+    if (not isinstance(keys, (list, tuple)) or len(keys) != len(colors)
+            or any(not isinstance(key, str) or image_file_key(key) != key for key in keys)):
+        fail('SKU 图片缺少与素材逐项对应的有效预传文件键', 'invalid_material')
+    if len(set(keys)) != len(keys):
+        fail('不同颜色的预传文件键重复，无法证明颜色映射', 'invalid_material')
+    return {color: {'name': name, 'key': key} for color, name, key in zip(colors, names, keys)}
+
+
+class SkuImageAdapter:
+    def __init__(self, page, item_id, guard=None, log=None):
+        validate_item_id(item_id, min_item_id_digits=1)
+        self.page, self.item_id = page, item_id
+        self.guard = guard
+        self.log = log or (lambda message: None)
+        self.baseline = None
+        self.drawer = None
+        self.scope = None
+        self._drawer_inputs = None
+        self._mapping = None
+        self._other_before = None
+
+    async def _check(self):
+        from uploader.verification import product_id
+        if product_id(self.page.url) != self.item_id:
+            fail('SKU 编辑页宝贝 ID 与目标不符', 'target_mismatch')
+        if self.guard is not None:
+            await self.guard()
+        else:
+            await guard_page(self.page)
+            if await risk_widget_visible(self.page):
+                fail('页面或选择器出现验证码，请人工处理', 'captcha')
+
+    async def _inputs(self):
+        return await self.page.locator('input,textarea').evaluate_all(INPUTS_JS)
+
+    async def _other_media(self):
+        cards = await self.page.evaluate(CARD_IMAGE_SOURCES_JS)
+        if cards is None:
+            fail('其他图片卡片的身份不唯一，无法保护原内容')
+        # 与 RealDriver._image_snapshot 的只读详情区域来源相同。
+        detail = await self.page.evaluate(r"""() => {
+            if (!document.querySelector('#sell-field-descRepublicOfSell')) return null;
+            return [...document.querySelectorAll('#sell-field-descRepublicOfSell img')]
+                .filter(i => !/\.svg/i.test(i.src)).map(i => i.src);
+        }""")
+        video_count = await self.page.locator('#sell-field-auctionVideos').count()
+        if video_count > 1:
+            fail('视频字段不唯一，无法保护原内容')
+        video = await read_current_field(self.page, 'auctionVideos') if video_count else None
+        return {'cards': cards, 'detail': detail, 'video': video}
+
+    async def _check_other_media(self):
+        if await self._other_media() != self._other_before:
+            fail('SKU 换图时主图、详情图或视频发生变化')
+
+    async def _visible_rows(self, scope):
+        rows = scope.locator(COLOR_ROW)
+        found = {}
+        for index in range(await rows.count()):
+            row = rows.nth(index)
+            color = row.locator(COLOR_INPUT)
+            if await color.count() != 1 or not await color.is_visible():
+                continue
+            name = await color.input_value()
+            if not name or name in found:
+                fail('页面颜色行为空或重复，停止换图')
+            image = row.locator(COLOR_IMAGE)
+            if await image.count() != 1 or not await image.is_visible():
+                fail('颜色 {} 的图片入口未验证'.format(name), 'no_entry')
+            src = await image.get_attribute('src')
+            if not image_file_key(src):
+                fail('颜色 {} 的原图片身份无法确认'.format(name))
+            found[name] = {'row': row, 'image': image, 'url': src, 'key': image_file_key(src)}
+        return found
+
+    async def read(self):
+        await self._check()
+        field = self.page.locator('#sell-field-sku')
+        if await field.count() != 1:
+            fail('未找到唯一 SKU 字段', 'no_entry')
+        if await self.page.locator('.next-drawer:visible').count():
+            fail('存在未关闭的规格抽屉，停止读取主 SKU 结果')
+        model = await read_current_field(self.page, 'sku')
+        colors = model_colors(model)
+        rows = await self._visible_rows(self.page)
+        edit = field.get_by_text('编辑规格', exact=True)
+        if rows:
+            route = 'inline'
+            self._check_rows(rows, colors)
+        elif await edit.count() == 1 and await edit.is_visible():
+            route = 'drawer'
+        else:
+            fail('当前 SKU 图片入口未接入；仅支持主页面颜色行或编辑规格抽屉', 'no_entry')
+        return {'entry': True, 'route': route, 'colors': list(colors),
+                'images': list(colors.values()), 'model': model, 'inputs': await self._inputs(),
+                'sku_inputs': await field.locator('input,textarea').evaluate_all(INPUTS_JS)}
+
+    @staticmethod
+    def _check_rows(rows, colors):
+        if set(rows) != set(colors):
+            fail('颜色编辑区与 SKU 模型的颜色集合不一致')
+        if any(rows[color]['key'] != colors[color]['key'] for color in colors):
+            fail('颜色编辑区图片与 SKU 模型不一致')
+
+    async def prepare(self, material, expected_keys):
+        mapping = expected_mapping(self.item_id, material, expected_keys)
+        if self.baseline is not None:
+            if mapping != self._mapping:
+                fail('SKU 操作期间素材映射发生变化', 'invalid_material')
+            return self.baseline
+        baseline = await self.read()
+        missing = set(mapping) - set(baseline['colors'])
+        if missing:
+            fail('素材颜色未精确匹配页面：' + '、'.join(sorted(missing)), 'invalid_material')
+        self.baseline = baseline
+        self._mapping = mapping
+        self._other_before = await self._other_media()
+        if baseline['route'] == 'drawer':
+            edit = self.page.locator('#sell-field-sku').get_by_text('编辑规格', exact=True)
+            await edit.scroll_into_view_if_needed()
+            await self.page.wait_for_timeout(800)
+            await self._check()
+            await edit.click()
+            await self.page.wait_for_timeout(1500)
+            self.drawer = self.page.locator('.next-drawer:visible')
+            if await self.drawer.count() != 1:
+                fail('编辑规格未打开唯一抽屉')
+            self.scope = self.drawer
+            self._drawer_inputs = await self.drawer.locator('input,textarea').evaluate_all(DRAWER_INPUTS_JS)
+        else:
+            self.scope = self.page
+        await self._check()
+        rows = await self._visible_rows(self.scope)
+        self._check_rows(rows, model_colors(baseline['model']))
+        if await self._inputs() != baseline['inputs']:
+            fail('打开规格编辑区时原表单值发生变化')
+        await self._check_other_media()
+        return baseline
+
+    async def _new_selector(self, previous):
+        for _ in range(10):
+            await self.page.wait_for_timeout(1000)
+            await self._check()
+            fresh = [frame for frame in self.page.frames if not frame.is_detached()
+                     and 'sucai-selector-ng/index' in frame.url
+                     and all(frame is not old for old in previous)]
+            if len(fresh) > 1:
+                fail('本次出现多个新图片选择器，无法确认目标')
+            if fresh:
+                frame = fresh[0]
+                query = parse_qs(urlsplit(frame.url).query)
+                if (frame.name != 'saleProps' or query.get('max') != ['1']
+                        or query.get('realTimeSelect') != ['false'] or query.get('type') != ['pic']):
+                    fail('SKU 图片选择器参数不符合已探查路径')
+                return frame
+        fail('SKU 图片选择器未新建', 'timeout')
+
+    async def _replace_color(self, color, expected):
+        await self._check()
+        before = await self._visible_rows(self.scope)
+        entry = before[color]
+        menu = await require_anchored_menu(self.page, entry['image'], IMAGE_MENU,
+                                           expected_src=entry['url'])
+        previous = tuple(self.page.frames)
+        await self._check()
+        menu = await validate_anchored_menu(self.page, entry['image'], IMAGE_MENU,
+                                            expected_src=entry['url'])
+        action = menu.get_by_role('menuitem', name='替换', exact=True)
+        if await action.count() != 1:
+            fail('SKU 替换菜单项不唯一')
+        await action.click()
+        frame = await self._new_selector(previous)
+        await selector_search(self.page, frame, expected['name'].rsplit('.', 1)[0])
+        await self._check()
+        cards = frame.locator('[class*="PicList_PicturesShow_main-show"]:visible')
+        matches = []
+        for index in range(await cards.count()):
+            card = cards.nth(index)
+            title = card.locator('[class*="tip_title"]')
+            if await title.count() == 1 and (await title.inner_text()).strip() == expected['name']:
+                matches.append(card)
+        if len(matches) != 1:
+            fail('SKU 图片精确标题结果缺失或不唯一：' + expected['name'])
+        card = matches[0]
+        img = card.locator('img')
+        if await img.count() != 1 or image_file_key(await img.get_attribute('src')) != expected['key']:
+            fail('SKU 图片搜索结果与本次预传文件键不一致')
+        await card.click()
+        await self.page.wait_for_timeout(1500)
+        await self._check()
+        pending = await self._visible_rows(self.scope)
+        if {k: v['url'] for k, v in pending.items()} != {k: v['url'] for k, v in before.items()}:
+            fail('SKU 图片在内层确认前意外变化')
+        confirm = frame.get_by_role('button', name='确定（1）', exact=True)
+        if await confirm.count() != 1:
+            fail('SKU 图片选择器未出现唯一单图确认')
+        await confirm.hover()
+        await self.page.wait_for_timeout(800)
+        await self._check()
+        await confirm.click()
+        await self.page.wait_for_timeout(1500)
+        await self._check()
+        after = await self._visible_rows(self.scope)
+        if set(before) != set(after) or after[color]['key'] != expected['key']:
+            fail('SKU 目标颜色未正确回填：' + color)
+        if any(before[key]['url'] != after[key]['url'] for key in before if key != color):
+            fail('替换 SKU 图片时其他颜色被改变')
+        if await self._inputs() != self.baseline['inputs']:
+            fail('替换 SKU 图片时原表单值发生变化')
+        if self.drawer is not None:
+            if await self.drawer.locator('input,textarea').evaluate_all(DRAWER_INPUTS_JS) != self._drawer_inputs:
+                fail('替换 SKU 图片时抽屉规格或勾选项发生变化')
+            if await read_current_field(self.page, 'sku') != self.baseline['model']:
+                fail('外层规格确认前主 SKU 模型意外变化')
+        await self._check_other_media()
+        self.log('SKU 颜色图已回填：' + color)
+
+    async def replace(self, material, expected_keys):
+        await self.prepare(material, expected_keys)
+        applied = {}
+        for color, expected in self._mapping.items():
+            await self._replace_color(color, expected)
+            applied[color] = expected['key']
+            if self.drawer is None:
+                check_model(self.baseline['model'], await read_current_field(self.page, 'sku'), applied)
+        if self.drawer is not None:
+            await self._check()
+            if await read_current_field(self.page, 'sku') != self.baseline['model']:
+                fail('外层规格确认前主 SKU 模型意外变化')
+            confirm = self.drawer.get_by_role('button', name='确认创建', exact=True)
+            if await confirm.count() != 1:
+                fail('未找到唯一的规格抽屉确认创建按钮')
+            await confirm.hover()
+            await self.page.wait_for_timeout(800)
+            await self._check()
+            await confirm.click()
+            await self.page.wait_for_timeout(2500)
+            await self._check()
+            if await self.page.locator('.next-drawer:visible').count():
+                fail('规格确认后抽屉未关闭')
+            self.drawer = None
+        if await self._inputs() != self.baseline['inputs']:
+            fail('SKU 外层确认时其他表单值发生变化')
+        await self._check_other_media()
+        return await self.verify(material, expected_keys, self.baseline)
+
+    async def verify(self, material, expected_keys, baseline=None):
+        mapping = expected_mapping(self.item_id, material, expected_keys)
+        current = await self.read()
+        keys = {color: value['key'] for color, value in mapping.items()}
+        colors = model_colors(current['model'])
+        if any(color not in colors or colors[color]['key'] != key for color, key in keys.items()):
+            fail('SKU 颜色图回读与预传身份不一致')
+        before = baseline or self.baseline
+        if before is not None:
+            check_model(before['model'], current['model'], keys, drawer=before['route'] == 'drawer')
+            if before['sku_inputs'] != current['sku_inputs']:
+                fail('SKU 换图后规格表单输入或勾选项发生变化')
+        return True
+
+    async def cancel(self):
+        """显式放弃规格抽屉；异常由调用者关掉本链接，不用全页首个确定。"""
+        if self.drawer is None:
+            return
+        await self._check()
+        cancel = self.drawer.get_by_role('button', name='取消', exact=True)
+        if await cancel.count() != 1:
+            fail('规格抽屉取消按钮不唯一')
+        await cancel.click()
+        await self.page.wait_for_timeout(1500)
+        await self._check()
+        prompt = self.page.locator('.next-overlay-wrapper.opened:visible').filter(has_text=EXIT_TEXT)
+        if await prompt.count() != 1:
+            fail('未找到唯一的放弃规格修改提示')
+        confirm = prompt.get_by_role('button', name='确定', exact=True)
+        if await confirm.count() != 1:
+            fail('放弃规格修改提示内的确定按钮不唯一')
+        await confirm.click()
+        await self.page.wait_for_timeout(1500)
+        await self._check()
+        if await self.page.locator('.next-drawer:visible').count() or await prompt.count():
+            fail('放弃规格修改后抽屉或提示未关闭')
+        self.drawer = None
+        result = await self.read()
+        if result['model'] != self.baseline['model'] or result['inputs'] != self.baseline['inputs']:
+            fail('取消规格修改后未恢复原 SKU 数据')
+        await self._check_other_media()
+        self.baseline = self.scope = self._mapping = self._drawer_inputs = self._other_before = None

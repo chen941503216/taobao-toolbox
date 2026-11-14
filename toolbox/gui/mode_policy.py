@@ -83,7 +83,7 @@ def selfcheck_text(evidence):
     for row in evidence.get("modules", []):
         name = row.get("module")
         count = _current_count(row.get("current_summary", {}), name)
-        unit = "行" if name == "size_chart" else "张"
+        unit = "个视频" if name == "video" else ("行" if name == "size_chart" else "张")
         summary = row.get("summary") or ("现有 {} {}".format(count, unit) if count is not None else "现有内容已读取")
         lines.append("{}：{}；{}".format(MODULE_LABELS.get(name, name),
                      "入口存在" if row.get("entry", True) else "入口缺失", summary))

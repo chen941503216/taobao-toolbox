@@ -1,4 +1,4 @@
-"""SKU 只接入离线校验与原图片预传；不操作 SKU 编辑页。"""
+"""SKU 离线校验与图片预传；与页面适配器分开验证。"""
 import asyncio
 from pathlib import Path
 
@@ -186,12 +186,32 @@ def test_source_change_during_async_preparation_never_returns_success(tmp_path, 
         assert page.rounds == []
 
 
-def test_sku_preparation_does_not_enable_edit_page_operations(tmp_path):
+def test_sku_uses_dedicated_page_adapter_not_main_image_cards(tmp_path):
     mat = sku_material(tmp_path)
     with pytest.raises(DriverError) as caught:
         ImagePublisherAdapter(Page(), ITEM, 'sku_images', mat, output_dir=tmp_path)
     assert caught.value.kind == 'not_implemented'
     driver = RealDriver(session=object(), output_dir=tmp_path)
-    with pytest.raises(DriverError) as caught:
-        asyncio.run(driver.validate_materials(Task(ITEM, tmp_path), {'sku_images': mat}))
-    assert caught.value.kind == 'not_implemented'
+    asyncio.run(driver.validate_materials(Task(ITEM, tmp_path), {'sku_images': mat}))
+    assert driver.page is None
+
+
+@pytest.mark.parametrize('mode', ['search', 'mixed'])
+def test_sku_page_use_refuses_search_only_identity(tmp_path, monkeypatch, mode):
+    up = uploader(tmp_path, monkeypatch)
+    mat = sku_material(tmp_path)
+    asyncio.run(up.prepare(Page(mode), ITEM, {'sku_images': mat}))
+    with pytest.raises(DriverError, match='上传响应'):
+        up.response_keys(ITEM, 'sku_images', mat)
+
+
+def test_sku_page_use_requires_response_source_and_matching_content(tmp_path, monkeypatch):
+    up = uploader(tmp_path, monkeypatch)
+    mat = sku_material(tmp_path)
+    asyncio.run(up.prepare(Page(), ITEM, {'sku_images': mat}))
+    assert up.response_keys(ITEM, 'sku_images', mat) == [REAL_KEY, REAL_KEY]
+    records = up.legacy.load_ledger()
+    next(iter(records.values()))['via'] = 'unknown'
+    monkeypatch.setattr(up.legacy, 'load_ledger', lambda: records)
+    with pytest.raises(DriverError, match='上传响应'):
+        up.response_keys(ITEM, 'sku_images', mat)

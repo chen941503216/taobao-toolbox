@@ -1,4 +1,4 @@
-"""按宝贝 ID 操作编辑副本；接入尺寸表和四个图片模块。
+"""按宝贝 ID 操作编辑副本；SKU 颜色图及视频初始仅开放演练。
 
 页面操作来自旧实现或已记录的真实页面探查。
 未登记真实验证的模块由引擎放行规则限制为演练。导入和构造不启动浏览器。
@@ -29,8 +29,14 @@ from task_runner.executors.taobao_list_real import (
 from .size_chart_verification import pending_result, confirm_saved, verify_filled, read_save_proof
 from .size_chart_upload import bind_chart_to_page, validate_upload_chart
 from .image_adapter import (IMAGE_CARDS, IMAGE_MODULES, ImagePublisherAdapter,
-                            image_file_key, own_data_path, validate_image_names)
+                            IMAGE_PREPARATION_MODULES, image_file_key, own_data_path, validate_image_names)
 from .preupload_adapter import ImagePreuploader
+from .sku_adapter import SkuImageAdapter
+from .video_adapter import VideoAdapter
+from .video_material import prepare_video_material
+
+
+MEDIA_MODULES = IMAGE_PREPARATION_MODULES | frozenset(('video',))
 
 
 def map_error(exc):
@@ -59,14 +65,14 @@ def operation(fn):
     async def wrapped(*args, **kwargs):
         try:
             result = await fn(*args, **kwargs)
-            if fn.__name__ == 'confirm_saved' and result == 'failed' and args[0].expected_image_keys:
+            if fn.__name__ == 'confirm_saved' and result == 'failed' and args[0]._has_media_expectations():
                 raise DriverError('save_failed', '平台明确提示保存失败；本次不再提交')
             return result
         except Exception as exc:
             driver = args[0]
-            module = args[1] if len(args) > 1 and args[1] in IMAGE_MODULES else None
+            module = args[1] if len(args) > 1 and args[1] in MEDIA_MODULES else None
             error = map_error(exc)
-            if module or driver._preuploaded_keys or driver.expected_image_keys:
+            if module or driver._preuploaded_keys or driver._has_media_expectations():
                 error = await driver._image_failure(error, fn.__name__, module=module)
             if error is exc:
                 raise
@@ -90,7 +96,7 @@ async def wait_publish_ready(page, clock=time.monotonic):
 
 class RealDriver:
     is_fake = False
-    implemented_modules = frozenset(('size_chart',)) | IMAGE_MODULES
+    implemented_modules = frozenset(('size_chart',)) | MEDIA_MODULES
 
     def __init__(self, session=None, *, output_dir=None, status_callback=None,
                  clock=time.monotonic, random_uniform=random.uniform, template_path=None):
@@ -124,13 +130,49 @@ class RealDriver:
         self._preupload_page = None
         self._duplicate_page = None
         self._duplicate_keys = {}
+        self._sku_adapter_instance = None
+        self._video_adapter_instance = None
+        self._sku_baseline = None
+        self._sku_expected = None
+        self._sku_fingerprint = None
+        self._video_prepared = None
+        self._video_expected = None
+        self._video_fingerprint = None
+        self.video_ledger_path = self.output_dir / 'video_upload_ledger.jsonl'
 
     def set_run_directory(self, path):
         """由引擎指定本次运行目录；台账跨运行保留，截图和暂存按运行隔离。"""
         self.run_directory = own_data_path(path)
 
     def preparation_uses_page(self, materials):
-        return any(module in IMAGE_MODULES for module in materials)
+        return any(module in IMAGE_PREPARATION_MODULES for module in materials)
+
+    def _has_media_expectations(self):
+        return bool(self.expected_image_keys or self._sku_expected or self._video_expected)
+
+    async def _guard_media_page(self):
+        """新适配器每次动作前核对账号、URL 和风控，不沿用开页时身份。"""
+        self._target()
+        await self._guard()
+        expected = (getattr(getattr(self.session, 'settings', None), 'expected_shop_name', None)
+                    or self.shop_name or '').strip()
+        current = await self.read_shop_name()
+        if not expected or not current or current != expected:
+            raise DriverError('account_mismatch', '店铺身份无法核对或已变化，停止整批')
+        self._target()
+
+    def _sku_adapter(self):
+        if self._sku_adapter_instance is None:
+            self._sku_adapter_instance = SkuImageAdapter(
+                self.page, self.item_id, guard=self._guard_media_page, log=self._say)
+        return self._sku_adapter_instance
+
+    def _video_adapter(self):
+        if self._video_adapter_instance is None:
+            self._video_adapter_instance = VideoAdapter(
+                self.page, self.item_id, guard=self._guard_media_page, log=self._say,
+                ledger_path=self.video_ledger_path, output_dir=self.run_directory / 'videos')
+        return self._video_adapter_instance
 
     async def _image_failure(self, error, action, module=None, page=None):
         """先保留原错误，再尽力截图；截图失败绝不覆盖人工介入或原失败。"""
@@ -165,18 +207,23 @@ class RealDriver:
 
     async def prepare_materials(self, task, materials):
         """删图前在同一会话的新标签页预传；原预传代码执行所有素材中心动作。"""
-        images = {module: material for module, material in materials.items() if module in IMAGE_MODULES}
+        if self.page is not None or self._preupload_page is not None or self._duplicate_page is not None:
+            raise DriverError('attention', '上一张操作页尚未关闭，停止准备素材')
+        await self.validate_materials(task, {m: value for m, value in materials.items() if m in MEDIA_MODULES})
+        if any(module in MEDIA_MODULES for module in materials):
+            self.item_id = task.item_id
+            self._submitted = False
+        self._video_prepared = (prepare_video_material(task, materials['video'])
+                                if 'video' in materials else None)
+        self._sku_expected = self._sku_baseline = self._sku_fingerprint = None
+        self._video_expected = self._video_fingerprint = None
+        images = {module: material for module, material in materials.items() if module in IMAGE_PREPARATION_MODULES}
         if not images:
             self._preuploaded_keys = {}
             self._prepared_image_fingerprints = {}
             self.expected_image_keys = {}
             self._image_fingerprints = {}
             return
-        await self.validate_materials(task, images)
-        if self.page is not None or self._preupload_page is not None or self._duplicate_page is not None:
-            raise DriverError('attention', '上一张操作页尚未关闭，停止预传')
-        self.item_id = task.item_id
-        self._submitted = False
         self.expected_image_keys = {}
         self._image_fingerprints = {}
         self._preuploaded_keys = {}
@@ -192,6 +239,8 @@ class RealDriver:
             await self.session.ensure_login(self._preupload_page)
             await self._guard_image_page(self._preupload_page)
             keys = await uploader.prepare(self._preupload_page, task.item_id, images)
+            if 'sku_images' in images:
+                keys['sku_images'] = uploader.response_keys(task.item_id, 'sku_images', images['sku_images'])
             await self._guard_image_page(self._preupload_page)
             self._preuploaded_keys = keys
             self._prepared_image_fingerprints = {m: value.fingerprint for m, value in images.items()}
@@ -231,7 +280,10 @@ class RealDriver:
                 except (ValueError, DriverError) as exc:
                     raise DriverError('invalid_material', str(exc), module=module) from exc
                 continue
-            if module not in IMAGE_MODULES:
+            if module == 'video':
+                prepare_video_material(task, material)
+                continue
+            if module not in IMAGE_PREPARATION_MODULES:
                 continue
             try:
                 if material.module != module or material.status != 'ready' or not material.files:
@@ -310,9 +362,14 @@ class RealDriver:
             self.expected_image_keys = {}
             self._image_fingerprints = {}
             self._duplicate_keys = {}
+            self._sku_expected = self._sku_baseline = self._sku_fingerprint = None
+            self._video_expected = self._video_fingerprint = None
         if item_id != self.item_id:
             self._preuploaded_keys = {}
             self._prepared_image_fingerprints = {}
+            if self._video_prepared is not None and self._video_prepared['item_id'] != item_id:
+                self._video_prepared = None
+        self._sku_adapter_instance = self._video_adapter_instance = None
         self._old_image_keys = {}
         self.item_id = item_id
         self.shop_name = ''
@@ -412,6 +469,13 @@ class RealDriver:
     @operation
     async def read_current(self, module):
         self._module(module)
+        if module == 'sku_images':
+            snapshot = await self._sku_adapter().read()
+            self._sku_baseline = snapshot
+            return dict(snapshot, count=len(snapshot['images']), replacement='按颜色直接替换，保留规格和库存')
+        if module == 'video':
+            snapshot = await self._video_adapter().read()
+            return dict(snapshot, count=len(snapshot['videos']))
         if module in IMAGE_MODULES:
             snapshot = await self._image_snapshot(module, strict=False)
             self._old_image_keys[module] = list(snapshot['file_keys'])
@@ -432,6 +496,16 @@ class RealDriver:
     async def delete(self, module):
         self._module(module)
         self._target()
+        if module == 'sku_images':
+            await self._guard_media_page()
+            self._say('SKU 颜色图：由添加步骤按颜色直接替换，不删除颜色或规格')
+            return
+        if module == 'video':
+            if self._video_prepared is None:
+                raise DriverError('invalid_material', '视频未完成本地准备，禁止删除', module=module)
+            adapter = self._video_adapter()
+            adapter.prepare(self._video_prepared)
+            return await adapter.delete()
         if module in IMAGE_MODULES:
             await self._guard()
             if module == 'detail':
@@ -702,6 +776,26 @@ class RealDriver:
     @operation
     async def add(self, module, material):
         self._module(module)
+        if module == 'sku_images':
+            keys = self._preuploaded_keys.get(module)
+            if (not keys or any(not key for key in keys) or len(keys) != len(material.files)
+                    or self._prepared_image_fingerprints.get(module) != material.fingerprint):
+                raise DriverError('invalid_material', 'SKU 图片缺少完整上传响应凭据或素材已变化', module=module)
+            await self._sku_adapter().replace(material, keys)
+            self._sku_expected = list(keys)
+            self._sku_fingerprint = material.fingerprint
+            return
+        if module == 'video':
+            if self._video_prepared is None or material.fingerprint != self._video_prepared['fingerprint']:
+                raise DriverError('invalid_material', '视频未准备或素材已变化', module=module)
+            from toolbox.models import Task
+            current = prepare_video_material(Task(self.item_id, Path(self._video_prepared['source']).parent), material)
+            adapter = self._video_adapter()
+            adapter.prepare(current)
+            record = await adapter.add()
+            self._video_expected = str(record['contentId'])
+            self._video_fingerprint = material.fingerprint
+            return
         if module in IMAGE_MODULES:
             return await self._add_images(module, material)
         chart = self._chart(material)
@@ -801,6 +895,14 @@ class RealDriver:
     @operation
     async def verify(self, module, material):
         self._module(module)
+        if module == 'sku_images':
+            if not self._sku_expected or self._sku_fingerprint != material.fingerprint:
+                raise DriverError('mismatch', 'SKU 图片没有本次添加的完整身份凭据', module=module)
+            return await self._sku_adapter().verify(material, self._sku_expected, baseline=self._sku_baseline)
+        if module == 'video':
+            if not self._video_expected or self._video_fingerprint != material.fingerprint:
+                raise DriverError('mismatch', '视频没有本次添加的完整身份凭据', module=module)
+            return await self._video_adapter().verify(self._video_expected, expected_type='宝贝讲解')
         if module in IMAGE_MODULES:
             return await self._verify_images(module, material)
         self._target()
@@ -825,7 +927,13 @@ class RealDriver:
         await self._guard()
         if self._submitted:
             raise DriverError('unknown', '这个编辑副本已经尝试提交，禁止重复提交')
-        if self.expected_chart is None and not self.expected_image_keys:
+        if self._sku_expected or self._video_expected:
+            # 本轮只有不提交探查授权；尚未登记的两项不能由直接调用绕过引擎门禁。
+            from toolbox.engine.real_gate import verified_modules
+            pending_media = ({'sku_images'} if self._sku_expected else set()) | ({'video'} if self._video_expected else set())
+            if pending_media - verified_modules():
+                raise DriverError('not_verified', 'SKU 图片与视频尚未完成真实保存验证，本版仅允许演练')
+        if self.expected_chart is None and not self._has_media_expectations():
             raise DriverError('add_failed', '没有已填入且核对过的尺寸表，拒绝提交')
         # 来源：verification.pending_result；监听在点击前安装，旧提示不算本次保存。
         self.pending = await pending_result(self.page, self.expected_chart, self.upload_path, '等待本次保存确认')
@@ -872,6 +980,8 @@ class RealDriver:
     @operation
     async def readback(self, module, material):
         self._module(module)
+        if module in ('sku_images', 'video'):
+            return await self.verify(module, material)
         if module in IMAGE_MODULES:
             return await self._verify_images(module, material)
         await self._entry()
@@ -889,6 +999,7 @@ class RealDriver:
             # 来源：taobao_flow.upload 演练关闭；只关闭本驱动新建的标签页，不保存。
             await self.page.close()
             self.page = None
+        self._sku_adapter_instance = self._video_adapter_instance = None
 
     async def shutdown(self):
         """CLI/拥有会话的调用方在批次结束时释放会话，不影响已有 CDP 标签页。"""

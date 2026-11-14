@@ -6,7 +6,8 @@ from types import ModuleType
 from toolbox.engine.driver import DriverError
 from toolbox.models import MODULE_ORDER
 
-from .image_adapter import (IMAGE_CARDS, IMAGE_MODULES, _image_info, image_file_key,
+from .image_adapter import (IMAGE_CARDS, IMAGE_PREPARATION_MODULES, _image_info, image_file_key,
+                            _validate_sku_material,
                             ledger_environment, own_data_path, validate_image_names)
 from task_runner.executors import taobao_list_real as listing
 
@@ -126,7 +127,9 @@ class ImagePreuploader:
 
     def _plan(self, item_id, module, material, done):
         names = validate_image_names(item_id, module, material)
-        kind = 'detail' if module == 'detail' else IMAGE_CARDS[module][1]
+        kind = {'detail': 'detail', 'sku_images': 'sku'}.get(module)
+        if kind is None:
+            kind = IMAGE_CARDS[module][1]
         items, todo, have, conflicts = [], [], [], []
         for name, source in zip(names, material.files):
             source = Path(source)
@@ -140,6 +143,9 @@ class ImagePreuploader:
                 have.append(item)
             else:
                 conflicts.append(item)
+        if module == 'sku_images':
+            # MD5 读取期间源文件也可能改变，不能把旧指纹与新内容装成上传计划。
+            _validate_sku_material(material)
         if conflicts:
             raise DriverError('deterministic', '同名图片内容与预传台账 md5 不一致：' +
                               '、'.join(item['name'] for item in conflicts), module=module)
@@ -149,7 +155,7 @@ class ImagePreuploader:
     async def prepare(self, page, item_id, materials):
         done = self.legacy.load_ledger()
         plans = [(module, self._plan(item_id, module, materials[module], done))
-                 for module in MODULE_ORDER if module in materials and module in IMAGE_MODULES]
+                 for module in MODULE_ORDER if module in materials and module in IMAGE_PREPARATION_MODULES]
         if not plans:
             return {}
         self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
@@ -159,7 +165,11 @@ class ImagePreuploader:
         try:
             await up.open_home()
             for index, (current, plan) in enumerate(plans):
+                if current == 'sku_images':
+                    _validate_sku_material(materials[current])
                 result = await self.legacy.upload_product(up, plan, self.log)
+                if current == 'sku_images':
+                    _validate_sku_material(materials[current])
                 self.legacy.append_ledger({'type': 'product', 'product': item_id, 'module': current,
                                            'code': plan['code'], 'total': len(plan['items']), **result})
                 if result.get('status') != 'ready' or result.get('missing'):

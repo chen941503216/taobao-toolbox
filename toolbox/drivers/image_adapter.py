@@ -8,10 +8,13 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
+from PIL import Image
+
 from toolbox.compat import setup_legacy_paths
 from toolbox.core.paths import data_dir
 from toolbox.core.validation import validate_item_id
 from toolbox.engine.driver import DriverError
+from toolbox.materials.naming import fingerprint_files
 
 setup_legacy_paths()
 from task_runner.executors.taobao_list_real import (
@@ -26,6 +29,8 @@ IMAGE_CARDS = {
     'long_image': ('宝贝长图', 'long'),
 }
 IMAGE_MODULES = frozenset(tuple(IMAGE_CARDS) + ('detail',))
+# 本地准备/素材中心预传能力；不能用于放行尚未验证的编辑页操作。
+IMAGE_PREPARATION_MODULES = IMAGE_MODULES | frozenset(('sku_images',))
 # 上限只算主干（不含扩展名）：审核人 2026-11-12 澄清。13 位 ID 的详情图主干是 31 个字符。
 # 这个上限本身未经真实页面确认；不截断 ID 或指纹。
 MAX_IMAGE_NAME_LENGTH = 32
@@ -107,10 +112,39 @@ def _image_info(item_id, material):
     return info
 
 
+def _validate_sku_material(material):
+    try:
+        if (getattr(material, 'module', None) != 'sku_images' or
+                getattr(material, 'status', None) != 'ready' or not material.files):
+            raise ValueError('SKU 图片必须先通过素材预检，且有可用文件')
+        files = [Path(path) for path in material.files]
+        colors = material.payload.get('colors') if isinstance(material.payload, dict) else None
+        if (not isinstance(colors, list) or len(colors) != len(files) or
+                any(not isinstance(color, str) or not color for color in colors)):
+            raise ValueError('SKU colors 必须为与图片等长的非空颜色字符串列表')
+        if any(color != path.stem for color, path in zip(colors, files)):
+            raise ValueError('SKU 颜色必须逐项精确等于图片文件名主干，请重新预检')
+        if len({color.casefold() for color in colors}) != len(colors):
+            raise ValueError('SKU 颜色文件名重复（不区分大小写）')
+        for path in files:
+            with Image.open(path) as image:
+                if image.format != 'JPEG':
+                    raise ValueError('{}：SKU 预传只支持真实 JPEG 图片'.format(path.name))
+                image.verify()
+            with Image.open(path) as image:
+                image.load()
+        if fingerprint_files(files) != material.fingerprint:
+            raise ValueError('SKU 图片内容或文件名已变动，与预检指纹不一致，请重新预检')
+    except (OSError, ValueError, TypeError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise DriverError('invalid_material', str(exc), module='sku_images') from exc
+
+
 def validate_image_names(item_id, module, material):
     """开页前可调用的本地校验；名字完全由原 image_name 生成。"""
-    if module not in IMAGE_MODULES:
+    if module not in IMAGE_PREPARATION_MODULES:
         raise DriverError('not_implemented', str(module) + ' 尚未接入图片适配层')
+    if module == 'sku_images':
+        _validate_sku_material(material)
     info = _image_info(item_id, material)
     files = list(material.files)
     if not files:
@@ -122,6 +156,8 @@ def validate_image_names(item_id, module, material):
             if detail_too_tall(Path(path)):
                 raise DriverError('invalid_material', '{} 高/宽 > 2，与预检过滤结果不一致，请重新预检'.format(path))
         kind = 'detail'
+    elif module == 'sku_images':
+        kind = 'sku'
     else:
         kind = IMAGE_CARDS[module][1]
     names = [image_name(info, kind, index) for index in range(1, len(files) + 1)]

@@ -84,7 +84,9 @@ class SkuStub:
     def __init__(self, page, item_id, guard=None, log=None):
         self.page, self.guard = page, guard
         self.calls = page.calls
-        self.snapshot = {'route': 'drawer', 'images': {'白色': 'old-key'},
+        self.snapshot = {'route': 'drawer', 'images': [
+                            {'color': '白色', 'key': 'O1CN01old_!!123.jpg',
+                             'url': '//img.alicdn.com/O1CN01old_!!123.jpg', 'value': '1'}],
                          'model': [{'skuId': 'sku-1', 'price': '241.43', 'quantity': 1000}]}
         self.fail_replace = False
 

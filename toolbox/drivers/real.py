@@ -472,7 +472,8 @@ class RealDriver:
         if module == 'sku_images':
             snapshot = await self._sku_adapter().read()
             self._sku_baseline = snapshot
-            return dict(snapshot, count=len(snapshot['images']), replacement='按颜色直接替换，保留规格和库存')
+            return dict(snapshot, count=sum(bool(image['key']) for image in snapshot['images']),
+                        replacement='按颜色空槽添加或替换，保留规格和库存')
         if module == 'video':
             snapshot = await self._video_adapter().read()
             return dict(snapshot, count=len(snapshot['videos']))

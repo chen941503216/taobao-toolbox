@@ -33,15 +33,19 @@ const root={stateNode:{}};const wrapper={memoizedProps:{name:'sku',value:current
 const host={stateNode:field,memoizedProps:{},return:wrapper};root.child=wrapper;wrapper.child=host;root.stateNode.current=root;field.__reactFiber$fixture=host;
 const colors=x=>Object.fromEntries(x.map(row=>[row.props[0].text,row.props[0].img]));
 function table(){document.getElementById('table').innerHTML=current.map((r,i)=>`<div><input value="${r.skuPrice}"><input value="${r.skuStock}"><img style="width:30px;height:30px;${i%2?'display:none':''}" src="${r.props[0].img}"></div>`).join('');wrapper.memoizedProps.value=current}
-function colorRows(element,model){element.innerHTML=Object.entries(colors(model)).map(([color,url])=>`<div class="sell-color-item-wrap"><input placeholder="主色(必选)" value="${color}"><div class="sell-color-option-image-upload"><div aria-haspopup="true" aria-expanded="false"><img class="image-item" src="${url}"></div></div></div>`).join('')+'<div class="sell-color-item-wrap"><input placeholder="尺码" value="M"></div>';
- element.querySelectorAll('img.image-item').forEach(img=>img.addEventListener('mouseenter',()=>menu(img)))}
+function colorRows(element,model){element.innerHTML=Object.entries(colors(model)).map(([color,url])=>`<div class="sell-color-item-wrap"><input placeholder="主色(必选)" value="${color}"><div class="sell-color-option-image-upload"><div aria-haspopup="true" aria-expanded="false">${url ? `<img class="image-item" src="${url}">` : `<div class="sell-color-option-image-empty">添加图片</div>`}</div></div></div>`).join('')+'<div class="sell-color-item-wrap"><input placeholder="尺码" value="M"></div>';
+ element.querySelectorAll('img.image-item').forEach(img=>img.addEventListener('mouseenter',()=>menu(img)));element.querySelectorAll('.sell-color-option-image-empty').forEach(e=>e.onclick=()=>openEmpty(e.closest('.sell-color-item-wrap').querySelector('input').value))}
 function menu(img){document.querySelectorAll('ul.menu').forEach(e=>e.remove());document.querySelectorAll('[aria-expanded]').forEach(e=>e.setAttribute('aria-expanded','false'));
  img.parentElement.setAttribute('aria-expanded','true');const box=img.getBoundingClientRect();const ul=document.createElement('ul');ul.className='menu sell-component-material-item-media-operator';ul.style.left=(box.x+box.width/2-50)+'px';ul.style.top=(box.y+box.height)+'px';ul.innerHTML='<button role="menuitem">替换</button>';document.body.appendChild(ul);
  ul.querySelector('button').onclick=()=>{target=img.closest('.sell-color-item-wrap').querySelector('input').value;ul.remove();const iframe=document.createElement('iframe');iframe.name='saleProps';iframe.src='https://fixture.test/sucai-selector-ng/index?type=pic&max=1&realTimeSelect=false&color='+encodeURIComponent(target);const old=[...document.querySelectorAll('iframe')];window.overlapObserved=window.overlapObserved||old.length>0;document.body.appendChild(iframe);old.forEach(f=>setTimeout(()=>f.remove(),300))}}
 function openDrawer(){pending=clone(current);const d=document.createElement('div');d.className='next-drawer';d.innerHTML='<div class="rows"></div><button class="apply">确认创建</button><button class="cancel">取消</button>';document.body.appendChild(d);colorRows(d.querySelector('.rows'),pending);
  d.querySelector('.apply').onclick=()=>{current=pending;current.forEach((r,i)=>Object.assign(r,{_originalIndex:i,skuSpecification:null,skuTitle:null,skuUniqueName:null}));pending=null;d.remove();table()};
  d.querySelector('.cancel').onclick=()=>{const p=document.createElement('div');p.className='next-overlay-wrapper opened';p.innerHTML='<p>您本次执行的操作未提交生效，确认退出？</p><button>确定</button><button>取消</button>';document.body.appendChild(p);p.querySelector('button').onclick=()=>{p.remove();d.remove();pending=null}}}
-window.addEventListener('message',e=>{if(e.data.type!=='choose')return;const map=pending||current;const chosen=cfg.mapping[target];if(cfg.wrongColor){map.filter(r=>r.props[0].text!==target).forEach(r=>r.props[0].img='//img.alicdn.com/'+chosen.key)}else{map.filter(r=>r.props[0].text===target).forEach(r=>r.props[0].img='//img.alicdn.com/'+chosen.key)}
+let batchValue=null;
+function renderBatch(d){d.querySelector('.sku-list').innerHTML=Object.entries(colors(batchValue)).map(([c,u])=>'<li class="sku-item'+(c===target?' focused':'')+'"><div class="sku-text">'+c+'</div><div class="sku-images-area"><div class="sku-image-container">'+(u?'<img style="width:36px;height:36px" src="'+u+'">':'<div class="image-placeholder">空</div>')+'</div></div></li>').join('');d.querySelectorAll('.sku-item').forEach(row=>row.onclick=()=>{target=row.querySelector('.sku-text').textContent;d.querySelectorAll('.sku-item').forEach(e=>e.classList.toggle('focused',e===row))})}
+function openEmpty(color){target=color;batchValue=clone(pending||current);const d=document.createElement('div');d.className='next-dialog batch-fill-sku-image-dialog';d.style.cssText='position:fixed;left:10px;top:10px;width:900px;height:600px;background:white;z-index:50';d.innerHTML='<div class="sku-list" style="position:absolute;left:680px;top:20px"></div><button class="apply" style="position:absolute;left:700px;top:500px">确定</button><button class="cancel" style="position:absolute;left:780px;top:500px">取消</button>';const iframe=document.createElement('iframe');iframe.style.cssText='position:absolute;left:0;top:0;width:650px;height:450px';iframe.src='https://fixture.test/sucai-selector-ng/index?type=pic&max=1&realTimeSelect=true&needClose=false&realtime=true&color='+encodeURIComponent(color);d.appendChild(iframe);document.body.appendChild(d);renderBatch(d);d.querySelector('.apply').disabled=!!cfg.disabledBatch;
+ d.querySelector('.apply').onclick=()=>{if(pending){pending=clone(batchValue);colorRows(document.querySelector('.next-drawer .rows'),pending)}else{current=clone(batchValue);table();colorRows(document.getElementById('inline'),current)}batchValue=null;d.remove()};d.querySelector('.cancel').onclick=()=>{batchValue=null;d.remove()}}
+window.addEventListener('message',e=>{if(e.data.type!=='choose')return;if(batchValue){if(cfg.missingBatch)return;const color=cfg.wrongColor?Object.keys(colors(batchValue)).find(c=>c!==target):target;batchValue.filter(r=>r.props[0].text===color).forEach(r=>r.props[0].img='//img.alicdn.com/'+cfg.mapping[target].key);renderBatch(document.querySelector('.batch-fill-sku-image-dialog'));if(cfg.otherMedia)document.getElementById(cfg.otherMedia).src='https://img.alicdn.com/O1CN01cross_!!123.jpg';return}const map=pending||current;const chosen=cfg.mapping[target];if(cfg.wrongColor){map.filter(r=>r.props[0].text!==target).forEach(r=>r.props[0].img='//img.alicdn.com/'+chosen.key)}else{map.filter(r=>r.props[0].text===target).forEach(r=>r.props[0].img='//img.alicdn.com/'+chosen.key)}
  if(pending)colorRows(document.querySelector('.next-drawer .rows'),pending);else{table();colorRows(document.getElementById('inline'),current)}
  if(cfg.delayedNulls && cfg.route==='inline' && Object.entries(cfg.mapping).every(([color,item])=>current.filter(r=>r.props[0].text===color).every(r=>r.props[0].img.endsWith(item.key)))){const later=()=>{if(!window.firstSkuVerifyDone){setTimeout(later,25);return}current.forEach(r=>Object.assign(r,{skuSpecification:null,skuTitle:null,skuUniqueName:null}));table();window.delayedNullsApplied=true};setTimeout(later,100)}
  if(cfg.otherMedia)document.getElementById(cfg.otherMedia).src='https://img.alicdn.com/O1CN01cross_!!123.jpg';if(cfg.keepOldFrame){document.querySelectorAll('iframe').forEach(f=>{f.style.display='none'})}else document.querySelectorAll('iframe').forEach(f=>f.remove());
@@ -59,7 +63,7 @@ def model():
             for i,color in enumerate(('黑色','黑色','白色','白色'))]
 
 
-async def case(browser, root, route, *, cancel=False, wrong=False, keep_old=False, stale=False, other_media=None, delayed_nulls=False):
+async def case(browser, root, route, *, cancel=False, wrong=False, keep_old=False, stale=False, other_media=None, delayed_nulls=False, empty=(), missing_batch=False, disabled_batch=False):
     files=[]
     for color in ('白色','黑色'):
         path=root/(color+'.jpg');Image.new('RGB',(8,8)).save(path);files.append(path)
@@ -67,13 +71,17 @@ async def case(browser, root, route, *, cancel=False, wrong=False, keep_old=Fals
     keys=['O1CN01newwhite_!!123.jpg','O1CN01newblack_!!123.jpg']
     mapping=sku.expected_mapping(ITEM,mat,keys)
     cfg=dict(model=model(),route=route,mapping=mapping,wrongColor=wrong,keepOldFrame=keep_old,otherMedia=other_media,delayedNulls=delayed_nulls)
+    for row in cfg['model']:
+        if row['props'][0]['text'] in empty:
+            row['props'][0]['img']=None
+    cfg.update(missingBatch=missing_batch,disabledBatch=disabled_batch)
     context=await browser.new_context(viewport={'width':1440,'height':900})
     async def serve(request):
         from urllib.parse import parse_qs,urlsplit
         url=request.request.url
         if 'sucai-selector-ng' in url:
             color=parse_qs(urlsplit(url).query)['color'][0];entry=mapping[color]
-            await request.fulfill(content_type='text/html',body=SELECTOR.replace('NAME',entry['name']).replace('KEY',entry['key']))
+            await request.fulfill(content_type='text/html',body=SELECTOR.replace('NAME',entry['name']).replace('KEY',entry['key']).replace("document.querySelector('div').onclick=()=>document.querySelector('button').style.display='block'", "document.querySelector('div').onclick=()=>parent.postMessage({type:'choose'},'*')" if parse_qs(urlsplit(url).query).get('realTimeSelect')==['true'] else "document.querySelector('div').onclick=()=>document.querySelector('button').style.display='block'"))
         elif 'edit.htm' in url:
             await request.fulfill(content_type='text/html',body=HTML.replace('CONFIG',json.dumps(cfg,ensure_ascii=False)))
         else:
@@ -98,14 +106,14 @@ async def case(browser, root, route, *, cancel=False, wrong=False, keep_old=Fals
         assert await sku.read_current_field(page,'sku')==baseline['model']
         await adapter.cancel()
         assert (await adapter.read())['model']==baseline['model']
-    elif wrong or stale or other_media:
+    elif wrong or stale or other_media or missing_batch or disabled_batch:
         try:
             await adapter.replace(mat,keys)
         except DriverError:
             pass
         else:
             raise AssertionError('unsafe mutation incorrectly accepted')
-        assert await page.locator('.next-drawer').count()==1
+        assert await page.locator('.next-drawer' if route=='drawer' else '.batch-fill-sku-image-dialog').count()==1
         assert await sku.read_current_field(page,'sku')==baseline['model']
         if stale:
             assert await page.locator('iframe').count()==0
@@ -125,7 +133,7 @@ async def case(browser, root, route, *, cancel=False, wrong=False, keep_old=Fals
     if keep_old:
         assert await page.evaluate('Boolean(window.overlapObserved)'), 'old iframe overlap was not exercised'
     await context.close()
-    print('PASS',route,'cancel' if cancel else 'wrong-color-stop' if wrong else 'stale-menu-stop' if stale else 'other-media-stop' if other_media else 'delayed-null-final-verify' if delayed_nulls else 'replace', 'old-frame-overlap' if keep_old else '',flush=True)
+    print('PASS',route,'missing-fill-stop' if missing_batch else 'disabled-confirm-stop' if disabled_batch else 'cancel' if cancel else 'wrong-color-stop' if wrong else 'stale-menu-stop' if stale else 'other-media-stop' if other_media else 'delayed-null-final-verify' if delayed_nulls else 'replace', 'old-frame-overlap' if keep_old else '',flush=True)
 
 
 async def main():
@@ -133,10 +141,17 @@ async def main():
         await asyncio.sleep(0)
     listing._sleep=no_external_search_sleep
     async with async_playwright() as p:
-        browser=await p.chromium.launch(channel='chrome',headless=True)
+        browser=await p.chromium.launch(channel='msedge' if sys.platform=='win32' else 'chrome',headless=True)
         try:
             with tempfile.TemporaryDirectory(prefix='toolbox-sku-dom-') as temp:
                 root=Path(temp)
+                await case(browser,root,'inline',empty=('白色',))
+                await case(browser,root,'inline',empty=('白色','黑色'))
+                await case(browser,root,'drawer',empty=('白色',))
+                await case(browser,root,'inline',empty=('白色',),wrong=True)
+                await case(browser,root,'inline',empty=('白色',),missing_batch=True)
+                await case(browser,root,'inline',empty=('白色',),disabled_batch=True)
+                await case(browser,root,'inline',empty=('白色',),other_media='mainImage')
                 await case(browser,root,'inline')
                 await case(browser,root,'inline',delayed_nulls=True)
                 await case(browser,root,'drawer',keep_old=True)

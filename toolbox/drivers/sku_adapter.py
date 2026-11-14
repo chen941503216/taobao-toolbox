@@ -1,4 +1,4 @@
-"""已探查的 SKU 颜色图替换；不创建规格、不填写 SKU 搜索主图、不提交商品。"""
+"""已探查的 SKU 颜色图添加与替换；不创建规格、不填写 SKU 搜索主图、不提交商品。"""
 from copy import deepcopy
 from urllib.parse import parse_qs, urlsplit
 
@@ -14,6 +14,7 @@ from task_runner.executors.taobao_list_real import (
 COLOR_INPUT = 'input[placeholder="主色(必选)"]'
 COLOR_ROW = '.sell-color-item-wrap'
 COLOR_IMAGE = '.sell-color-option-image-upload img.image-item'
+COLOR_EMPTY = '.sell-color-option-image-empty'
 IMAGE_MENU = 'ul.sell-component-material-item-media-operator'
 COLOR_PROP = 'p-1627207'
 EXIT_TEXT = '您本次执行的操作未提交生效，确认退出？'
@@ -52,12 +53,13 @@ def model_colors(model):
             fail('SKU 颜色属性身份缺失或不唯一')
         prop = color_props[0]
         color = prop.get('text')
-        key = image_file_key(prop.get('img'))
+        url = prop.get('img')
+        key = image_file_key(url)
         if not isinstance(color, str) or not color:
             fail('SKU 颜色名为空或无法识别')
-        if not key:
-            fail('颜色 {} 没有已验证可替换的原图'.format(color), 'no_entry')
-        evidence = {'color': color, 'key': key, 'url': prop['img'], 'value': prop.get('value')}
+        if url is not None and url != '' and not key:
+            fail('颜色 {} 的原图片地址无法识别，不能视为空槽'.format(color))
+        evidence = {'color': color, 'key': key, 'url': url, 'value': prop.get('value')}
         if color in result:
             if any(result[color][field] != evidence[field] for field in ('key', 'value')):
                 fail('同色不同尺码的图片或属性身份不一致：' + color)
@@ -170,12 +172,17 @@ class SkuImageAdapter:
             if not name or name in found:
                 fail('页面颜色行为空或重复，停止换图')
             image = row.locator(COLOR_IMAGE)
-            if await image.count() != 1 or not await image.is_visible():
-                fail('颜色 {} 的图片入口未验证'.format(name), 'no_entry')
-            src = await image.get_attribute('src')
-            if not image_file_key(src):
-                fail('颜色 {} 的原图片身份无法确认'.format(name))
-            found[name] = {'row': row, 'image': image, 'url': src, 'key': image_file_key(src)}
+            empty = row.locator(COLOR_EMPTY)
+            image_count, empty_count = await image.count(), await empty.count()
+            if image_count == 0 and empty_count == 1 and await empty.is_visible():
+                src = None
+            elif image_count == 1 and empty_count == 0 and await image.is_visible():
+                src = await image.get_attribute('src')
+                if not image_file_key(src):
+                    fail('颜色 {} 的原图片身份无法确认'.format(name))
+            else:
+                fail('颜色 {} 的图片或空槽入口未验证'.format(name), 'no_entry')
+            found[name] = {'row': row, 'image': image, 'empty': empty, 'url': src, 'key': image_file_key(src)}
         return found
 
     async def read(self):
@@ -242,7 +249,7 @@ class SkuImageAdapter:
         await self._check_other_media()
         return baseline
 
-    async def _new_selector(self, previous):
+    async def _new_selector(self, previous, *, batch=False):
         for _ in range(10):
             await self.page.wait_for_timeout(1000)
             await self._check()
@@ -254,27 +261,18 @@ class SkuImageAdapter:
             if fresh:
                 frame = fresh[0]
                 query = parse_qs(urlsplit(frame.url).query)
-                if (frame.name != 'saleProps' or query.get('max') != ['1']
-                        or query.get('realTimeSelect') != ['false'] or query.get('type') != ['pic']):
+                known = (query.get('max') == ['1'] and query.get('type') == ['pic'])
+                if batch:
+                    known = (known and not frame.name and query.get('realTimeSelect') == ['true']
+                             and query.get('realtime') == ['true'] and query.get('needClose') == ['false'])
+                else:
+                    known = known and frame.name == 'saleProps' and query.get('realTimeSelect') == ['false']
+                if not known:
                     fail('SKU 图片选择器参数不符合已探查路径')
                 return frame
         fail('SKU 图片选择器未新建', 'timeout')
 
-    async def _replace_color(self, color, expected):
-        await self._check()
-        before = await self._visible_rows(self.scope)
-        entry = before[color]
-        menu = await require_anchored_menu(self.page, entry['image'], IMAGE_MENU,
-                                           expected_src=entry['url'])
-        previous = tuple(self.page.frames)
-        await self._check()
-        menu = await validate_anchored_menu(self.page, entry['image'], IMAGE_MENU,
-                                            expected_src=entry['url'])
-        action = menu.get_by_role('menuitem', name='替换', exact=True)
-        if await action.count() != 1:
-            fail('SKU 替换菜单项不唯一')
-        await action.click()
-        frame = await self._new_selector(previous)
+    async def _pick_image(self, frame, expected):
         await selector_search(self.page, frame, expected['name'].rsplit('.', 1)[0])
         await self._check()
         cards = frame.locator('[class*="PicList_PicturesShow_main-show"]:visible')
@@ -293,18 +291,8 @@ class SkuImageAdapter:
         await card.click()
         await self.page.wait_for_timeout(1500)
         await self._check()
-        pending = await self._visible_rows(self.scope)
-        if {k: v['url'] for k, v in pending.items()} != {k: v['url'] for k, v in before.items()}:
-            fail('SKU 图片在内层确认前意外变化')
-        confirm = frame.get_by_role('button', name='确定（1）', exact=True)
-        if await confirm.count() != 1:
-            fail('SKU 图片选择器未出现唯一单图确认')
-        await confirm.hover()
-        await self.page.wait_for_timeout(800)
-        await self._check()
-        await confirm.click()
-        await self.page.wait_for_timeout(1500)
-        await self._check()
+
+    async def _check_color_change(self, color, expected, before):
         after = await self._visible_rows(self.scope)
         if set(before) != set(after) or after[color]['key'] != expected['key']:
             fail('SKU 目标颜色未正确回填：' + color)
@@ -319,6 +307,132 @@ class SkuImageAdapter:
                 fail('外层规格确认前主 SKU 模型意外变化')
         await self._check_other_media()
         self.log('SKU 颜色图已回填：' + color)
+
+    async def _batch_rows(self, dialog):
+        result = {}
+        rows = dialog.locator('.sku-item')
+        for index in range(await rows.count()):
+            row = rows.nth(index)
+            text = row.locator('.sku-text')
+            if await text.count() != 1 or not await text.is_visible():
+                fail('新增 SKU 弹窗颜色行无法可靠读取')
+            name = await text.text_content()
+            if not name or name in result:
+                fail('新增 SKU 弹窗颜色为空或重复')
+            slots = row.locator('.sku-images-area .sku-image-container')
+            if await slots.count() != 1:
+                fail('新增 SKU 弹窗图片槽不唯一')
+            images, empty = slots.locator('img'), slots.locator('.image-placeholder')
+            image_count, empty_count = await images.count(), await empty.count()
+            if image_count == 0 and empty_count == 1:
+                key = None
+            elif image_count == 1 and empty_count == 0:
+                key = image_file_key(await images.get_attribute('src'))
+                if key is None:
+                    fail('新增 SKU 弹窗原图身份不明')
+            else:
+                fail('新增 SKU 弹窗图片或空槽状态不明')
+            result[name] = {'row': row, 'key': key}
+        return result
+
+    async def _add_empty_color(self, color, expected, before):
+        """实测空槽路径：批量弹窗即时选图，外层确定才写回当前编辑页。"""
+        dialog = self.page.locator('.batch-fill-sku-image-dialog:visible')
+        if await dialog.count():
+            fail('存在未关闭的 SKU 填图弹窗')
+        model_before = await read_current_field(self.page, 'sku')
+        previous = tuple(self.page.frames)
+        target = before[color]['empty']
+        await target.scroll_into_view_if_needed()
+        await self.page.wait_for_timeout(800)
+        await self._check()
+        current = await self._visible_rows(self.scope)
+        if {k: v['url'] for k, v in current.items()} != {k: v['url'] for k, v in before.items()}:
+            fail('打开新增入口前 SKU 图片状态已变化')
+        await target.click()
+        frame = await self._new_selector(previous, batch=True)
+        if await dialog.count() != 1:
+            fail('新增 SKU 未打开唯一批量填图弹窗')
+        owner = dialog.locator('iframe')
+        if await owner.count() != 1 or await owner.get_attribute('src') != frame.url:
+            fail('新增 SKU 选择器不属于本次填图弹窗')
+        pending = await self._batch_rows(dialog)
+        if ({k: v['key'] for k, v in pending.items()}
+                != {k: v['key'] for k, v in before.items()}):
+            fail('新增 SKU 弹窗与原颜色图片不一致')
+        await pending[color]['row'].click()
+        focused = dialog.locator('.sku-item.focused .sku-text')
+        if await focused.count() != 1 or await focused.text_content() != color:
+            fail('新增 SKU 目标颜色未唯一选中')
+        await self._pick_image(frame, expected)
+        filled = await self._batch_rows(dialog)
+        wanted = {k: v['key'] for k, v in before.items()}
+        wanted[color] = expected['key']
+        if {k: v['key'] for k, v in filled.items()} != wanted:
+            fail('新增 SKU 弹窗填图未成功或其他颜色被改变')
+        current = await self._visible_rows(self.scope)
+        if {k: v['url'] for k, v in current.items()} != {k: v['url'] for k, v in before.items()}:
+            fail('新增 SKU 在外层确认前意外写入页面')
+        check_model(model_before, await read_current_field(self.page, 'sku'), {})
+        if await self._inputs() != self.baseline['inputs']:
+            fail('新增 SKU 确认前原表单值发生变化')
+        await self._check_other_media()
+        confirm = dialog.get_by_role('button', name='确定', exact=True)
+        for _ in range(10):
+            await self._check()
+            if await confirm.count() != 1:
+                fail('新增 SKU 外层确认按钮不唯一')
+            if (await confirm.is_visible() and await confirm.is_enabled()
+                    and 'next-btn-loading' not in (await confirm.get_attribute('class') or '')):
+                break
+            await self.page.wait_for_timeout(1000)
+        else:
+            fail('新增 SKU 外层确认按钮未就绪', 'timeout')
+        await self._check()
+        if {k: v['key'] for k, v in (await self._batch_rows(dialog)).items()} != wanted:
+            fail('新增 SKU 确认前图片身份发生变化')
+        check_model(model_before, await read_current_field(self.page, 'sku'), {})
+        if await self._inputs() != self.baseline['inputs']:
+            fail('等待新增 SKU 确认时原表单值发生变化')
+        await self._check_other_media()
+        await confirm.click()
+        await self.page.wait_for_timeout(1500)
+        await self._check()
+        if await dialog.count():
+            fail('新增 SKU 确认后弹窗未关闭')
+        await self._check_color_change(color, expected, before)
+
+    async def _replace_color(self, color, expected):
+        await self._check()
+        before = await self._visible_rows(self.scope)
+        entry = before[color]
+        if entry['key'] is None:
+            return await self._add_empty_color(color, expected, before)
+        menu = await require_anchored_menu(self.page, entry['image'], IMAGE_MENU,
+                                           expected_src=entry['url'])
+        previous = tuple(self.page.frames)
+        await self._check()
+        menu = await validate_anchored_menu(self.page, entry['image'], IMAGE_MENU,
+                                            expected_src=entry['url'])
+        action = menu.get_by_role('menuitem', name='替换', exact=True)
+        if await action.count() != 1:
+            fail('SKU 替换菜单项不唯一')
+        await action.click()
+        frame = await self._new_selector(previous)
+        await self._pick_image(frame, expected)
+        pending = await self._visible_rows(self.scope)
+        if {k: v['url'] for k, v in pending.items()} != {k: v['url'] for k, v in before.items()}:
+            fail('SKU 图片在内层确认前意外变化')
+        confirm = frame.get_by_role('button', name='确定（1）', exact=True)
+        if await confirm.count() != 1:
+            fail('SKU 图片选择器未出现唯一单图确认')
+        await confirm.hover()
+        await self.page.wait_for_timeout(800)
+        await self._check()
+        await confirm.click()
+        await self.page.wait_for_timeout(1500)
+        await self._check()
+        await self._check_color_change(color, expected, before)
 
     async def replace(self, material, expected_keys):
         await self.prepare(material, expected_keys)

@@ -63,10 +63,11 @@ def test_bootstrap_cookie_redirect_csrf_and_all_security_headers(server):
     assert "script-src 'self'" in headers['Content-Security-Policy'] and 'unsafe-inline' not in headers['Content-Security-Policy']
     assert headers['X-Content-Type-Options']=='nosniff' and headers['Cache-Control']=='no-store'
     assert headers['Referrer-Policy']=='no-referrer'
-    payload={'folder_name':'1234567890123','module':'images_11','ordered_files':['a.jpg']}
+    payload={'folder_name':'1234567890123','module':'images_11','ordered_files':['a.jpg'], 'expected_revision':server.workspace.inspect_item('1234567890123')['revision']}
     assert request(server,'POST','/api/order',payload,headers={'Cookie':cookie.split(';')[0]},token=False)[0]==403
     assert request(server,'POST','/api/order',payload,headers={'Cookie':cookie.split(';')[0]})[0]==200
     # 没有 Cookie 的脚本亦可直接用受控 Token 头。
+    payload['expected_revision'] = server.workspace.inspect_item('1234567890123')['revision']
     assert request(server,'POST','/api/order',payload)[0]==200
 
 
@@ -85,7 +86,7 @@ def test_image_response_verified_and_readonly_get_never_mutates(server):
 def test_write_guard_blocks_disk_changes_with_409_and_mutation_callback(server):
     mutations=[];server.on_mutated=lambda:mutations.append(True)
     server.write_guard=lambda:'正在跑批，禁止写入'
-    payload={'folder_name':'1234567890123','module':'images_11','ordered_files':['a.jpg']}
+    payload={'folder_name':'1234567890123','module':'images_11','ordered_files':['a.jpg'], 'expected_revision':server.workspace.inspect_item('1234567890123')['revision']}
     assert request(server,'POST','/api/order',payload)[0]==409
     assert not (server.workspace.root/'1234567890123/主图1x1/.order.json').exists()
     assert request(server)[0]==200 and not mutations
@@ -96,7 +97,7 @@ def test_write_guard_blocks_disk_changes_with_409_and_mutation_callback(server):
 def test_stale_space_scope_denied_and_index_import_in_memory(server):
     old_scope=server.scope
     server.configure(server.workspace.root,server.space_path,'新空间')
-    assert request(server,'POST','/api/order',{'scope':old_scope})[0]==409
+    assert request(server,'POST','/api/order',{'scope':old_scope,'expected_revision':'stale'})[0]==409
     table='商品ID,标题,颜色\n1234567890123,肖邦,黑色;白色\n'.encode('utf-8-sig')
     status,_,body=request(server,'POST','/api/catalog_import',{'filename':'商品.csv','content_base64':base64.b64encode(table).decode()})
     assert status==200 and json.loads(body)['imported']==1
@@ -133,3 +134,186 @@ def test_close_joins_thread_and_releases_port(server):
     assert server.httpd.closed
     with pytest.raises(ConnectionRefusedError):
         request(server)
+
+
+# 更新 test_pack_d_organizer_server.py 中既有 POST /api/order 载荷附带 expected_revision，并新增：
+def test_http_requires_expected_revision_and_op_id_idempotency_precedes_revision(server):
+    state = json.loads(request(server)[2])
+    rev = state["items"][0]["revision"]
+    # 缺失 expected_revision 在 HTTP 边界返 400
+    assert request(server, "POST", "/api/order",
+                   {"folder_name": "1234567890123", "module": "images_11", "ordered_files": ["a.jpg"]})[0] == 400
+    payload = {"folder_name": "1234567890123", "module": "images_11", "ordered_files": ["a.jpg"],
+               "expected_revision": rev, "op_id": "op-order-1", "scope": state["scope"]}
+    status1, _, body1 = request(server, "POST", "/api/order", payload)
+    assert status1 == 200
+    # 同一 op_id + 相同载荷超时重传（仍带旧 rev）命中幂等返 200，不误报 409
+    status2, _, body2 = request(server, "POST", "/api/order", payload)
+    assert status2 == 200 and json.loads(body1)["revision"] == json.loads(body2)["revision"]
+    # 同一 op_id 篡改载荷返 400
+    bad = dict(payload, ordered_files=[])
+    assert request(server, "POST", "/api/order", bad)[0] == 400
+    # 新 op_id 仍带旧 rev 返 409
+    stale = dict(payload, op_id="op-order-2")
+    assert request(server, "POST", "/api/order", stale)[0] == 409
+
+def test_multibatch_upload_zero_halfset_abort_and_rollback_conflict_latch(server, monkeypatch):
+    import io
+    from toolbox.materials.order_manifest import OrganizerRollbackError
+    state = json.loads(request(server)[2])
+    rev, scope = state["items"][0]["revision"], state["scope"]
+    buf = io.BytesIO()
+    Image.new("RGB", (800, 800), "blue").save(buf, format="JPEG")
+    b64 = base64.b64encode(buf.getvalue()).decode()
+    b0 = {"scope": scope, "folder_name": "1234567890123", "module": "images_11", "expected_revision": rev,
+          "op_id": "up-0", "batch_id": "batch_test_0001", "batch_index": 0, "batch_total": 2,
+          "mode": "append", "files": [{"filename": "x1.jpg", "content_base64": b64}]}
+    s0, _, body0 = request(server, "POST", "/api/upload", b0)
+    assert s0 == 200 and json.loads(body0)["staged"] is True
+    assert server.has_active_uploads() is True
+    assert [p.name for p in (server.workspace.root / "1234567890123/主图1x1").iterdir()] == ["a.jpg"]
+    # 同索引异参重传拒绝 400，且正式目录仍未改动
+    b0_tamper = dict(b0, op_id="up-0-tamper", mode="replace", target_file="a.jpg")
+    assert request(server, "POST", "/api/upload", b0_tamper)[0] == 400
+    # 主动 abort 后清理暂存并释放会话
+    assert request(server, "POST", "/api/upload_abort",
+                   {"scope": scope, "folder_name": "1234567890123", "batch_id": "batch_test_0001"})[0] == 200
+    assert server.has_active_uploads() is False
+    assert not (server.workspace.root / "1234567890123/.__upload_stage_batch_test_0001").exists()
+    # 模拟回滚不完整锁存，必须通过 clear_conflict 显式解除
+    def fail_incomplete(*args, **kwargs):
+        raise OrganizerRollbackError("磁盘故障", ["主图1x1/a.jpg"])
+    monkeypatch.setattr(server.workspace, "clear_module", fail_incomplete)
+    assert request(server, "POST", "/api/clear",
+                   {"scope": scope, "folder_name": "1234567890123", "module": "images_11",
+                    "expected_revision": rev, "op_id": "clr-1"})[0] == 409
+    assert server.has_rollback_conflicts() is True
+    assert request(server)[0] == 200 and server.has_rollback_conflicts() is True
+    assert request(server, "POST", "/api/clear_conflict",
+                   {"scope": scope, "folder_name": "1234567890123"})[0] == 200
+    assert server.has_rollback_conflicts() is False
+
+
+def upload_payload(server, **changes):
+    from .test_pack_d_catalog_and_workspace import upload_image
+    value = {'scope': server.scope, 'folder_name': '1234567890123', 'module': 'images_11',
+             'expected_revision': server.workspace.inspect_item('1234567890123')['revision'],
+             'batch_id': 'batch_more_01', 'batch_index': 0, 'batch_total': 2,
+             'mode': 'append', 'files': [upload_image('x.png')]}
+    value.update(changes)
+    return value
+
+
+@pytest.mark.parametrize('action', ['bind', 'convert', 'route', 'order', 'renumber', 'sku',
+                                    'size-chart/extract', 'clear', 'upload'])
+@pytest.mark.parametrize('revision', [None, '', '  ', 123])
+def test_all_single_item_http_writes_require_nonempty_string_revision(server, action, revision):
+    data = {'folder_name': '1234567890123', 'expected_revision': revision}
+    assert request(server, 'POST', '/api/' + action, data)[0] == 400
+
+
+def test_multibatch_commit_duplicate_indices_excludes_staging_from_revision(server):
+    data = upload_payload(server, op_id='first')
+    original = data['expected_revision']
+    assert request(server, 'POST', '/api/upload', data)[0] == 200
+    assert request(server, 'POST', '/api/upload', dict(data, op_id='duplicate'))[0] == 200
+    assert server.workspace.inspect_item(data['folder_name'])['revision'] == original
+    assert request(server, 'POST', '/api/clear', dict(data, op_id='other'))[0] == 409
+    final = dict(data, batch_index=1, op_id='last')
+    status, _, body = request(server, 'POST', '/api/upload', final)
+    assert status == 200, body
+    assert json.loads(body)['modules']['images_11']['ordered_files'] == ['a.jpg', 'x.jpg', 'x_2.jpg']
+    assert not server.has_active_uploads()
+    assert request(server, 'POST', '/api/upload', final)[2] == body
+    state = json.loads(request(server)[2])
+    assert state['catalog_count'] == 0 and state['active_uploads'] == [] and state['rollback_conflicts'] == []
+    url = json.loads(body)['modules']['images_11']['files'][0]['url']
+    assert request(server, path=url)[0] == 200
+    assert request(server, path=url + '&v=duplicate')[0] == 400
+
+
+@pytest.mark.parametrize('change', [{'batch_total': 1}, {'module': 'detail'}, {'batch_index': -1},
+                                    {'files': [{'filename': 'bad.png', 'content_base64': '!!!'}]}])
+def test_multibatch_validation_failure_cleans_owned_stage_without_formal_writes(server, change):
+    first = upload_payload(server)
+    assert request(server, 'POST', '/api/upload', first)[0] == 200
+    status, _, body = request(server, 'POST', '/api/upload', dict(first, **change))
+    assert status == 400, body
+    assert not server.has_active_uploads()
+    assert server.workspace.inspect_item(first['folder_name'])['revision'] == first['expected_revision']
+
+
+def test_multibatch_timeout_and_external_revision_change_abort_safely(server, monkeypatch):
+    import toolbox.organizer.server as module
+    first = upload_payload(server)
+    assert request(server, 'POST', '/api/upload', first)[0] == 200
+    clock = module.monotonic()
+    monkeypatch.setattr(module, 'monotonic', lambda: clock + 61)
+    assert not server.has_active_uploads()
+    assert server.workspace.inspect_item(first['folder_name'])['revision'] == first['expected_revision']
+    assert request(server, 'POST', '/api/upload', first)[0] == 200
+    path = server.workspace.root / first['folder_name'] / '主图1x1/a.jpg'
+    path.write_bytes(path.read_bytes() + b'external')
+    assert request(server, 'POST', '/api/upload', dict(first, batch_index=1))[0] == 409
+    assert not server.has_active_uploads()
+    assert sorted(p.name for p in path.parent.iterdir()) == ['a.jpg']
+
+
+@pytest.mark.parametrize('failure', ['complete_rollback', 'incomplete_rollback', 'cleanup', 'inspect', 'callback'])
+def test_multibatch_five_state_cleanup_and_committed_retry_protection(server, monkeypatch, failure):
+    from toolbox.materials.order_manifest import OrganizerRollbackError
+    import toolbox.organizer.workspace as module
+    first = upload_payload(server, op_id='start')
+    assert request(server, 'POST', '/api/upload', first)[0] == 200
+    ws = server.workspace
+    actual_inspect, actual_blob = ws.inspect_item, module._blob
+    if failure in ('complete_rollback', 'incomplete_rollback'):
+        actual_move = module._Transaction.move
+        def move(tx, source, target):
+            if target.name == 'x_2.jpg':
+                if failure == 'incomplete_rollback':
+                    (target.parent / 'x.jpg').write_bytes(b'external')
+                raise OSError('move failure')
+            return actual_move(tx, source, target)
+        monkeypatch.setattr(module._Transaction, 'move', move)
+    elif failure == 'cleanup':
+        monkeypatch.setattr(ws, 'cleanup_upload_stage', lambda *a: (_ for _ in ()).throw(OSError('cleanup failure')))
+    elif failure == 'inspect':
+        serial = ws.mutation_serial
+        def inspect(*a, **kw):
+            if ws.mutation_serial > serial:
+                raise OSError('inspection failure after commit')
+            return actual_inspect(*a, **kw)
+        monkeypatch.setattr(ws, 'inspect_item', inspect)
+    else:
+        server.on_mutated = lambda: (_ for _ in ()).throw(OSError('callback failure'))
+    last = dict(first, op_id='finish', batch_index=1)
+    status = request(server, 'POST', '/api/upload', last)[0]
+    assert status == (409 if failure == 'incomplete_rollback' else 400)
+    path = ws.root / first['folder_name']
+    if failure == 'complete_rollback':
+        assert not server.has_active_uploads() and not server.has_rollback_conflicts()
+        assert actual_inspect(first['folder_name'])['revision'] == first['expected_revision']
+        assert not list(path.glob('.__upload_stage_*'))
+    elif failure == 'incomplete_rollback':
+        assert server.has_rollback_conflicts() and server.has_active_uploads()
+        assert list(path.glob('.__upload_stage_*'))
+        assert request(server)[0] == 200 and server.has_rollback_conflicts()
+        assert request(server, 'POST', '/api/upload_abort', {k: v for k, v in first.items() if k != 'op_id'})[0] == 409
+        assert request(server, 'POST', '/api/clear_conflict', {'scope': server.scope})[0] == 200
+        assert not server.has_rollback_conflicts() and not server.has_active_uploads()
+    else:
+        assert not server.has_active_uploads()
+        assert (path / '主图1x1/x.jpg').exists() and (path / '主图1x1/x_2.jpg').exists()
+        assert request(server, 'POST', '/api/upload', last)[0] == 409
+        assert not (path / '主图1x1/x_3.jpg').exists()
+
+
+def test_insert_missing_anchor_maps_to_409_and_cache_is_bounded(server):
+    data = upload_payload(server, batch_total=1, mode='insert', before_file='gone.jpg', op_id='anchor')
+    assert request(server, 'POST', '/api/upload', data)[0] == 409
+    for index in range(66):
+        server.perform('clear_conflict', {'op_id': str(index)})
+    assert len(server._idempotency) == 64
+    server.configure(server.workspace.root, server.space_path, 'same')
+    assert not server._idempotency

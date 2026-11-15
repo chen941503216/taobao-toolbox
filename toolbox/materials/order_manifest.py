@@ -12,6 +12,20 @@ from toolbox.gui.data_layout import atomic_json, checked_path
 ORDERED_MODULES = ("images_11", "images_34", "detail")
 
 
+class OrganizerRollbackError(RuntimeError):
+    def __init__(self, message, conflicts):
+        super().__init__(message)
+        self.conflicts = list(conflicts)
+
+
+def file_signature(path):
+    try:
+        stat = Path(path).lstat()
+    except FileNotFoundError:
+        return None
+    return stat.st_size, stat.st_mtime_ns, stat.st_ino
+
+
 def natural_key(path):
     parts = tuple((1, int(p)) if p.isdigit() else (0, p.casefold())
                   for p in re.split(r"([0-9]+)", path.name))
@@ -132,28 +146,52 @@ def renumber_ordered_files(folder):
     moves = []
     manifest = folder / ".order.json"
     original = manifest.read_bytes() if state["has_manifest"] else None
+    manifest_before_sig, manifest_after_sig = file_signature(manifest), None
     temporaries = [folder / (".__renumber_{}_{}{}".format(uuid.uuid4().hex, i, Path(n).suffix))
                    for i, n in enumerate(ordered)]
     try:
         for name, temporary in zip(ordered, temporaries):
             source = checked_path(folder, folder / name)
             source.rename(temporary)
-            moves.append((source, temporary))
+            moves.append((source, temporary, file_signature(temporary)))
         for temporary, name in zip(temporaries, targets):
             target = checked_path(folder, folder / name)
             if target.exists():
                 raise ValueError("重编号目标已存在，未覆盖：" + name)
             temporary.rename(target)
-            moves.append((temporary, target))
+            moves.append((temporary, target, file_signature(target)))
         if state["has_manifest"]:
             write_order_manifest(folder, targets, disabled)
-    except BaseException:
-        for source, target in reversed(moves):
-            target.rename(source)
-        # atomic_json 失败前不会改写旧文件；即使被故障注入在替换后抛错也恢复。
-        if original is not None and manifest.read_bytes() != original:
-            temporary = folder / (".__rollback_" + uuid.uuid4().hex)
-            temporary.write_bytes(original)
-            os.replace(str(temporary), str(manifest))
+            manifest_after_sig = file_signature(manifest)
+    except BaseException as exc:
+        conflicts = []
+        for source, target, signature in reversed(moves):
+            try:
+                checked_path(folder, target)
+                checked_path(folder, source)
+                if file_signature(target) != signature or file_signature(source) is not None:
+                    raise ValueError('移动文件身份改变或原位已被占用')
+                target.rename(source)
+            except (OSError, ValueError):
+                conflicts.append('{} -> {}'.format(target.name, source.name))
+        try:
+            checked_path(folder, manifest)
+            current = file_signature(manifest)
+            if current != manifest_before_sig:
+                if manifest_after_sig is None or current != manifest_after_sig:
+                    raise ValueError('清单身份改变或发布结果不明')
+                if original is None:
+                    manifest.unlink()
+                else:
+                    temporary = folder / ('.__rollback_' + uuid.uuid4().hex)
+                    try:
+                        temporary.write_bytes(original)
+                        os.replace(str(temporary), str(manifest))
+                    finally:
+                        temporary.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            conflicts.append(manifest.name)
+        if conflicts:
+            raise OrganizerRollbackError('{}；部分文件回滚冲突：{}'.format(exc, conflicts), conflicts) from exc
         raise
     return targets

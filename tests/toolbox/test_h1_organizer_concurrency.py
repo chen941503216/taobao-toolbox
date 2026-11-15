@@ -106,3 +106,51 @@ def test_perform_holds_same_reentrant_lock_as_configuration_and_writes(tmp_path,
     finally:
         release.set()
         server.close()
+
+
+
+@pytest.mark.asyncio
+async def test_organizer_write_runs_in_worker_thread_without_blocking_event_loop(tmp_path, monkeypatch):
+    import base64, io
+    from toolbox.core.lock import SingleInstanceLock
+    root = material_root(tmp_path / "materials", 1)
+    server = OrganizerServer(root, tmp_path / "space")
+    service = SimpleNamespace(
+        _closing=threading.Event(), is_closed=False, _cleanup_error=None, is_running=False,
+        _mode_changing=False, _diagnostic_jobs=0, _organizer_jobs=0, _organizer_write_jobs=0,
+        _review_jobs=set(), _organizer=server, _engine=SimpleNamespace(lock_path=tmp_path / "run.lock"),
+        _idle=lambda allow_organizer_writes=False: None,
+        _organizer_write_guard=lambda: None,
+    )
+    buf = io.BytesIO()
+    Image.new("RGB", (400, 400), "white").save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode()
+    rev = server.perform("item", {"folder_name": "1234567890000"}, True)["revision"]
+    orig_prepare = server.workspace.prepare_upload_files
+    worker_threads = []
+    def slow_prepare(*args, **kwargs):
+        worker_threads.append(threading.get_ident())
+        time.sleep(0.08)
+        return orig_prepare(*args, **kwargs)
+    monkeypatch.setattr(server.workspace, "prepare_upload_files", slow_prepare)
+    ticks, done = [], asyncio.Event()
+    async def heartbeat():
+        ticks.append(time.monotonic())
+        while not done.is_set():
+            await asyncio.sleep(0.015)
+            ticks.append(time.monotonic())
+    hb = asyncio.create_task(heartbeat())
+    await asyncio.sleep(0)
+    try:
+        await ToolboxService._dispatch(service, "organizer_request", {
+            "action": "upload", "readonly": False,
+            "data": {"scope": server.scope, "folder_name": "1234567890000", "module": "detail",
+                     "expected_revision": rev, "op_id": "w-1",
+                     "files": [{"filename": "new.png", "content_base64": b64}]},
+        })
+    finally:
+        done.set()
+        await hb
+        server.close()
+    assert worker_threads and all(t != threading.get_ident() for t in worker_threads)
+    assert max(r - l for l, r in zip(ticks, ticks[1:])) < 0.06

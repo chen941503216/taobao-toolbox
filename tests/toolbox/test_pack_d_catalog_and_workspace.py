@@ -318,3 +318,328 @@ def test_real_baseline_sources_used_for_main_image_but_detail_never_overrides(tm
     (base/'detail-1.json').write_text(json.dumps({'item_id':ITEM,'module':'detail','data':{'sources':['//img.example/detail.jpg']}}))
     assert sync_catalog_from_space(space)['entries'][0]['main_image_url']=='https://img.example/main.jpg'
     assert search_catalog([{'item_id':'1202611150000'}],'1202611150000')[0]['item_id']=='1202611150000'
+
+
+@pytest.mark.parametrize('kind', ['write', 'write_json', 'move', 'occupied_source', 'linked_target'])
+def test_transaction_rollback_preserves_external_changes_and_continues(tmp_path, kind):
+    from toolbox.materials.order_manifest import OrganizerRollbackError
+    ws, item = workspace(tmp_path, ITEM)
+    source = image(item / '主图1x1/old.jpg')
+    original = source.read_bytes()
+    target = item / '主图1x1/new.jpg'
+    with pytest.raises(OrganizerRollbackError) as error:
+        with ws._transaction(item) as tx:
+            backup = tx.backup(source)
+            assert '_主图1x1_' in backup.name
+            if kind == 'write_json':
+                tx.write_json(target, {'new': True})
+            elif kind in ('move', 'occupied_source', 'linked_target'):
+                other = image(item / 'loose.jpg')
+                tx.move(other, target)
+            else:
+                tx.write(target, b'organizer-bytes')
+            if kind == 'occupied_source':
+                other.write_bytes(b'external')
+            elif kind == 'linked_target':
+                os.link(target, item / 'external-hardlink.jpg')
+            else:
+                target.write_bytes(b'external')
+            raise ValueError('trigger rollback')
+    assert source.read_bytes() == original
+    assert target.exists()
+    assert any('new.jpg' in p or 'loose.jpg' in p for p in error.value.conflicts)
+
+
+def test_revision_precheck_metadata_webp_sku_and_transparent_chart(tmp_path):
+    from toolbox.materials.precheck import legacy_images
+    ws, item = workspace(tmp_path, ITEM)
+    for idx in range(100):
+        image(item / '详情图' / ('%03d.jpg' % idx))
+    view = ws.inspect_item(ITEM)
+    assert len(view['revision']) == 64 and view['revision'] == ws.inspect_item(ITEM)['revision']
+    detail = view['modules']['detail']
+    assert detail['status'] == 'invalid' and detail['accepted_files'] == []
+    assert detail['over_99_limit'] is True and '&v=' in detail['files'][0]['url']
+    exif = Image.Exif(); exif[274] = 6
+    path = item / '详情图/000.jpg'
+    Image.new('RGB', (1000, 400)).save(path, exif=exif)
+    info = ws.inspect_item(ITEM)['modules']['detail']['files'][0]
+    assert info['too_tall'] is legacy_images.detail_too_tall(path)
+    image(item / '黑色.webp', mode='RGBA', color=(255, 0, 0, 0))
+    routed = ws.route_loose_files(ITEM, [{'file': '黑色.webp', 'target_module': 'sku_images', 'color_name': '黑色'}])
+    assert routed['revision'] != view['revision'] and (item / 'SKU图/黑色.jpg').exists()
+    assert not (item / '黑色.webp').exists()
+    assert any('_root_' in p.name and p.name.endswith('黑色.webp') for p in (item / '.originals').iterdir())
+    image(item / 'transparent.png', mode='RGBA', color=(0, 0, 0, 0))
+    ws.extract_size_chart(ITEM, 'transparent.png')
+    with Image.open(item / '尺码表.png') as chart:
+        assert chart.mode == 'RGB' and chart.getpixel((0, 0)) == (255, 255, 255)
+
+
+def test_clear_module_preflight_rejects_unknown_files_and_backs_up_cleanly(tmp_path):
+    from toolbox.organizer.workspace import MaterialWorkspace
+    root = tmp_path / "materials"
+    item = root / "1234567890123"
+    m34 = item / "主图3x4"
+    m34.mkdir(parents=True)
+    Image.new("RGB", (600, 800), "white").save(m34 / "01.jpg", format="JPEG")
+    (m34 / "notes.txt").write_text("keep", encoding="utf-8")
+    ws = MaterialWorkspace(root)
+    with pytest.raises(ValueError, match="未知"):
+        ws.clear_module("1234567890123", "images_34")
+    assert (m34 / "01.jpg").is_file()
+    (m34 / "notes.txt").unlink()
+    res = ws.clear_module("1234567890123", "images_34")
+    assert res["modules"]["images_34"]["files"] == []
+    assert any("01.jpg" in p.name for p in (item / ".originals").iterdir())
+
+def test_replace_same_filename_preserves_slot_and_bumps_cache_version(tmp_path):
+    import base64, io
+    from toolbox.organizer.workspace import MaterialWorkspace
+    root = tmp_path / "materials"
+    item = root / "1234567890123"
+    m11 = item / "主图1x1"
+    m11.mkdir(parents=True)
+    for name, color in [("a.jpg", "red"), ("b.jpg", "blue")]:
+        Image.new("RGB", (800, 800), color).save(m11 / name, format="JPEG")
+    ws = MaterialWorkspace(root)
+    before_url = ws.inspect_item("1234567890123")["modules"]["images_11"]["files"][0]["url"]
+    buf = io.BytesIO()
+    Image.new("RGB", (800, 800), "green").save(buf, format="PNG")
+    res = ws.upload_files(
+        "1234567890123", "images_11",
+        [{"filename": "a.png", "content_base64": base64.b64encode(buf.getvalue()).decode()}],
+        mode="replace", target_file="a.jpg",
+    )
+    assert res["modules"]["images_11"]["ordered_files"] == ["a.jpg", "b.jpg"]
+    after_url = res["modules"]["images_11"]["files"][0]["url"]
+    assert after_url != before_url
+    assert any("a.jpg" in p.name for p in (item / ".originals").iterdir())
+
+def test_upload_sanitizes_windows_reserved_and_casefold_collisions(tmp_path):
+    import base64, io
+    from toolbox.organizer.workspace import MaterialWorkspace
+    root = tmp_path / "materials"
+    (root / "1234567890123" / "详情图").mkdir(parents=True)
+    Image.new("RGB", (400, 400), "white").save(root / "1234567890123/详情图/a.jpg", format="JPEG")
+    ws = MaterialWorkspace(root)
+    buf = io.BytesIO()
+    Image.new("RGB", (400, 400), "black").save(buf, format="WEBP")
+    b64 = base64.b64encode(buf.getvalue()).decode()
+    res = ws.upload_files(
+        "1234567890123", "detail",
+        [{"filename": r"C:\fakepath\CON.webp", "content_base64": b64},
+         {"filename": "..A..webp", "content_base64": b64}],
+        mode="append",
+    )
+    assert res["modules"]["detail"]["ordered_files"] == ["a.jpg", "_CON.jpg", "A_2.jpg"]
+
+def test_upload_rejects_bomb_header_truncated_jpeg_and_animated_webp_without_mutating(tmp_path):
+    import base64, io, struct
+    from toolbox.organizer.workspace import MaterialWorkspace
+    root = tmp_path / "materials"
+    m11 = root / "1234567890123" / "主图1x1"
+    m11.mkdir(parents=True)
+    Image.new("RGB", (800, 800), "white").save(m11 / "keep.jpg", format="JPEG")
+    ws = MaterialWorkspace(root)
+    # 1) 截断 JPEG
+    buf = io.BytesIO()
+    Image.new("RGB", (800, 800), "red").save(buf, format="JPEG")
+    truncated = buf.getvalue()[:-120]
+    with pytest.raises(ValueError):
+        ws.upload_files("1234567890123", "images_11",
+                        [{"filename": "bad.jpg", "content_base64": base64.b64encode(truncated).decode()}],
+                        mode="replace", target_file="keep.jpg")
+    # 2) 动图 WebP
+    anim = io.BytesIO()
+    f1, f2 = Image.new("RGB", (64, 64), "red"), Image.new("RGB", (64, 64), "blue")
+    f1.save(anim, format="WEBP", save_all=True, append_images=[f2])
+    with pytest.raises(ValueError, match="动图|多帧"):
+        ws.upload_files("1234567890123", "images_11",
+                        [{"filename": "anim.webp", "content_base64": base64.b64encode(anim.getvalue()).decode()}])
+    # 3) 伪造 9000x8000 (72MP > 64MP) PNG IHDR 文件头，在 load() 解码前即被拦截
+    png_buf = io.BytesIO()
+    Image.new("RGB", (16, 16), "white").save(png_buf, format="PNG")
+    raw_png = bytearray(png_buf.getvalue())
+    raw_png[16:24] = struct.pack(">II", 9000, 8000)
+    import zlib
+    raw_png[29:33] = struct.pack(">I", zlib.crc32(bytes(raw_png[12:29])) & 0xFFFFFFFF)
+    with pytest.raises(ValueError, match="像素|尺寸"):
+        ws.upload_files("1234567890123", "images_11",
+                        [{"filename": "bomb.png", "content_base64": base64.b64encode(bytes(raw_png)).decode()}])
+    assert [p.name for p in m11.iterdir()] == ["keep.jpg"]
+    assert not (root / "1234567890123" / ".originals").exists()
+
+def test_managed_stage_never_deletes_unmanaged_dot_directory(tmp_path):
+    import base64, io
+    from toolbox.organizer.workspace import MaterialWorkspace
+    root = tmp_path / "materials"
+    item = root / "1234567890123"
+    unmanaged = item / ".__upload_stage_user_custom_dir"
+    unmanaged.mkdir(parents=True)
+    (unmanaged / "precious.txt").write_text("do-not-touch", encoding="utf-8")
+    ws = MaterialWorkspace(root)
+    assert (unmanaged / "precious.txt").is_file()
+    buf = io.BytesIO()
+    Image.new("RGB", (400, 400), "white").save(buf, format="JPEG")
+    b64 = base64.b64encode(buf.getvalue()).decode()
+    ws.create_upload_stage("1234567890123", "batch_valid_01", {"module": "detail", "mode": "append", "batch_total": 2})
+    ws.append_upload_stage("1234567890123", "batch_valid_01", 0, "sha-0", [{"filename": "1.jpg", "content_base64": b64}], "detail")
+    assert not (item / "详情图").exists()
+    ws.cleanup_upload_stage("1234567890123", "batch_valid_01")
+    assert not (item / ".__upload_stage_batch_valid_01").exists()
+    assert (unmanaged / "precious.txt").is_file()
+
+
+def upload_image(name='new.png', *, kind='PNG', color='green'):
+    import base64
+    import io
+    output = io.BytesIO()
+    Image.new('RGB', (40, 40), color).save(output, format=kind)
+    return {'filename': name, 'content_base64': base64.b64encode(output.getvalue()).decode()}
+
+
+def test_upload_order_insert_disabled_sku_chart_and_optional_revision(tmp_path):
+    from toolbox.organizer.server import OrganizerConflict
+    from toolbox.organizer.workspace import UploadAnchorConflict
+    ws, item = workspace(tmp_path, ITEM)
+    image(item / '详情图/b.jpg'); image(item / '详情图/disabled.jpg')
+    write_order_manifest(item / '详情图', ['b.jpg'], ['disabled.jpg'])
+    rev = ws.inspect_item(ITEM)['revision']
+    with pytest.raises(UploadAnchorConflict):
+        ws.upload_files(ITEM, 'detail', [upload_image()], mode='insert', before_file='missing.jpg')
+    assert not (item / '.originals').exists()
+    result = ws.upload_files(ITEM, 'detail', [upload_image('x.png'), upload_image('y.png')],
+                             mode='insert', before_file='b.jpg', expected_revision=rev)
+    assert result['modules']['detail']['ordered_files'] == ['x.jpg', 'y.jpg', 'b.jpg']
+    assert result['modules']['detail']['disabled_files'] == ['disabled.jpg']
+    with pytest.raises(OrganizerConflict):
+        ws.clear_module(ITEM, 'detail', expected_revision=rev)
+    image(item / 'SKU图/黑色.png'); image(item / 'SKU图/黑色.jpeg')
+    ws.upload_files(ITEM, 'sku_images', [upload_image()], color_name='黑色')
+    assert [p.name for p in (item / 'SKU图').iterdir()] == ['黑色.jpg']
+    image(item / '尺码表.jpg'); (item / '尺码表.json').write_text('{}')
+    ws.upload_files(ITEM, 'size_chart', [upload_image()])
+    assert not (item / '尺码表.jpg').exists() and not (item / '尺码表.json').exists()
+    assert (item / '尺码表.png').exists()
+    with pytest.raises(ValueError):
+        ws.upload_files(ITEM, 'video', [upload_image()])
+
+
+@pytest.mark.parametrize('batch_id', ['../escape', 'short', 'x' * 65, '', '中文批次编号'])
+def test_upload_stage_invalid_ids_are_rejected(tmp_path, batch_id):
+    ws, item = workspace(tmp_path, ITEM)
+    with pytest.raises(ValueError):
+        ws.create_upload_stage(ITEM, batch_id, {'module': 'detail', 'batch_total': 2})
+    assert list(item.iterdir()) == []
+
+
+def test_staging_unique_indices_atomic_commit_and_owned_cleanup(tmp_path):
+    import time
+    ws, item = workspace(tmp_path, ITEM)
+    stage = ws.create_upload_stage(ITEM, 'stage_test_01', {'module': 'detail', 'mode': 'append', 'batch_total': 2})
+    with pytest.raises(FileExistsError):
+        ws.create_upload_stage(ITEM, 'stage_test_01', {'module': 'detail', 'batch_total': 2})
+    rev = ws.inspect_item(ITEM)['revision']
+    first = ws.append_upload_stage(ITEM, 'stage_test_01', 1, 'sha-1', [upload_image('b.png')], 'detail')
+    assert ws.append_upload_stage(ITEM, 'stage_test_01', 1, 'sha-1', [], 'detail') == first
+    with pytest.raises(ValueError):
+        ws.append_upload_stage(ITEM, 'stage_test_01', 1, 'different', [], 'detail')
+    for index in (-1, 2, True):
+        with pytest.raises(ValueError):
+            ws.append_upload_stage(ITEM, 'stage_test_01', index, 'bad', [], 'detail')
+    assert ws.inspect_item(ITEM)['revision'] == rev and not (item / '详情图').exists()
+    ws.append_upload_stage(ITEM, 'stage_test_01', 0, 'sha-0', [upload_image('a.png')], 'detail')
+    result = ws.commit_upload_stage(ITEM, 'stage_test_01')
+    assert result['modules']['detail']['ordered_files'] == ['a.jpg', 'b.jpg'] and not stage.exists()
+    owned = ws.create_upload_stage(ITEM, 'stage_old_01', {'module': 'detail', 'batch_total': 2})
+    ws.append_upload_stage(ITEM, 'stage_old_01', 0, 'sha', [upload_image()], 'detail')
+    os.utime(owned / 'manifest.json', (time.time() - 400,) * 2)
+    unmanaged = item / '.__upload_stage_not_owned_01'; unmanaged.mkdir()
+    (unmanaged / 'manifest.json').write_text('{"owner":"someone-else"}')
+    os.utime(unmanaged / 'manifest.json', (time.time() - 400,) * 2)
+    MaterialWorkspace(ws.root)
+    assert not owned.exists() and unmanaged.is_dir()
+
+
+def test_stage_cleanup_preserves_unmanaged_files_and_external_edits(tmp_path):
+    ws, item = workspace(tmp_path, ITEM)
+    stage = ws.create_upload_stage(ITEM, 'stage_safe_01', {'module': 'detail', 'batch_total': 2})
+    record = ws.append_upload_stage(ITEM, 'stage_safe_01', 0, 'sha', [upload_image()], 'detail')
+    (stage / 'precious.txt').write_text('keep')
+    with pytest.raises(ValueError):
+        ws.cleanup_upload_stage(ITEM, 'stage_safe_01')
+    assert (stage / 'precious.txt').read_text() == 'keep'
+    (stage / 'precious.txt').unlink()
+    target = stage / record['files'][0]['name']; target.write_bytes(b'external')
+    with pytest.raises(ValueError):
+        ws.cleanup_upload_stage(ITEM, 'stage_safe_01')
+    assert target.read_bytes() == b'external' and (stage / 'manifest.json').exists()
+
+
+def test_transaction_repeated_writes_restore_previous_generation(tmp_path):
+    ws, item = workspace(tmp_path, ITEM)
+    target = item / 'test.json'; target.write_bytes(b'original')
+    with pytest.raises(ValueError, match='trigger'):
+        with ws._transaction(item) as tx:
+            tx.write_json(target, {'first': True})
+            tx.write_json(target, {'second': True})
+            raise ValueError('trigger')
+    assert target.read_bytes() == b'original'
+
+
+def test_explicit_order_can_repair_corrupt_manifest_without_accepting_subdirectories(tmp_path):
+    ws, item = workspace(tmp_path, ITEM)
+    source = image(item / '详情图/a.jpg')
+    manifest = source.parent / '.order.json'; manifest.write_text('{broken')
+    result = ws.save_order(ITEM, 'detail', ['a.jpg'])
+    assert result['modules']['detail']['status'] == 'ready'
+    (source.parent / 'unexpected').mkdir()
+    with pytest.raises(ValueError):
+        ws.save_order(ITEM, 'detail', ['a.jpg', 'unexpected'])
+
+
+@pytest.mark.parametrize('error_type', [OSError, ValueError])
+def test_transaction_rollback_attempts_remaining_actions_after_restore_error(tmp_path, monkeypatch, error_type):
+    from toolbox.materials.order_manifest import OrganizerRollbackError
+    ws, item = workspace(tmp_path, ITEM)
+    a, b = image(item / 'a.jpg'), image(item / 'b.jpg')
+    moved_a, moved_b = item / 'moved-a.jpg', item / 'moved-b.jpg'
+    rename = Path.rename
+    def failing(path, target):
+        if path == moved_b:
+            raise error_type('restore failure')
+        return rename(path, target)
+    with pytest.raises(OrganizerRollbackError):
+        with ws._transaction(item) as tx:
+            tx.move(a, moved_a); tx.move(b, moved_b)
+            monkeypatch.setattr(Path, 'rename', failing)
+            raise RuntimeError('trigger rollback')
+    assert a.is_file() and not moved_a.exists() and moved_b.is_file()
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_manifest_write_rollback_protects_new_external_generation(tmp_path, existing):
+    from toolbox.materials.order_manifest import OrganizerRollbackError
+    ws, item = workspace(tmp_path, ITEM)
+    path = item / 'manifest.json'
+    if existing:
+        path.write_bytes(b'original')
+    with pytest.raises(OrganizerRollbackError):
+        with ws._transaction(item) as tx:
+            tx.write_json(path, {'organizer': True})
+            path.write_bytes(b'external-must-survive')
+            raise OSError('trigger rollback')
+    assert path.read_bytes() == b'external-must-survive'
+
+
+def test_only_detail_info_uses_authoritative_tall_rule_even_after_loose_inspection(tmp_path, monkeypatch):
+    from toolbox.materials.precheck import legacy_images
+    ws, item = workspace(tmp_path, ITEM)
+    source = image(item / '详情图/tall.jpg', (40, 100))
+    calls = []
+    monkeypatch.setattr(legacy_images, 'detail_too_tall', lambda path: calls.append(path) or True)
+    assert ws._info(item, source)['too_tall'] is False
+    assert calls == []
+    assert ws._info(item, source, 'detail')['too_tall'] is True
+    assert calls == [source]

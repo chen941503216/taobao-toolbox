@@ -1,14 +1,20 @@
 """受控素材目录的离线整理操作；写操作有原件备份和逆序回滚。"""
 import io
+import base64
+import binascii
+import hashlib
 import json
 import os
 import re
 import struct
 import tempfile
+import threading
+import time
 import unicodedata
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from urllib.parse import quote
 
@@ -17,9 +23,9 @@ from PIL import Image, ImageOps
 from toolbox.core.validation import validate_item_id
 from toolbox.gui.data_layout import checked_path, atomic_json
 from toolbox.materials.order_manifest import (ORDERED_MODULES, inspect_module_order, natural_key,
-    renumber_ordered_files, system_file, validate_filename, write_order_manifest, _schema)
-from toolbox.materials.precheck import (MaterialPrechecker, MaterialSettings, _FOLDERS, _RATIOS)
-from toolbox.materials.naming import content_fingerprint
+    renumber_ordered_files, system_file, validate_filename, _schema, _disk,
+    OrganizerRollbackError, file_signature)
+from toolbox.materials.precheck import (MaterialPrechecker, MaterialSettings, _FOLDERS, _RATIOS, legacy_images)
 from toolbox.models import MODULE_ORDER, Task, ScanResult
 from .catalog import search_catalog
 
@@ -29,6 +35,23 @@ LONG_NAMES = ('长图.jpg', '长图.png', '长图.jpeg', '竖图.jpg')
 CHART_NAMES = ('尺码表.png', '尺码表.jpg')
 KEYWORDS = ('尺码', '尺寸', '号型', '身高', '体重', '胸围', '腰围', '臀围', '肩宽',
             '衣长', '袖长', '裙长', '裤长', '摆围', '均码')
+CLEARABLE_MODULES = ('images_34', 'images_11', 'detail', 'sku_images', 'long_image', 'size_chart')
+STAGE_OWNER = 'taobao-toolbox-organizer'
+
+
+class UploadAnchorConflict(RuntimeError):
+    pass
+
+
+def _revision_guard(method):
+    @wraps(method)
+    def guarded(self, folder_name, *args, expected_revision=None, **kwargs):
+        with self._lock:
+            if expected_revision is not None and self.inspect_item(folder_name)['revision'] != expected_revision:
+                from .server import OrganizerConflict
+                raise OrganizerConflict('素材版本已改变，请刷新后操作')
+            return method(self, folder_name, *args, **kwargs)
+    return guarded
 
 
 def _header_orientation(image, path):
@@ -73,6 +96,10 @@ def _blob(path, content):
 class _Transaction:
     def __init__(self, workspace, item):
         self.ws, self.item, self.undo = workspace, item, []
+        self._restored_signatures = {}
+
+    def _matches(self, path, signature):
+        return file_signature(path) == self._restored_signatures.get((str(path), signature), signature)
 
     def move(self, source, target):
         self.ws._path(source)
@@ -80,30 +107,54 @@ class _Transaction:
         if target.exists():
             raise ValueError('目标已存在，未覆盖：' + target.name)
         source.rename(target)
-        self.undo.append(lambda: target.rename(source))
-
-    def snapshot(self, path):
-        self.ws._path(path)
-        content = path.read_bytes() if path.exists() else None
+        signature = file_signature(target)
         def restore():
-            if content is None:
-                path.unlink(missing_ok=True)
-            else:
-                _blob(path, content)
-        self.undo.append(restore)
+            self.ws._path(source)
+            self.ws._path(target)
+            if not self._matches(target, signature) or file_signature(source) is not None:
+                raise ValueError('移动文件身份改变或原位被占用')
+            target.rename(source)
+            self._restored_signatures[(str(source), signature)] = file_signature(source)
+        self.undo.append((str(target), restore))
 
     def write(self, path, content):
-        self.snapshot(path)
+        self.ws._path(path)
+        before = file_signature(path)
+        original = path.read_bytes() if before is not None else None
+        after = None
+        def restore():
+            self.ws._path(path)
+            current = file_signature(path)
+            if after is None and current == before:
+                return  # 发布前失败，没有本次写入需要撤销。
+            if after is None or not self._matches(path, after):
+                raise ValueError('写入文件身份改变或发布结果不明')
+            if original is None:
+                path.unlink()
+            else:
+                _blob(path, original)
+            self._restored_signatures[(str(path), before)] = file_signature(path)
+        self.undo.append((str(path), restore))
         _blob(path, content)
+        after = file_signature(path)
+
+    def write_json(self, path, data):
+        self.write(path, (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
 
     def backup(self, path):
         target = self.ws._backup_target(self.item, path)
         self.move(path, target)
         return target
 
-    def rollback(self):
-        for undo in reversed(self.undo):
-            undo()
+    def rollback(self, cause=None):
+        conflicts = []
+        for path, undo in reversed(self.undo):
+            try:
+                undo()
+            except (OSError, ValueError) as exc:
+                conflicts.append('{}: {}'.format(path, exc))
+        if conflicts:
+            raise OrganizerRollbackError('{}；部分文件回滚冲突：{}'.format(cause or '', conflicts), conflicts) from cause
 
 
 class MaterialWorkspace:
@@ -117,6 +168,9 @@ class MaterialWorkspace:
         self.settings = MaterialSettings(**settings) if isinstance(settings, dict) else settings or MaterialSettings()
         self.prechecker = MaterialPrechecker(self.settings)
         self._image_info_cache = {}
+        self._lock = threading.RLock()
+        self.mutation_serial = 0
+        self._cleanup_expired_stages()
 
     def _path(self, path, directory=False, recursive=False):
         path = Path(path)
@@ -145,13 +199,16 @@ class MaterialWorkspace:
         return result
 
     @contextmanager
-    def _transaction(self, item):
+    def _transaction(self, item, *, material=True):
         tx = _Transaction(self, item)
         try:
             yield tx
-        except BaseException:
-            tx.rollback()
+        except BaseException as exc:
+            tx.rollback(exc)
             raise
+        else:
+            if tx.undo and material:
+                self.mutation_serial += 1
 
     def _backup_target(self, item, path):
         self._path(path)
@@ -159,7 +216,8 @@ class MaterialWorkspace:
         originals = self._path(item / '.originals', directory=True)
         originals.mkdir(exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%f')
-        target = originals / '{}_{}_{}'.format(stamp, uuid.uuid4().hex[:8], path.name)
+        parent_tag = 'root' if path.parent == item else re.sub(r'[^\w-]', '_', path.parent.name)
+        target = originals / '{}_{}_{}_{}'.format(stamp, parent_tag, uuid.uuid4().hex[:8], path.name)
         return self._path(target)
 
     def backup_to_originals(self, item_dir, file_path):
@@ -202,10 +260,10 @@ class MaterialWorkspace:
         stat = path.stat()
         relative = path.relative_to(item).as_posix()
         result = {'name': path.name, 'relpath': relative, 'bytes': stat.st_size,
-                  'url': '/image?path=' + quote(path.relative_to(self.root).as_posix(), safe=''),
+                  'url': '/image?path=' + quote(path.relative_to(self.root).as_posix(), safe='') + '&v={}_{}'.format(stat.st_mtime_ns, stat.st_size),
                   'width': None, 'height': None, 'format': '', 'ratio_ok': False, 'too_tall': False}
         try:
-            key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ino)
+            key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ino, module == 'detail')
             info = self._image_info_cache.get(key)
             if info is None:
                 with Image.open(path) as image:
@@ -216,14 +274,14 @@ class MaterialWorkspace:
                             width, height = height, width
                     except Exception:
                         pass  # 损坏/不支持的 EXIF 只回退到文件头尺寸。
-                info = (width, height, kind)
+                info = (width, height, kind, legacy_images.detail_too_tall(path) if module == 'detail' else False)
                 after = path.stat()
-                if (after.st_size, after.st_mtime_ns, after.st_ino) == key[1:]:
+                if (after.st_size, after.st_mtime_ns, after.st_ino) == key[1:4]:
                     if len(self._image_info_cache) >= 4096:
                         self._image_info_cache.pop(next(iter(self._image_info_cache)))
                     self._image_info_cache[key] = info
-            width, height, kind = info
-            result.update(width=width, height=height, format=kind, too_tall=height / width > 2,
+            width, height, kind, too_tall = info
+            result.update(width=width, height=height, format=kind, too_tall=too_tall if module == 'detail' else False,
                           recommended_module=self._recommend(width, height),
                           ratio_ok=module not in _RATIOS or abs(width / height - _RATIOS[module]) / _RATIOS[module] <= self.settings.ratio_tolerance)
         except (OSError, ValueError, Image.DecompressionBombError) as exc:
@@ -265,6 +323,10 @@ class MaterialWorkspace:
                     value['files'] = [{'name': p.name, 'bytes': p.stat().st_size} for p in check.files]
             except (OSError, ValueError) as exc:
                 value.update(status='invalid', reasons=[str(exc)])
+            value['accepted_files'] = [p.name for p in check.files] if value['status'] == 'ready' else []
+            by_name = {v['name']: v for v in value['files']}
+            value['over_99_limit'] = (len([n for n in value['ordered_files'] if not by_name.get(n, {}).get('too_tall')]) > 99
+                                      if module in ORDERED_MODULES else len(value['files']) > 99 if module == 'sku_images' else False)
             modules[module] = value
         loose = [self._info(item, p) for p in sorted(item.iterdir(), key=natural_key)
                  if p.is_file() and not system_file(p) and p.suffix.lower() in IMAGE_EXTENSIONS
@@ -273,7 +335,25 @@ class MaterialWorkspace:
         return {'folder_name': item.name, 'bound': bool(item_id), 'item_id': item_id, 'note': note,
                 'catalog_match': match, 'candidates': search_catalog(catalog_entries, note, limit=3),
                 'modules': modules, 'loose_files': loose, 'loose_count': len(loose), 'png_count': len(pngs),
-                'untracked_count': sum(len(v['untracked_files']) for v in modules.values())}
+                'untracked_count': sum(len(v['untracked_files']) for v in modules.values()),
+                'revision': self._revision(item)}
+
+    def _revision(self, item):
+        records = []
+        folders = {n for names in _FOLDERS.values() for n in names}
+        for path in sorted(item.rglob('*')):
+            relative = path.relative_to(item)
+            if any(system_file(Path(p)) for p in relative.parts[:-1]):
+                continue
+            if len(relative.parts) > 2 or len(relative.parts) == 2 and relative.parts[0] not in folders:
+                continue
+            if system_file(path) and path.name != '.order.json':
+                continue
+            if path.is_file():
+                self._path(path)
+                records.append((relative.as_posix(), file_signature(path),
+                                path.read_bytes().hex() if path.name in ('.order.json', '尺码表.json') else None))
+        return hashlib.sha256(json.dumps([item.name, records], ensure_ascii=False).encode('utf-8')).hexdigest()
 
     def list_items(self, catalog_entries=()):
         items = []
@@ -306,7 +386,8 @@ class MaterialWorkspace:
                 scan.tasks.extend(tasks)
         return scan
 
-    def bind_item_id(self, folder_name, item_id, note=None):
+    @_revision_guard
+    def bind_item_id(self, folder_name, item_id, note=None, *, expected_revision=None):
         item = self._item(folder_name)
         validate_item_id(item_id, self.settings.min_item_id_digits)
         old_id, old_note = self._binding(item)
@@ -323,6 +404,7 @@ class MaterialWorkspace:
             if target.exists():
                 raise ValueError('绑定目标目录已存在')
             item.rename(target)
+            self.mutation_serial += 1
         return self.inspect_item(target.name)
 
     def _images(self, item):
@@ -337,19 +419,23 @@ class MaterialWorkspace:
         return sorted(result, key=lambda p: str(p))
 
     @staticmethod
+    def _composite_rgb(image):
+        if image.mode in ('RGBA', 'LA') or 'transparency' in image.info:
+            with image.convert('RGBA') as rgba:
+                rgb = Image.new('RGB', image.size, (255, 255, 255))
+                with rgba.getchannel('A') as alpha:
+                    rgb.paste(rgba, mask=alpha)
+                return rgb
+        return image.convert('RGB')
+
+    @staticmethod
     def _jpeg(path):
         with Image.open(path) as source:
             source.load()
-            image = ImageOps.exif_transpose(source)
-            if image.mode in ('RGBA', 'LA') or 'transparency' in image.info:
-                rgba = image.convert('RGBA')
-                rgb = Image.new('RGB', image.size, (255, 255, 255))
-                rgb.paste(rgba, mask=rgba.getchannel('A'))
-            else:
-                rgb = image.convert('RGB')
-            output = io.BytesIO()
-            rgb.save(output, format='JPEG', quality=95, subsampling=0)
-            return output.getvalue()
+            with ImageOps.exif_transpose(source) as image, MaterialWorkspace._composite_rgb(image) as rgb:
+                output = io.BytesIO()
+                rgb.save(output, format='JPEG', quality=95, subsampling=0)
+                return output.getvalue()
 
     @staticmethod
     def _unique(path, used):
@@ -368,14 +454,14 @@ class MaterialWorkspace:
         state = json.loads(path.read_text(encoding='utf-8'))
         ordered, disabled = _schema(state)
         mapping = replacements or {}
-        tx.snapshot(path)
         data = {'schema_version': 1, 'ordered_files': [mapping.get(n, n) for n in ordered] + list(append),
                 'disabled_files': [mapping.get(n, n) for n in disabled]}
         _schema(data)
         # 保留原有 untracked 告警；转换与归档不能擅自确认用户尚未选择的新图。
-        atomic_json(path, data)
+        tx.write_json(path, data)
 
-    def convert_pngs(self, folder_name, files=None):
+    @_revision_guard
+    def convert_pngs(self, folder_name, files=None, *, expected_revision=None):
         item = self._item(folder_name)
         sources = [self._source(item, n) for n in files] if files is not None else [p for p in self._images(item) if p.suffix.lower() == '.png' and p.name != '尺码表.png']
         if len(set(sources)) != len(sources) or any(p.suffix.lower() != '.png' for p in sources):
@@ -398,14 +484,18 @@ class MaterialWorkspace:
                 self._rewrite_order(tx, folder, mapping)
         return self.inspect_item(item.name)
 
-    def route_loose_files(self, folder_name, assignments=None):
+    @_revision_guard
+    def route_loose_files(self, folder_name, assignments=None, *, expected_revision=None):
         item = self._item(folder_name)
-        if assignments is None:
+        automatic = assignments is None
+        if automatic:
             assignments = [{'file': v['name'], 'target_module': v['recommended_module']}
                            for v in self.inspect_item(folder_name)['loose_files'] if 'recommended_module' in v]
         plans, seen, appends = [], set(), {}
         loose = {v['name'] for v in self.inspect_item(folder_name)['loose_files']}
         for assignment in assignments:
+            if assignment.get('skip'):
+                continue
             name, module = assignment['file'], assignment['target_module']
             if name not in loose or name in seen:
                 raise ValueError('只能归档不重复的款根散落图')
@@ -413,46 +503,73 @@ class MaterialWorkspace:
             source = self._source(item, name)
             with Image.open(source) as image:
                 image.load()
-                if image.format not in ('JPEG', 'PNG'):
-                    raise ValueError('归档只支持真实 JPG/PNG，请先转换不支持的图片格式')
+                kind, orientation = image.format, image.getexif().get(274)
+                if kind not in (('JPEG', 'PNG') if automatic else ('JPEG', 'PNG', 'WEBP')):
+                    raise ValueError('归档只支持真实 JPG/PNG/WebP')
+            content = None
+            extension = '.jpg' if kind == 'WEBP' or module == 'sku_images' else source.suffix.lower()
             if module == 'long_image':
                 if any((item / n).exists() for n in LONG_NAMES):
                     raise ValueError('已有长图，请人工确认，未覆盖')
-                target = item / ('长图' + source.suffix.lower())
+                target = item / ('长图' + extension)
             elif module in ORDERED_MODULES:
                 folder = self._module_folder(item, module)
-                target_name = assignment.get('target_name') or source.name
+                target_name = assignment.get('target_name') or source.with_suffix(extension).name
                 validate_filename(target_name)
-                if Path(target_name).suffix.lower() != source.suffix.lower():
+                if Path(target_name).suffix.lower() != extension:
                     raise ValueError('归档不能通过修改扩展名转换图片格式，请先转换 PNG')
                 target = folder / target_name
                 appends.setdefault(folder, []).append(target_name)
+            elif module == 'sku_images':
+                color = self._color_name(assignment.get('color_name') or source.stem)
+                folder = self._module_folder(item, module)
+                if folder.exists() and any(p.stem.casefold() == color.casefold() for p in folder.iterdir() if not system_file(p)):
+                    raise ValueError('SKU 颜色目标已存在，未覆盖')
+                target = folder / (color + '.jpg')
             else:
                 raise ValueError('不支持的归档模块')
+            if kind == 'WEBP' or module == 'sku_images':
+                content = source.read_bytes() if kind == 'JPEG' and orientation in (None, 1) else self._jpeg(source)
             self._path(target)
-            if target.exists() or any(str(t).casefold() == str(target).casefold() for _, t in plans):
+            if (target.parent.exists() and any(p.name.casefold() == target.name.casefold() for p in target.parent.iterdir())
+                    or any(str(t).casefold() == str(target).casefold() for _, t, _ in plans)):
                 raise ValueError('归档目标已存在或重复，未覆盖')
-            plans.append((source, target))
+            plans.append((source, target, content))
         with self._transaction(item) as tx:
-            for source, target in plans:
+            for source, target, content in plans:
                 self._path(target.parent, directory=True).mkdir(exist_ok=True)
-                tx.move(source, target)
+                if content is None:
+                    tx.move(source, target)
+                else:
+                    tx.backup(source)
+                    tx.write(target, content)
             for folder, names in appends.items():
                 self._rewrite_order(tx, folder, append=names)
         return self.inspect_item(item.name)
 
-    def save_order(self, folder_name, module, ordered_files, disabled_files=()):
+    @_revision_guard
+    def save_order(self, folder_name, module, ordered_files, disabled_files=(), *, expected_revision=None):
         item = self._item(folder_name)
         if module not in ORDERED_MODULES:
             raise ValueError('该模块不支持排序')
-        write_order_manifest(self._module_folder(item, module), ordered_files, disabled_files)
+        folder = self._module_folder(item, module)
+        ordered, disabled = _schema({'schema_version': 1, 'ordered_files': ordered_files,
+                                    'disabled_files': list(disabled_files)})
+        # 显式排序可修复损坏清单，但仍须完整登记合法的磁盘文件。
+        disk = {p.name for p in _disk(folder)}
+        if disk != set(ordered + disabled):
+            raise ValueError('顺序必须完整包含合法目录文件')
+        with self._transaction(item) as tx:
+            tx.write_json(folder / '.order.json', {'schema_version': 1, 'ordered_files': ordered, 'disabled_files': disabled})
         return self.inspect_item(item.name)
 
-    def renumber_files(self, folder_name, module):
+    @_revision_guard
+    def renumber_files(self, folder_name, module, *, expected_revision=None):
         item = self._item(folder_name)
         if module not in ORDERED_MODULES:
             raise ValueError('该模块不支持排序')
         renumber_ordered_files(self._module_folder(item, module))
+        self.mutation_serial += 1
         return self.inspect_item(item.name)
 
     @staticmethod
@@ -465,7 +582,8 @@ class MaterialWorkspace:
             raise ValueError('颜色名包含非法字符或 Windows 保留文件名')
         return name
 
-    def apply_sku_mapping(self, folder_name, mappings):
+    @_revision_guard
+    def apply_sku_mapping(self, folder_name, mappings, *, expected_revision=None):
         item = self._item(folder_name)
         folder = self._module_folder(item, 'sku_images')
         plans, seen, sources = [], set(), set()
@@ -537,16 +655,22 @@ class MaterialWorkspace:
                 candidates.append(dict(info, score=-1, error=str(exc), hit_words=[]))
         return sorted(candidates, key=lambda c: c['score'], reverse=True)
 
-    def extract_size_chart(self, folder_name, source_relpath, *, crop_box=None):
+    @_revision_guard
+    def extract_size_chart(self, folder_name, source_relpath, *, crop_box=None, expected_revision=None):
         item = self._item(folder_name)
         source = self._source(item, source_relpath)
-        from sizechart.image_crop import corrected_image, validate_processing
-        image = corrected_image(source)
+        from sizechart.image_crop import validate_processing
+        with Image.open(source) as original:
+            original.load()
+            with ImageOps.exif_transpose(original) as corrected:
+                image = self._composite_rgb(corrected)
         if crop_box is not None:
             box = validate_processing({'version': 1, 'crop_box': crop_box, 'weight_jin_to_kg': False}, image.size)['crop_box']
             image = image.crop(box)
         output = io.BytesIO()
-        image.save(output, format='PNG')
+        with self._composite_rgb(image) as rgb:
+            rgb.save(output, format='PNG')
+        image.close()
         with self._transaction(item) as tx:
             for name in CHART_NAMES + ('尺码表.json',):
                 path = self._path(item / name)
@@ -554,3 +678,270 @@ class MaterialWorkspace:
                     tx.backup(path)
             tx.write(item / '尺码表.png', output.getvalue())
         return self.inspect_item(item.name)
+
+    @_revision_guard
+    def clear_module(self, folder_name, module, *, expected_revision=None):
+        item = self._item(folder_name)
+        if module not in CLEARABLE_MODULES:
+            raise ValueError('该模块不允许清空')
+        if module in _FOLDERS:
+            folder = self._module_folder(item, module)
+            paths = list(folder.iterdir()) if folder.exists() else []
+            managed = []
+            for path in paths:
+                # 链接即便具有系统文件名也不能被忽略。
+                self._path(path, directory=path.is_dir() and not path.is_symlink())
+                if system_file(path) and path.name != '.order.json':
+                    continue
+                if not path.is_file() or path.name != '.order.json' and path.suffix.lower() not in IMAGE_EXTENSIONS:
+                    raise ValueError('模块含未知文件或子目录：' + path.name)
+                managed.append(path)
+        else:
+            names = LONG_NAMES if module == 'long_image' else CHART_NAMES + ('尺码表.json',)
+            managed = [self._path(item / name) for name in names if file_signature(item / name) is not None]
+        with self._transaction(item) as tx:
+            for path in managed:
+                tx.backup(path)
+        return self.inspect_item(item.name)
+
+    @staticmethod
+    def sanitize_upload_stem(filename):
+        if not isinstance(filename, str):
+            raise ValueError('图片文件名必须是文字')
+        stem = Path(filename.replace('\\', '/').rsplit('/', 1)[-1]).stem
+        stem = ''.join('_' if c in '<>:"/\\|?*' or unicodedata.category(c) == 'Cc' else c for c in stem)
+        stem = re.sub(r'\.{2,}', '_', stem.strip(' .'))[:80].rstrip(' .') or 'image'
+        if stem.upper().split('.')[0] in ({'CON', 'PRN', 'AUX', 'NUL'} |
+                {'COM' + str(i) for i in range(1, 10)} | {'LPT' + str(i) for i in range(1, 10)}):
+            stem = '_' + stem[:79]
+        return stem
+
+    def prepare_upload_files(self, raw_files, module):
+        if module not in CLEARABLE_MODULES:
+            raise ValueError('该模块不允许导入图片')
+        if not isinstance(raw_files, list) or not 1 <= len(raw_files) <= 50:
+            raise ValueError('单批图片数量必须为 1 至 50 张')
+        prepared, total = [], 0
+        for value in raw_files:
+            try:
+                stem = self.sanitize_upload_stem(value['filename'])
+                encoded = value['content_base64']
+                if not isinstance(encoded, str) or len(encoded) > 4 * ((self.settings.max_image_bytes + 2) // 3):
+                    raise ValueError('单张图片输入大小超过上限')
+                raw = base64.b64decode(encoded, validate=True)
+                if not 0 < len(raw) <= self.settings.max_image_bytes:
+                    raise ValueError('单张图片输入大小超过上限')
+                with Image.open(io.BytesIO(raw)) as source:
+                    kind = source.format
+                    if source.width * source.height > 64_000_000:
+                        raise ValueError('图片像素尺寸超过 6400 万上限')
+                    if kind not in ('JPEG', 'PNG', 'WEBP'):
+                        raise ValueError('只允许真实 JPG/PNG/WebP 图片')
+                    if getattr(source, 'is_animated', False) or getattr(source, 'n_frames', 1) != 1:
+                        raise ValueError('不支持动图或多帧图片')
+                    source.verify()
+                with Image.open(io.BytesIO(raw)) as source:
+                    source.load()
+                    if module != 'size_chart' and kind == 'JPEG' and source.getexif().get(274) in (None, 1):
+                        content = raw
+                    else:
+                        with ImageOps.exif_transpose(source) as corrected, self._composite_rgb(corrected) as rgb:
+                            output = io.BytesIO()
+                            if module == 'size_chart':
+                                rgb.save(output, format='PNG')
+                            else:
+                                rgb.save(output, format='JPEG', quality=95, subsampling=0)
+                            content = output.getvalue()
+                total += len(content)
+                if len(content) > self.settings.max_image_bytes or total > 20 * 1024 * 1024:
+                    raise ValueError('图片输出大小超过单张或单批上限')
+                prepared.append(('尺码表.png' if module == 'size_chart' else stem + '.jpg', content))
+            except (OSError, SyntaxError, KeyError, TypeError, binascii.Error, Image.DecompressionBombError) as exc:
+                raise ValueError('图片解码失败：{}'.format(exc)) from exc
+        return prepared
+
+    def _apply_prepared_uploads(self, item, module, prepared, *, mode='append', target_file=None,
+                                before_file=None, color_name=None, staged_paths=None):
+        if module not in CLEARABLE_MODULES or mode not in ('append', 'insert', 'replace'):
+            raise ValueError('不支持的图片模块或导入模式')
+        if not prepared or (mode == 'replace' or module in ('long_image', 'size_chart') or color_name is not None) and len(prepared) != 1:
+            raise ValueError('该槽位只允许单张图片')
+        folder = self._module_folder(item, module) if module in _FOLDERS else item
+        used = {p.name.casefold() for p in folder.iterdir()} if folder.exists() else set()
+        backups, targets, ordered, disabled, state = [], [], [], [], None
+        if module in ORDERED_MODULES:
+            state = inspect_module_order(folder) if folder.exists() else {'ordered_files': [], 'disabled_files': [], 'warnings': [], 'has_manifest': False}
+            if state['warnings']:
+                raise ValueError('请先确认新增文件并修复排序清单：' + '；'.join(state['warnings']))
+            ordered, disabled = list(state['ordered_files']), list(state['disabled_files'])
+            if mode == 'insert' and before_file not in ordered:
+                raise UploadAnchorConflict('插入位置已不存在，请刷新后操作')
+            if mode == 'replace':
+                if target_file not in ordered + disabled:
+                    raise ValueError('原位替换目标不存在')
+                old = self._path(folder / validate_filename(target_file))
+                if not old.is_file():
+                    raise ValueError('原位替换目标不存在')
+                backups.append(old)
+                target = old.with_suffix('.jpg')
+                if target.name.casefold() != old.name.casefold() and target.name.casefold() in used:
+                    target = self._unique(target, used)
+                targets = [target]
+                ordered = [target.name if n == old.name else n for n in ordered]
+                disabled = [target.name if n == old.name else n for n in disabled]
+            else:
+                targets = [self._unique(folder / name, used) for name, _ in prepared]
+                index = ordered.index(before_file) if mode == 'insert' else len(ordered)
+                ordered[index:index] = [p.name for p in targets]
+        elif module == 'sku_images':
+            if mode == 'insert':
+                raise ValueError('SKU 颜色图不支持插入顺序')
+            if color_name is not None:
+                color = self._color_name(color_name)
+                backups = [self._path(p) for p in folder.iterdir() if not system_file(p) and p.suffix.lower() in IMAGE_EXTENSIONS and p.stem.casefold() == color.casefold()] if folder.exists() else []
+                targets = [folder / (color + '.jpg')]
+            elif mode == 'replace':
+                raise ValueError('SKU 原位替换必须指定颜色名')
+            else:
+                targets = [self._unique(folder / name, used) for name, _ in prepared]
+        else:
+            names = LONG_NAMES if module == 'long_image' else CHART_NAMES + ('尺码表.json',)
+            backups = [self._path(item / n) for n in names if file_signature(item / n) is not None]
+            targets = [item / ('长图.jpg' if module == 'long_image' else '尺码表.png')]
+        # 全部验证完成后才创建正式目录、备份和写入。
+        for path in targets:
+            self._path(path)
+        folder.mkdir(exist_ok=True)
+        with self._transaction(item) as tx:
+            for path in backups:
+                tx.backup(path)
+            for index, (target, (_, content)) in enumerate(zip(targets, prepared)):
+                if staged_paths is None:
+                    tx.write(target, content)
+                else:
+                    tx.move(staged_paths[index], target)
+            if module in ORDERED_MODULES:
+                natural = [p.name for p in sorted((p for p in folder.iterdir() if not system_file(p)), key=natural_key)]
+                if state['has_manifest'] or mode != 'append' or ordered != natural:
+                    tx.write_json(folder / '.order.json', {'schema_version': 1, 'ordered_files': ordered, 'disabled_files': disabled})
+        return self.inspect_item(item.name)
+
+    @_revision_guard
+    def upload_files(self, folder_name, module, files, *, mode='append', target_file=None,
+                     before_file=None, color_name=None, expected_revision=None):
+        item = self._item(folder_name)
+        prepared = self.prepare_upload_files(files, module)
+        return self._apply_prepared_uploads(item, module, prepared, mode=mode, target_file=target_file,
+                                            before_file=before_file, color_name=color_name)
+
+    def _stage_path(self, folder_name, batch_id):
+        if not isinstance(batch_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', batch_id):
+            raise ValueError('batch_id 格式不合法')
+        return self._path(self._item(folder_name) / ('.__upload_stage_' + batch_id), directory=True)
+
+    def _read_stage(self, folder_name, batch_id):
+        stage = self._stage_path(folder_name, batch_id)
+        manifest = self._path(stage / 'manifest.json')
+        data = json.loads(manifest.read_text(encoding='utf-8'))
+        if (not isinstance(data, dict) or data.get('owner') != STAGE_OWNER or data.get('batch_id') != batch_id
+                or not isinstance(data.get('batches'), dict) or not isinstance(data.get('meta'), dict)):
+            raise ValueError('暂存目录所有权清单不合法，保留现场')
+        self._validate_batch(0, data['meta'].get('batch_total'))
+        return stage, manifest, data
+
+    @staticmethod
+    def _validate_batch(batch_index, batch_total):
+        if type(batch_total) is not int or type(batch_index) is not int or not 0 <= batch_index < batch_total:
+            raise ValueError('batch_index / batch_total 不合法')
+
+    def create_upload_stage(self, folder_name, batch_id, meta):
+        with self._lock:
+            stage = self._stage_path(folder_name, batch_id)
+            self._validate_batch(0, meta.get('batch_total'))
+            if meta.get('module') not in CLEARABLE_MODULES or meta.get('mode', 'append') not in ('append', 'insert', 'replace'):
+                raise ValueError('不支持的图片模块或导入模式')
+            stage.mkdir(exist_ok=False)
+            # 发布失败时保留没有所有权清单的目录，绝不据名称前缀清理。
+            atomic_json(stage / 'manifest.json', {'owner': STAGE_OWNER, 'batch_id': batch_id, 'meta': meta, 'batches': {}})
+            return stage
+
+    def append_upload_stage(self, folder_name, batch_id, batch_index, payload_sha256, raw_files, module):
+        with self._lock:
+            stage, manifest, data = self._read_stage(folder_name, batch_id)
+            self._validate_batch(batch_index, data['meta']['batch_total'])
+            if data['meta']['module'] != module:
+                raise ValueError('暂存模块发生变化')
+            previous = data['batches'].get(str(batch_index))
+            if previous is not None:
+                if previous['payload_sha256'] != payload_sha256:
+                    raise ValueError('同一批次索引不允许不同载荷')
+                return previous
+            prepared = self.prepare_upload_files(raw_files, module)
+            files = [{'name': '{}_{}_{}'.format(batch_index, uuid.uuid4().hex, name), 'filename': name} for name, _ in prepared]
+            record = {'payload_sha256': payload_sha256, 'files': files}
+            data['batches'][str(batch_index)] = record
+            # 先登记受管名称，发布失败时清单也能定位全部受管文件。
+            with self._transaction(self._item(folder_name), material=False) as tx:
+                tx.write_json(manifest, data)
+                for entry, (_, content) in zip(files, prepared):
+                    target = self._path(stage / entry['name'])
+                    tx.write(target, content)
+                    entry['signature'] = list(file_signature(target))
+                tx.write_json(manifest, data)
+            return record
+
+    def commit_upload_stage(self, folder_name, batch_id):
+        with self._lock:
+            stage, _, data = self._read_stage(folder_name, batch_id)
+            if set(data['batches']) != {str(i) for i in range(data['meta']['batch_total'])}:
+                raise ValueError('导入批次尚未收齐')
+            entries = [entry for i in range(data['meta']['batch_total']) for entry in data['batches'][str(i)]['files']]
+            paths = [self._managed_stage_file(stage, entry) for entry in entries]
+            meta = data['meta']
+            result = self._apply_prepared_uploads(self._item(folder_name), meta['module'],
+                [(entry['filename'], b'') for entry in entries], mode=meta.get('mode', 'append'),
+                target_file=meta.get('target_file'), before_file=meta.get('before_file'), color_name=meta.get('color_name'), staged_paths=paths)
+            self.cleanup_upload_stage(folder_name, batch_id)
+            return result
+
+    def _managed_stage_file(self, stage, entry):
+        name = validate_filename(entry['name'])
+        path = self._path(stage / name)
+        if not path.is_file() or list(file_signature(path)) != entry.get('signature'):
+            raise ValueError('受管暂存文件身份改变：' + name)
+        return path
+
+    def cleanup_upload_stage(self, folder_name, batch_id):
+        with self._lock:
+            stage = self._stage_path(folder_name, batch_id)
+            if not stage.exists():
+                return
+            stage, manifest, data = self._read_stage(folder_name, batch_id)
+            manifest_signature = file_signature(manifest)
+            entries = [entry for batch in data['batches'].values() for entry in batch['files']]
+            names = {validate_filename(entry['name']) for entry in entries}
+            if any(p.name not in names | {'manifest.json'} for p in stage.iterdir()):
+                raise ValueError('暂存目录含非受管文件，保留现场')
+            present = [entry for entry in entries if file_signature(stage / entry['name']) is not None]
+            for entry in present:
+                self._managed_stage_file(stage, entry)  # 删除前全量预检，避免清到一半才发现异常。
+            for entry in present:
+                self._managed_stage_file(stage, entry).unlink()
+            self._path(manifest)
+            if file_signature(manifest) != manifest_signature:
+                raise ValueError('暂存所有权清单已改变，保留现场')
+            manifest.unlink()
+            stage.rmdir()
+
+    def _cleanup_expired_stages(self):
+        for item in self.root.iterdir():
+            if system_file(item) or not item.is_dir() or item.is_symlink():
+                continue
+            for stage in item.glob('.__upload_stage_*'):
+                try:
+                    self._path(stage, directory=True)
+                    manifest = self._path(stage / 'manifest.json')
+                    if time.time() - manifest.stat().st_mtime > 300:
+                        self.cleanup_upload_stage(item.name, stage.name[len('.__upload_stage_'):])
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue  # 无所有权或现场发生变化的目录一律保留。

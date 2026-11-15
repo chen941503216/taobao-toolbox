@@ -1,6 +1,10 @@
 """127.0.0.1 临时受控会话。无 CORS、无任意路径文件接口、无外网资源。"""
 import base64
 import hmac
+import hashlib
+import copy
+from collections import OrderedDict
+from time import monotonic
 import json
 import secrets
 import threading
@@ -15,14 +19,15 @@ from toolbox.compat import sanitize
 from toolbox.gui.data_layout import checked_path
 from .catalog import (import_catalog_bytes, load_catalog, search_catalog, sync_catalog_from_space,
                       update_catalog)
-from .workspace import MaterialWorkspace, IMAGE_EXTENSIONS
+from .workspace import MaterialWorkspace, IMAGE_EXTENSIONS, UploadAnchorConflict
+from toolbox.materials.order_manifest import OrganizerRollbackError
 
 
 ASSETS = Path(__file__).parent / 'static'
 CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'"
 MAX_BODY = 24 * 1024 * 1024
-WRITE_ACTIONS = {'bind', 'convert', 'route', 'order', 'renumber', 'sku', 'extract',
-                 'catalog_import', 'catalog_sync', 'sync_tasks'}
+SINGLE_ITEM_WRITE_ACTIONS = {'bind', 'convert', 'route', 'order', 'renumber', 'sku', 'extract', 'clear', 'upload'}
+WRITE_ACTIONS = SINGLE_ITEM_WRITE_ACTIONS | {'upload_abort', 'clear_conflict', 'catalog_import', 'catalog_sync', 'sync_tasks'}
 
 
 def _equal(left, right):
@@ -136,15 +141,18 @@ class OrganizerServer:
                         data = json.loads(raw.decode('utf-8'))
                         if not isinstance(data, dict):
                             raise ValueError('请求必须是 JSON 对象')
-                        result = owner.request(path[5:], data)
+                        action = {'size-chart/extract': 'extract', 'size-chart/candidates': 'candidates'}.get(path[5:], path[5:])
+                        if action in SINGLE_ITEM_WRITE_ACTIONS and (not isinstance(data.get('expected_revision'), str) or not data['expected_revision'].strip()):
+                            raise ValueError('单款写请求必须携带 expected_revision')
+                        result = owner.request(action, data)
                         self._reply(200, result)
                     elif path in ('/', '/app.js', '/app.css'):
                         name = {'/': 'index.html', '/app.js': 'app.js', '/app.css': 'app.css'}[path]
                         types = {'index.html': 'text/html; charset=utf-8', 'app.js': 'text/javascript; charset=utf-8', 'app.css': 'text/css; charset=utf-8'}
                         self._reply(200, (ASSETS / name).read_bytes(), types[name])
                     elif path == '/image':
-                        parameters = parse_qs(parts.query)
-                        if set(parameters) != {'path'} or len(parameters['path']) != 1:
+                        parameters = parse_qs(parts.query, keep_blank_values=True)
+                        if not ('path' in parameters and set(parameters) <= {'path', 'v'}) or any(len(v) != 1 for v in parameters.values()):
                             raise ValueError('图片路径不合法')
                         with owner._lock:
                             content, mime = owner.read_image(parameters['path'][0])
@@ -183,13 +191,98 @@ class OrganizerServer:
         return self.base_url + '/?token=' + self.token
 
     def configure(self, material_root, space_path, space_name):
-        workspace = MaterialWorkspace(material_root)
-        space = Path(space_path).absolute()
-        checked_path(space, space, directory=True)
-        load_catalog(space)
         with self._lock:
+            if getattr(self, '_rollback_conflicts', {}):
+                raise OrganizerConflict('存在回滚冲突待人工核对，请先确认解除')
+            for batch_id, session in list(getattr(self, '_upload_sessions', {}).items()):
+                self.workspace.cleanup_upload_stage(session['folder_name'], batch_id)
+                del self._upload_sessions[batch_id]
+            workspace = MaterialWorkspace(material_root)
+            space = Path(space_path).absolute()
+            checked_path(space, space, directory=True)
+            load_catalog(space)
             self.workspace, self.space_path, self.space_name = workspace, space, space_name
             self.scope = secrets.token_urlsafe(16)
+            self._idempotency = OrderedDict()
+            self._upload_sessions = {}
+            self._rollback_conflicts = {}
+
+    def _expire_uploads(self):
+        for batch_id, session in list(self._upload_sessions.items()):
+            if not session['committing'] and monotonic() - session['updated_at'] > 60:
+                self.workspace.cleanup_upload_stage(session['folder_name'], batch_id)
+                del self._upload_sessions[batch_id]
+
+    def has_active_uploads(self):
+        if not self._upload_sessions:
+            return False
+        with self._lock:
+            self._expire_uploads()
+            return bool(self._upload_sessions)
+
+    def has_rollback_conflicts(self):
+        if not self._rollback_conflicts:
+            return False
+        with self._lock:
+            return bool(self._rollback_conflicts)
+
+    def _remember(self, key, action, digest, result):
+        if key is not None:
+            self._idempotency[key] = (action, digest, copy.deepcopy(result))
+            self._idempotency.move_to_end(key)
+            while len(self._idempotency) > 64:
+                self._idempotency.popitem(last=False)
+
+    def _upload(self, data):
+        ws, folder = self.workspace, data['folder_name']
+        batch_total, batch_index = data.get('batch_total', 1), data.get('batch_index', 0)
+        batch_id = data.get('batch_id')
+        session = self._upload_sessions.get(batch_id)
+        try:
+            ws._validate_batch(batch_index, batch_total)
+            if batch_id is not None:
+                ws._stage_path(folder, batch_id)
+            if batch_total == 1 and session is None:
+                return ws.upload_files(folder, data['module'], data['files'], mode=data.get('mode', 'append'),
+                    target_file=data.get('target_file'), before_file=data.get('before_file'), color_name=data.get('color_name'))
+            ws._stage_path(folder, batch_id)
+            frozen = {name: data.get(name) for name in ('folder_name', 'module', 'batch_id', 'target_file', 'before_file', 'color_name')}
+            frozen.update(scope=self.scope, base_revision=data.get('expected_revision') or ws.inspect_item(folder)['revision'],
+                          batch_total=batch_total, mode=data.get('mode', 'append'))
+            if session is None:
+                ws.create_upload_stage(folder, batch_id, frozen)
+                session = dict(frozen, received=set(), updated_at=monotonic(), committing=False)
+                self._upload_sessions[batch_id] = session
+            elif any(session[name] != value for name, value in frozen.items()):
+                raise ValueError('分批导入会话参数不允许变化')
+            digest = hashlib.sha256(json.dumps(data['files'], ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
+            ws.append_upload_stage(folder, batch_id, batch_index, digest, data['files'], data['module'])
+            session['received'].add(batch_index)
+            session['updated_at'] = monotonic()
+            if session['received'] != set(range(batch_total)):
+                return {'staged': True, 'batch_id': batch_id, 'received': sorted(session['received']),
+                        'batch_total': batch_total, 'revision': session['base_revision']}
+            session['committing'] = True
+            if ws.inspect_item(folder)['revision'] != session['base_revision']:
+                raise OrganizerConflict('导入期间素材版本已改变，请刷新后操作')
+            serial = ws.mutation_serial
+            try:
+                result = ws.commit_upload_stage(folder, batch_id)
+            except BaseException:
+                if ws.mutation_serial != serial:
+                    self._upload_sessions.pop(batch_id, None)  # 已落盘，收尾失败也不能重新提交。
+                raise
+            self._upload_sessions.pop(batch_id, None)
+            return result
+        except OrganizerRollbackError:
+            if session is not None:
+                session['committing'] = True  # 保留暂存现场，不参与超时清理。
+            raise
+        except BaseException:
+            if session is not None and session['folder_name'] == folder and batch_id in self._upload_sessions:
+                ws.cleanup_upload_stage(session['folder_name'], batch_id)
+                self._upload_sessions.pop(batch_id, None)
+            raise
 
     def request(self, action, data, readonly=False):
         action = {'size-chart/candidates': 'candidates', 'size-chart/extract': 'extract'}.get(action, action)
@@ -201,7 +294,8 @@ class OrganizerServer:
             return self.perform(action, data, readonly)
 
     def perform(self, action, data, readonly=False):
-        """读写与切店配置共用锁；允许 request 的嵌套调用。"""
+        """鉴权之后串行校验幂等、版本、会话与磁盘事务。"""
+        action = {'size-chart/extract': 'extract', 'size-chart/candidates': 'candidates'}.get(action, action)
         with self._lock:
             if self._closed:
                 raise OrganizerConflict('整理台已关闭')
@@ -209,58 +303,128 @@ class OrganizerServer:
                 raise ValueError('写操作必须使用 POST')
             if data.get('scope') is not None and data['scope'] != self.scope:
                 raise OrganizerConflict('店铺空间或素材目录已切换，请刷新后操作')
+            self._expire_uploads()
+            key, digest = None, None
             if action in WRITE_ACTIONS:
                 reason = self._write_reason()
                 if reason is False or isinstance(reason, str) and reason:
                     raise OrganizerConflict(reason or '正在跑批或切换空间，暂时禁止整理写入')
+                if 'op_id' in data:
+                    if not isinstance(data['op_id'], str) or not data['op_id'].strip():
+                        raise ValueError('op_id 必须是非空字符串')
+                    key = (self.scope, data['op_id'])
+                    digest = hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+                    cached = self._idempotency.get(key)
+                    if cached is not None:
+                        if cached[:2] != (action, digest):
+                            raise ValueError('同一 op_id 不允许复用不同动作或载荷')
+                        if cached[2] == 'committed_refresh_required':
+                            raise OrganizerConflict('操作已提交落盘，请刷新页面同步最新状态')
+                        return copy.deepcopy(cached[2])
+            ws, folder = self.workspace, data.get('folder_name')
+            if action in SINGLE_ITEM_WRITE_ACTIONS:
+                if folder in self._rollback_conflicts:
+                    raise OrganizerConflict('该款存在回滚冲突待人工核对，请先确认解除')
+                for session in self._upload_sessions.values():
+                    if session['folder_name'] == folder and not (action == 'upload' and session['batch_id'] == data.get('batch_id')):
+                        raise OrganizerConflict('该款正在分批导入图片，请等待完成或取消')
+                expected = data.get('expected_revision')
+                if expected is not None and ws.inspect_item(folder)['revision'] != expected:
+                    # 后续批次版本失效同样中止暂存，正式素材不改动。
+                    session = self._upload_sessions.get(data.get('batch_id')) if action == 'upload' else None
+                    if session is not None and not session['committing']:
+                        ws.cleanup_upload_stage(session['folder_name'], session['batch_id'])
+                        del self._upload_sessions[session['batch_id']]
+                    raise OrganizerConflict('素材版本已改变，请刷新后操作')
             entries = load_catalog(self.space_path)
-            ws = self.workspace
-            folder = data.get('folder_name')
-            result = None
             if action == 'state':
                 reason = self._write_reason()
                 return {'space_name': self.space_name, 'root': str(ws.root), 'scope': self.scope,
                         'csrf_token': self.token, 'write_locked': bool(reason is False or isinstance(reason, str) and reason),
-                        'items': ws.list_items(entries)}
+                        'catalog_count': len(entries), 'active_uploads': [dict(s, received=sorted(s['received'])) for s in self._upload_sessions.values()],
+                        'rollback_conflicts': list(self._rollback_conflicts.values()), 'items': ws.list_items(entries)}
             if action == 'item':
                 return ws.inspect_item(folder, entries)
             if action == 'catalog_search':
                 return search_catalog(entries, data.get('query', ''), 20)
-            if action == 'catalog_import':
-                raw = base64.b64decode(data['content_base64'], validate=True)
-                imported = import_catalog_bytes(data['filename'], raw)
-                update_catalog(self.space_path, imported['entries'])
-                result = {'imported': len(imported['entries']), 'warnings': imported['warnings']}
-            elif action == 'catalog_sync':
-                result = sync_catalog_from_space(self.space_path)
-            elif action == 'sync_tasks':
-                if self.sync_tasks is None:
-                    raise ValueError('请从桌面工具箱打开整理台后同步任务')
-                result = self.sync_tasks()
-            elif action == 'bind':
-                result = ws.bind_item_id(folder, data['item_id'], data.get('note'))
-                folder = result['folder_name']
-            elif action == 'convert':
-                result = ws.convert_pngs(folder, data.get('files'))
-            elif action == 'route':
-                result = ws.route_loose_files(folder, data.get('assignments'))
-            elif action == 'order':
-                result = ws.save_order(folder, data['module'], data['ordered_files'], data.get('disabled_files', []))
-            elif action == 'renumber':
-                result = ws.renumber_files(folder, data['module'])
-            elif action == 'sku':
-                result = ws.apply_sku_mapping(folder, data['mappings'])
-            elif action == 'candidates':
+            if action == 'candidates':
                 return ws.scan_size_chart_candidates(folder)
-            elif action == 'extract':
-                result = ws.extract_size_chart(folder, data['source_relpath'], crop_box=data.get('crop_box'))
-            else:
-                raise ValueError('未知整理台操作')
-            if action in WRITE_ACTIONS:
-                self.on_mutated()
-            if folder and isinstance(result, dict) and 'folder_name' in result:
-                result = ws.inspect_item(folder, load_catalog(self.space_path))
-            return result
+            serial = ws.mutation_serial
+            committed = False
+            try:
+                result = None
+                if action == 'catalog_import':
+                    raw = base64.b64decode(data['content_base64'], validate=True)
+                    imported = import_catalog_bytes(data['filename'], raw)
+                    update_catalog(self.space_path, imported['entries'])
+                    committed = True
+                    result = {'imported': len(imported['entries']), 'warnings': imported['warnings']}
+                elif action == 'catalog_sync':
+                    result = sync_catalog_from_space(self.space_path)
+                    committed = True
+                elif action == 'sync_tasks':
+                    if self._upload_sessions or self._rollback_conflicts:
+                        raise OrganizerConflict('存在分批导入或回滚冲突，请等待完成或确认解除')
+                    if self.sync_tasks is None:
+                        raise ValueError('请从桌面工具箱打开整理台后同步任务')
+                    result = self.sync_tasks()
+                    committed = True
+                elif action == 'upload_abort':
+                    session = self._upload_sessions.get(data['batch_id'])
+                    ws._stage_path(folder, data['batch_id'])
+                    if session is not None:
+                        if session['folder_name'] != folder:
+                            raise ValueError('导入会话款目录不匹配')
+                        if session['committing']:
+                            raise OrganizerConflict('提交或回滚冲突现场不可取消，请先人工核对')
+                        ws.cleanup_upload_stage(folder, data['batch_id'])
+                        del self._upload_sessions[data['batch_id']]
+                    result = {'aborted': True}
+                elif action == 'clear_conflict':
+                    names = [folder] if folder else list(self._rollback_conflicts)
+                    for name in names:
+                        self._rollback_conflicts.pop(name, None)
+                        for batch_id, session in list(self._upload_sessions.items()):
+                            if session['folder_name'] == name and session['committing']:
+                                del self._upload_sessions[batch_id]  # 人工已核对；保留磁盘证据。
+                    result = {'cleared': names}
+                elif action == 'bind':
+                    result = ws.bind_item_id(folder, data['item_id'], data.get('note'))
+                    folder = result['folder_name']
+                elif action == 'convert':
+                    result = ws.convert_pngs(folder, data.get('files'))
+                elif action == 'route':
+                    result = ws.route_loose_files(folder, data.get('assignments'))
+                elif action == 'order':
+                    result = ws.save_order(folder, data['module'], data['ordered_files'], data.get('disabled_files', []))
+                elif action == 'renumber':
+                    result = ws.renumber_files(folder, data['module'])
+                elif action == 'sku':
+                    result = ws.apply_sku_mapping(folder, data['mappings'])
+                elif action == 'extract':
+                    result = ws.extract_size_chart(folder, data['source_relpath'], crop_box=data.get('crop_box'))
+                elif action == 'clear':
+                    result = ws.clear_module(folder, data['module'])
+                elif action == 'upload':
+                    result = self._upload(data)
+                else:
+                    raise ValueError('未知整理台操作')
+                if action in WRITE_ACTIONS and not (isinstance(result, dict) and result.get('staged')):
+                    committed = True
+                    self.on_mutated()
+                if folder and isinstance(result, dict) and 'folder_name' in result:
+                    result = ws.inspect_item(folder, load_catalog(self.space_path))
+                self._remember(key, action, digest, result)
+                return result
+            except OrganizerRollbackError as exc:
+                self._rollback_conflicts[folder] = {'folder_name': folder, 'conflicts': exc.conflicts, 'message': str(exc)}
+                raise OrganizerConflict(str(exc)) from exc
+            except UploadAnchorConflict as exc:
+                raise OrganizerConflict(str(exc)) from exc
+            except BaseException:
+                if committed or ws.mutation_serial != serial:
+                    self._remember(key, action, digest, 'committed_refresh_required')
+                raise
 
     def _write_reason(self):
         try:

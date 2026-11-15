@@ -177,3 +177,44 @@ def test_manifest_publish_failure_restores_names_and_manifest(tmp_path, monkeypa
     with pytest.raises(OSError):
         renumber_ordered_files(folder)
     assert {p.name:p.read_bytes() for p in folder.iterdir()} == before
+
+
+def test_renumber_rollback_continues_and_preserves_external_edit(tmp_path, monkeypatch):
+    from toolbox.materials.order_manifest import OrganizerRollbackError, file_signature
+    _, folder = images(tmp_path, ['b.jpg', 'a.jpg'])
+    write_order_manifest(folder, ['b.jpg', 'a.jpg'])
+    original = (folder / 'a.jpg').read_bytes()
+    assert file_signature(folder / 'absent') is None
+    assert file_signature(folder / 'a.jpg') == tuple(getattr((folder / 'a.jpg').lstat(), key)
+                                                   for key in ('st_size', 'st_mtime_ns', 'st_ino'))
+    def fail(*args):
+        (folder / '01_b.jpg').write_bytes(b'external-edit-must-survive')
+        raise OSError('disk full')
+    monkeypatch.setattr('toolbox.materials.order_manifest.write_order_manifest', fail)
+    with pytest.raises(OrganizerRollbackError) as error:
+        renumber_ordered_files(folder)
+    assert (folder / '01_b.jpg').read_bytes() == b'external-edit-must-survive'
+    assert (folder / 'a.jpg').read_bytes() == original
+    assert any('01_b.jpg' in p for p in error.value.conflicts)
+
+
+@pytest.mark.parametrize('error_type', [OSError, ValueError])
+def test_renumber_attempts_other_restores_after_rollback_error(tmp_path, monkeypatch, error_type):
+    from toolbox.materials.order_manifest import OrganizerRollbackError
+    _, folder = images(tmp_path, ['a.jpg', 'b.jpg'])
+    write_order_manifest(folder, ['a.jpg', 'b.jpg'])
+    original_a = (folder / 'a.jpg').read_bytes()
+    rename = Path.rename
+    def failing(path, target):
+        if path.name == '02_b.jpg':
+            raise error_type('rollback move failed')
+        return rename(path, target)
+    def publish(*args):
+        monkeypatch.setattr(Path, 'rename', failing)
+        raise OSError('manifest publish failed')
+    monkeypatch.setattr('toolbox.materials.order_manifest.write_order_manifest', publish)
+    with pytest.raises(OrganizerRollbackError) as error:
+        renumber_ordered_files(folder)
+    assert (folder / 'a.jpg').read_bytes() == original_a
+    assert (folder / '02_b.jpg').exists()
+    assert any('02_b.jpg' in p for p in error.value.conflicts)

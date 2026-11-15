@@ -64,6 +64,7 @@ class ToolboxService:
         self._diagnostic_jobs = 0
         self._organizer = None
         self._organizer_jobs = 0
+        self._organizer_write_jobs = 0
         self.driver_mode = "fake"
         self._session = None
         self._store = None
@@ -325,11 +326,18 @@ class ToolboxService:
         return validate_mode_plan(plan, self.driver_mode, capabilities["modules"],
                                   capabilities["registry_error"])
 
-    def _idle(self):
+    def _idle(self, *, allow_organizer_writes=False):
         if self._cleanup_error:
             raise RuntimeError("浏览器尚未安全关闭，请再次关闭程序：" + self._cleanup_error)
         if self.is_running or self._mode_changing or self._diagnostic_jobs or self._organizer_jobs:
             raise RuntimeError("正在运行，请等待批次结束后再修改任务、方案数据或审核结果")
+        if not allow_organizer_writes:
+            if self._organizer_write_jobs:
+                raise RuntimeError("素材整理台正在写入素材，请稍候再操作")
+            if self._organizer is not None and self._organizer.has_rollback_conflicts():
+                raise RuntimeError("素材整理台存在回滚冲突待人工核对，请先在整理台确认解除")
+            if self._organizer is not None and self._organizer.has_active_uploads():
+                raise RuntimeError("素材整理台正在分批导入图片，请等待完成或取消")
 
     def _organizer_space_name(self):
         return ("模拟空间" if self.driver_mode == "fake" else
@@ -339,7 +347,7 @@ class ToolboxService:
         if self._closing.is_set() or self.is_closed:
             return "程序正在安全退出，禁止整理写入"
         try:
-            self._idle()
+            self._idle(allow_organizer_writes=True)
         except RuntimeError as exc:
             return str(exc)
         if self._review_jobs:
@@ -485,11 +493,21 @@ class ToolboxService:
                     raise OrganizerConflict(reason)
                 if data.get("scope") != self._organizer.scope:
                     raise OrganizerConflict("店铺空间或素材目录已切换，请刷新后操作")
+                organizer = self._organizer
+                def write():
+                    try:
+                        with SingleInstanceLock(self._engine.lock_path):
+                            return organizer.perform(action, data, args.get("readonly", False))
+                    except LockOccupied as exc:
+                        raise OrganizerConflict(str(exc)) from None
+                if action == "sync_tasks":
+                    self._idle()
+                    return write()  # SQLite 只在服务线程访问。
+                self._organizer_write_jobs += 1
                 try:
-                    with SingleInstanceLock(self._engine.lock_path):
-                        return self._organizer.perform(action, data, args.get("readonly", False))
-                except LockOccupied as exc:
-                    raise OrganizerConflict(str(exc)) from None
+                    return await asyncio.to_thread(write)
+                finally:
+                    self._organizer_write_jobs -= 1
             if action == "candidates":
                 try:
                     self._idle()

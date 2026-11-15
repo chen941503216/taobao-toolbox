@@ -55,7 +55,7 @@ def test_no_root_errors_and_opener_exception_is_redacted(service_factory,tmp_pat
 def test_service_write_guard_running_and_changing_returns_409_and_invalidates_precheck(service_factory,tmp_path):
     service=service_factory(browser_opener=Mock());cmd(service,'open_organizer',root=str(root(tmp_path)))
     server=service._organizer
-    data={'folder_name':'1234567890123','module':'images_11','ordered_files':['a.jpg'],'scope':server.scope}
+    data={'folder_name':'1234567890123','module':'images_11','ordered_files':['a.jpg'],'scope':server.scope,'expected_revision':server.workspace.inspect_item('1234567890123')['revision']}
     service._precheck={'token':'old'}
     service._running.set()
     try:
@@ -123,7 +123,7 @@ def test_organizer_mutations_require_single_instance_lock(service_factory,tmp_pa
     service=service_factory(browser_opener=Mock());cmd(service,'open_organizer',root=str(root(tmp_path)))
     server=service._organizer
     with SingleInstanceLock(service._engine.lock_path):
-        response=request(server,'POST','/api/order',{'scope':server.scope,'folder_name':'1234567890123','module':'images_11','ordered_files':['a.jpg']})
+        response=request(server,'POST','/api/order',{'scope':server.scope,'folder_name':'1234567890123','module':'images_11','ordered_files':['a.jpg'],'expected_revision':server.workspace.inspect_item('1234567890123')['revision']})
         assert response[0]==409
         assert not (server.workspace.root/'1234567890123/主图1x1/.order.json').exists()
 
@@ -163,7 +163,7 @@ def test_candidate_scan_and_desktop_ocr_share_single_worker_and_shutdown_waits(s
         with pytest.raises(RuntimeError,match='尺码识别'):cmd(service,'mode_switch',driver='real',confirmed=True)
         with pytest.raises(RuntimeError,match='尺码识别'):cmd(service,'start')
         with pytest.raises(RuntimeError,match='尺码识别'):cmd(service,'open_organizer',root=str(material))
-        assert request(server,'POST','/api/convert',{'folder_name':'1234567890123','scope':server.scope})[0]==409
+        assert request(server,'POST','/api/convert',{'folder_name':'1234567890123','scope':server.scope,'expected_revision':server.workspace.inspect_item('1234567890123')['revision']})[0]==409
         closing=service.close()
         assert not closing.done()
     finally:
@@ -207,5 +207,103 @@ def test_chart_namespaced_routes_scan_and_extract(service_factory,tmp_path,monke
     monkeypatch.setattr(MaterialWorkspace,'scan_size_chart_candidates',lambda *args: [])
     cmd(service,'open_organizer',root=str(material));server=service._organizer
     assert request(server,'POST','/api/size-chart/candidates',{'folder_name':'1234567890123','scope':server.scope})[0]==200
-    assert request(server,'POST','/api/size-chart/extract',{'folder_name':'1234567890123','source_relpath':'详情图/source.jpg','scope':server.scope})[0]==200
+    assert request(server,'POST','/api/size-chart/extract',{'folder_name':'1234567890123','source_relpath':'详情图/source.jpg','scope':server.scope,'expected_revision':server.workspace.inspect_item('1234567890123')['revision']})[0]==200
     assert source.exists() and (source.parent.parent/'尺码表.png').is_file()
+
+
+# tests/toolbox/test_pack_d_service.py 新增（并给既有 HTTP /api/order、/api/convert、/api/size-chart/extract 补上 expected_revision）：
+def test_multibatch_session_blocks_desktop_precheck_but_allows_second_batch_and_abort(service_factory, tmp_path):
+    import base64, io, json
+    service = service_factory(browser_opener=Mock())
+    cmd(service, "open_organizer", root=str(root(tmp_path)))
+    server = service._organizer
+    state = json.loads(request(server)[2])
+    rev, scope = state["items"][0]["revision"], server.scope
+    buf = io.BytesIO()
+    Image.new("RGB", (800, 800), "green").save(buf, format="JPEG")
+    b64 = base64.b64encode(buf.getvalue()).decode()
+    b0 = {"scope": scope, "folder_name": "1234567890123", "module": "images_11", "expected_revision": rev,
+          "op_id": "svc-up-0", "batch_id": "svc_batch_0001", "batch_index": 0, "batch_total": 2,
+          "mode": "append", "files": [{"filename": "p1.jpg", "content_base64": b64}]}
+    assert request(server, "POST", "/api/upload", b0)[0] == 200
+    # 桌面同步任务与预检被活动导入会话阻止
+    with pytest.raises(RuntimeError, match="分批导入"):
+        cmd(service, "organizer_sync_tasks")
+    # 但同会话第 2 批续传不被 _organizer_write_guard 自锁，顺利收齐提交！
+    b1 = dict(b0, op_id="svc-up-1", batch_index=1, files=[{"filename": "p2.jpg", "content_base64": b64}])
+    status1, _, body1 = request(server, "POST", "/api/upload", b1)
+    assert status1 == 200 and "p2.jpg" in json.loads(body1)["modules"]["images_11"]["ordered_files"]
+    assert cmd(service, "organizer_sync_tasks")["imported"] >= 0
+
+
+
+@pytest.mark.parametrize('busy', ['upload', 'rollback'])
+def test_desktop_actions_blocked_until_explicit_abort_or_conflict_clear(service_factory, tmp_path, monkeypatch, busy):
+    from toolbox.materials.order_manifest import OrganizerRollbackError
+    from .test_pack_d_organizer_server import upload_payload
+    service = service_factory(browser_opener=Mock())
+    cmd(service, 'open_organizer', root=str(root(tmp_path)))
+    server = service._organizer
+    data = upload_payload(server)
+    if busy == 'upload':
+        assert request(server, 'POST', '/api/upload', data)[0] == 200
+        message, release = '分批导入', 'upload_abort'
+    else:
+        def broken(*args, **kwargs):
+            raise OrganizerRollbackError('incomplete', ['主图1x1/a.jpg'])
+        monkeypatch.setattr(server.workspace, 'clear_module', broken)
+        assert request(server, 'POST', '/api/clear', data)[0] == 409
+        message, release = '回滚冲突', 'clear_conflict'
+    for command in ('precheck', 'start', 'organizer_sync_tasks', 'mode_switch', 'shop_switch'):
+        with pytest.raises(RuntimeError, match=message):
+            cmd(service, command)
+    assert request(server)[0] == 200
+    with pytest.raises(RuntimeError, match=message):
+        cmd(service, 'organizer_sync_tasks')
+    assert request(server, 'POST', '/api/' + release, data)[0] == 200
+    assert service._organizer_write_jobs == 0
+    assert cmd(service, 'organizer_sync_tasks')['imported'] == 1
+
+
+def test_pending_worker_blocks_desktop_and_shutdown_waits_without_blocking_commands(service_factory, tmp_path, monkeypatch):
+    import threading
+    from .test_pack_d_organizer_server import upload_payload
+    service = service_factory(browser_opener=Mock())
+    cmd(service, 'open_organizer', root=str(root(tmp_path)))
+    server = service._organizer
+    data = upload_payload(server, batch_total=1)
+    entered, release = threading.Event(), threading.Event()
+    original = server.workspace.prepare_upload_files
+    def prepare(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(server.workspace, 'prepare_upload_files', prepare)
+    job = service.submit('organizer_request', action='upload', data=data)
+    try:
+        assert entered.wait(3)
+        assert service._organizer_write_jobs == 1
+        assert cmd(service, 'capabilities')
+        for action in ('precheck', 'start', 'organizer_sync_tasks', 'mode_switch', 'shop_switch'):
+            with pytest.raises(RuntimeError, match='正在写入'):
+                cmd(service, action)
+        closing = service.close()
+        assert not closing.done()
+    finally:
+        release.set()
+    job.result(timeout=5); closing.result(timeout=5)
+    assert service._organizer_write_jobs == 0
+
+
+def test_http_task_sync_keeps_sqlite_on_service_thread(service_factory, tmp_path):
+    import threading
+    service = service_factory(browser_opener=Mock())
+    cmd(service, 'open_organizer', root=str(root(tmp_path)))
+    server, threads = service._organizer, []
+    original = server.sync_tasks
+    def sync():
+        threads.append(threading.get_ident())
+        return original()
+    server.sync_tasks = sync
+    assert request(server, 'POST', '/api/sync_tasks', {'scope': server.scope})[0] == 200
+    assert threads == [service._thread.ident] and service._organizer_write_jobs == 0

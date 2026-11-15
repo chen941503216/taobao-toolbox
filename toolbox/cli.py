@@ -11,6 +11,7 @@ from .core.paths import data_dir
 from .core.validation import DEFAULT_MIN_ITEM_ID_DIGITS, validate_min_item_id_digits
 from .engine.driver import DriverError
 from .models import MODULE_LABELS, MODULE_ORDER, STATUS_LABELS, Task
+from .version import VERSION
 
 RESULT_LABELS = dict(STATUS_LABELS, ready="可做", completed="已结束", dry="演练完成",
                      stopped="已停止", running="运行中", waiting="等待", paused="已暂停",
@@ -18,10 +19,12 @@ RESULT_LABELS = dict(STATUS_LABELS, ready="可做", completed="已结束", dry="
 
 def parser():
     result = argparse.ArgumentParser(prog="python -m toolbox", description="淘宝链接优化工具：假驱动 / 受验证登记限制的真实驱动")
+    result.add_argument("--version", action="version", version="%(prog)s " + VERSION)
     result.add_argument("--db", type=Path, default=data_dir() / "state.sqlite3", help="状态库路径（所有命令共用）")
     result.add_argument("--min-item-id-digits", type=int, default=DEFAULT_MIN_ITEM_ID_DIGITS,
                         help="宝贝ID最少位数，默认9；所有登记与运行入口共用")
     sub = result.add_subparsers(dest="command", required=True)
+    sub.add_parser("env-check", help="只读离线运行环境自检，不启动浏览器")
     scan = sub.add_parser("scan", help="扫描素材根目录并登记任务")
     scan.add_argument("root", type=Path)
     imp = sub.add_parser("import", help="从 CSV / XLSX 登记任务")
@@ -110,6 +113,9 @@ def _confirm(evidence):
 
 
 def execute(args):
+    if args.command == "env-check":
+        from .core.env_check import main as env_main
+        return env_main()
     validate_min_item_id_digits(args.min_item_id_digits)
     from .state import StateStore
     from .materials import MaterialSettings, import_tasks, precheck_task, scan_root

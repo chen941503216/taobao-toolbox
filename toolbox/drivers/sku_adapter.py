@@ -5,6 +5,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from PIL import Image
 
+from toolbox.compat import sanitize
 from toolbox.core.validation import validate_item_id
 from toolbox.engine.driver import DriverError
 from .image_adapter import image_file_key, validate_image_names
@@ -15,11 +16,13 @@ from task_runner.executors.taobao_list_real import (
 
 
 COLOR_INPUT = 'input[placeholder="主色(必选)"]'
+FALLBACK_COLOR_INPUT = 'input:not([type]):not([placeholder*="备注"]),input[type="text"]:not([placeholder*="备注"])'
 COLOR_ROW = '.sell-color-item-wrap'
 COLOR_IMAGE = '.sell-color-option-image-upload img.image-item'
 COLOR_EMPTY = '.sell-color-option-image-empty'
 IMAGE_MENU = 'ul.sell-component-material-item-media-operator'
 COLOR_PROP = 'p-1627207'
+SALE_PROP_RE = re.compile(r'^p-[1-9][0-9]*$')
 EXIT_TEXT = '您本次执行的操作未提交生效，确认退出？'
 INPUTS_JS = """es => es.filter(e => !e.closest('.next-drawer')).map(e => ({
     name:e.name, type:e.type, placeholder:e.placeholder, value:e.value,
@@ -33,10 +36,61 @@ def fail(message, kind='mismatch'):
     raise DriverError(kind, message, module='sku_images')
 
 
-def model_colors(model):
-    """按真实属性身份归并同色多尺码；不把隐藏表格行当成额外颜色。"""
+def _sale_properties(model):
     if not isinstance(model, list) or not model:
         fail('SKU 当前模型为空或不是已知列表结构')
+    common, image_props = None, set()
+    for row in model:
+        if not isinstance(row, dict):
+            fail('SKU 行结构无法识别')
+        props = row.get('props')
+        if not isinstance(props, list) or any(not isinstance(p, dict) for p in props):
+            fail('SKU 规格属性无法识别')
+        names = [p.get('name') for p in props]
+        if (any(not isinstance(n, str) or not SALE_PROP_RE.fullmatch(n) for n in names)
+                or len(set(names)) != len(names) or not names):
+            fail('SKU 颜色属性身份缺失或不唯一')
+        if common is not None and common != set(names):
+            fail('SKU 颜色属性身份缺失或不唯一')
+        common = set(names)
+        image_props.update(p['name'] for p in props if 'img' in p or 'pix' in p)
+    if not common or image_props - common:
+        fail('SKU 颜色属性身份缺失或不唯一')
+    if len(image_props) > 1:
+        fail('SKU 模型存在多个带图销售属性，停止换图：' + '、'.join(sorted(image_props)))
+    return common, image_props
+
+
+def resolve_color_prop(model, *, prop_name=None, visible_names=None):
+    """只接受行间一致且唯一的带图销售属性；不按属性顺序猜测。"""
+    common, image_props = _sale_properties(model)
+    if prop_name is not None:
+        if not isinstance(prop_name, str) or prop_name not in common or image_props - {prop_name}:
+            fail('SKU 颜色属性身份缺失或不唯一')
+        return prop_name
+    if image_props:
+        return next(iter(image_props))
+    if visible_names is not None:
+        if not isinstance(visible_names, (set, frozenset, list, tuple)) or any(
+                not isinstance(name, str) or not name for name in visible_names):
+            fail('SKU 颜色属性身份缺失或不唯一')
+        visible = set(visible_names)
+        matches = []
+        for name in common:
+            texts = [p.get('text') for row in model for p in row['props'] if p['name'] == name]
+            if visible and all(isinstance(t, str) and t for t in texts) and set(texts) == visible:
+                matches.append(name)
+        if len(matches) == 1:
+            return matches[0]
+        fail('SKU 颜色属性身份缺失或不唯一')
+    if COLOR_PROP in common:
+        return COLOR_PROP
+    fail('SKU 颜色属性身份缺失或不唯一')
+
+
+def model_colors(model, *, prop_name=None, visible_names=None):
+    """按真实属性身份归并同色多尺码；不把隐藏表格行当成额外颜色。"""
+    prop_name = resolve_color_prop(model, prop_name=prop_name, visible_names=visible_names)
     result = {}
     identities = set()
     for row in model:
@@ -51,7 +105,7 @@ def model_colors(model):
         props = row.get('props')
         if not isinstance(props, list) or any(not isinstance(p, dict) for p in props):
             fail('SKU 规格属性无法识别')
-        color_props = [p for p in props if p.get('name') == COLOR_PROP]
+        color_props = [p for p in props if p.get('name') == prop_name]
         if len(color_props) != 1:
             fail('SKU 颜色属性身份缺失或不唯一')
         prop = color_props[0]
@@ -71,9 +125,10 @@ def model_colors(model):
     return result
 
 
-def check_model(before, after, replacements, *, drawer=False, expected_pix=None):
+def _check_model(before, after, replacements, *, drawer=False, expected_pix=None, prop_name=None):
     """仅允许目标颜色 img 和与源文件一致的 pix 改变，保护其他原字段。"""
-    prior, current = model_colors(before), model_colors(after)
+    prop_name = resolve_color_prop(before, prop_name=prop_name)
+    prior, current = model_colors(before, prop_name=prop_name), model_colors(after, prop_name=prop_name)
     if set(prior) != set(current) or len(before) != len(after):
         fail('SKU 颜色或行数发生变化')
     if set(replacements) - set(prior):
@@ -81,8 +136,8 @@ def check_model(before, after, replacements, *, drawer=False, expected_pix=None)
     for index, (old, new) in enumerate(zip(before, after)):
         expected = deepcopy(old)
         for prop in expected['props']:
-            if prop.get('name') == COLOR_PROP and prop['text'] in replacements:
-                actual_prop = next(p for p in new['props'] if p.get('name') == COLOR_PROP)
+            if prop.get('name') == prop_name and prop['text'] in replacements:
+                actual_prop = next(p for p in new['props'] if p.get('name') == prop_name)
                 if image_file_key(actual_prop.get('img')) != replacements[prop['text']]:
                     fail('SKU 颜色图片未按目标回填：' + prop['text'])
                 prop['img'] = actual_prop['img']
@@ -112,6 +167,99 @@ def check_model(before, after, replacements, *, drawer=False, expected_pix=None)
     return True
 
 
+def _diff_value(value):
+    """先去除所有 URL 查询/片段，再脱敏，最后裁剪；不截断后再脱敏。"""
+    from toolbox.report.diagnostics import diagnostic_data
+    value = diagnostic_data(value)
+    if isinstance(value, str):
+        def clean_url(match):
+            try:
+                parts = urlsplit(match.group(0))
+                return '{}{}{}'.format(parts.scheme + ':' if parts.scheme else '',
+                                      '//' + parts.netloc.rsplit('@', 1)[-1], parts.path)
+            except ValueError:
+                return '[无效URL]'
+        value = re.sub(r'(?:https?://|//)[^\s\"\'<>]+',
+                       clean_url, value)
+        return sanitize(value)[:300]
+    if isinstance(value, dict):
+        return {str(_diff_value(str(k))): _diff_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_diff_value(v) for v in value[:20]]
+    return value
+
+
+def explain_model_diff(before, after, replacements, *, drawer=False, expected_pix=None, prop_name=None):
+    """逐字段解释不被许可的变化，行号从 1 开始，返回值可直接写入诊断文件。"""
+    try:
+        prop_name = resolve_color_prop(before, prop_name=prop_name)
+    except DriverError:
+        prop_name = None
+    diffs = []
+    missing = '[字段缺失]'
+    def add(index, old_row, field, old, new):
+        props = old_row.get('props', []) if isinstance(old_row, dict) else []
+        props = props if isinstance(props, list) else []
+        label = ' / '.join(str(p.get('text', '')) for p in props if isinstance(p, dict))
+        private = re.search(r'cookie|token|password|passwd|pwd|secret|authorization|api.?key|session|credential|signature|(?:^|\.)(?:sign|key)$', field, re.I)
+        old, new = ('***', '***') if private else (_diff_value(old), _diff_value(new))
+        entry = dict(row_index=index + 1, sku_id=_diff_value(str(old_row.get('skuId', ''))) if isinstance(old_row, dict) else '',
+                     spec_label=_diff_value(label), kind='field_changed', field=_diff_value(field), before=old, after=new)
+        entry['summary'] = _diff_value('第 {row_index} 行 skuId={sku_id} [{spec_label}] {field}: {before!r} -> {after!r}'.format(**entry))
+        diffs.append(entry)
+    def walk(index, row, field, old, new):
+        if type(old) is type(new) and old == new:
+            return
+        if isinstance(old, dict) and isinstance(new, dict):
+            for key in sorted(set(old) | set(new), key=str):
+                walk(index, row, field + '.' + str(key) if field else str(key), old.get(key, missing), new.get(key, missing))
+        elif isinstance(old, list) and isinstance(new, list) and len(old) == len(new):
+            for i, (left, right) in enumerate(zip(old, new)):
+                walk(index, row, '{}[{}]'.format(field, i), left, right)
+        else:
+            add(index, row, field, old, new)
+    left = before if isinstance(before, list) else [before]
+    right = after if isinstance(after, list) else [after]
+    for index in range(max(len(left), len(right))):
+        old = left[index] if index < len(left) else {}
+        new = right[index] if index < len(right) else {}
+        expected = deepcopy(old)
+        if isinstance(expected, dict) and isinstance(new, dict):
+            props = expected.get('props')
+            actual_props = new.get('props')
+            for prop in props if isinstance(props, list) else []:
+                if (prop_name is None or not isinstance(prop, dict) or prop.get('name') != prop_name
+                        or not isinstance(prop.get('text'), str) or prop.get('text') not in replacements):
+                    continue
+                actual = next((p for p in (actual_props if isinstance(actual_props, list) else [])
+                               if isinstance(p, dict) and p.get('name') == prop_name), {})
+                color = prop['text']
+                key = replacements[color]
+                prop['img'] = actual.get('img') if image_file_key(actual.get('img')) == key else key
+                if expected_pix is not None and color in expected_pix and 'pix' in actual:
+                    prop['pix'] = expected_pix[color]
+            for field in set(new) - set(expected):
+                if (field in {'skuSpecification', 'skuTitle', 'skuUniqueName'} and new[field] is None
+                        or drawer and field == '_originalIndex' and type(new[field]) is int and new[field] == index):
+                    expected[field] = new[field]
+        walk(index, old, '', expected, new)
+    if not diffs:
+        add(0, left[0] if left else {}, 'model_identity', before, after)
+    return diffs
+
+
+def check_model(before, after, replacements, *, drawer=False, expected_pix=None, prop_name=None):
+    try:
+        return _check_model(before, after, replacements, drawer=drawer, expected_pix=expected_pix, prop_name=prop_name)
+    except DriverError as error:
+        diffs = explain_model_diff(before, after, replacements, drawer=drawer,
+                                   expected_pix=expected_pix, prop_name=prop_name)
+        enriched = DriverError(error.kind, _diff_value(str(error)) + '（' + '；'.join(d['summary'] for d in diffs[:3]) + '）',
+                               module='sku_images')
+        enriched.details = {'module': 'sku_images', 'diffs': diffs}
+        raise enriched from error
+
+
 def expected_mapping(item_id, material, keys):
     names = validate_image_names(item_id, 'sku_images', material)
     colors = material.payload['colors']
@@ -133,6 +281,7 @@ class SkuImageAdapter:
         validate_item_id(item_id, min_item_id_digits=1)
         self.page, self.item_id = page, item_id
         self.guard = guard
+        self._color_prop = None
         self.log = log or (lambda message: None)
         self.baseline = None
         self.drawer = None
@@ -181,7 +330,19 @@ class SkuImageAdapter:
         for index in range(await rows.count()):
             row = rows.nth(index)
             color = row.locator(COLOR_INPUT)
-            if await color.count() != 1 or not await color.is_visible():
+            count = await color.count()
+            if count > 1:
+                fail('页面颜色行输入框不唯一，停止换图')
+            if count == 0:
+                candidates = row.locator(FALLBACK_COLOR_INPUT)
+                visible = [candidates.nth(i) for i in range(await candidates.count())
+                           if await candidates.nth(i).is_visible()]
+                if len(visible) > 1:
+                    fail('页面颜色行输入框不唯一，停止换图')
+                if not visible:
+                    continue
+                color = visible[0]
+            if not await color.is_visible():
                 continue
             name = await color.input_value()
             if not name or name in found:
@@ -208,19 +369,48 @@ class SkuImageAdapter:
         if await self.page.locator('.next-drawer:visible').count():
             fail('存在未关闭的规格抽屉，停止读取主 SKU 结果')
         model = await read_current_field(self.page, 'sku')
-        colors = model_colors(model)
         rows = await self._visible_rows(self.page)
         edit = field.get_by_text('编辑规格', exact=True)
         if rows:
             route = 'inline'
+            prop = resolve_color_prop(model, prop_name=self._color_prop, visible_names=set(rows))
+            colors = model_colors(model, prop_name=prop)
             self._check_rows(rows, colors)
         elif await edit.count() == 1 and await edit.is_visible():
             route = 'drawer'
+            # 无 img/pix 且非默认属性时，必须从真实带图编辑行取得身份。
+            try:
+                prop = resolve_color_prop(model, prop_name=self._color_prop)
+            except DriverError:
+                common, image_props = _sale_properties(model)
+                if self._color_prop is not None or image_props or COLOR_PROP in common:
+                    raise
+                inputs = await self._inputs()
+                await self._open_drawer()
+                rows = await self._visible_rows(self.drawer)
+                prop = resolve_color_prop(model, visible_names=set(rows))
+                self._check_rows(rows, model_colors(model, prop_name=prop))
+                await self._cancel_drawer()
+                if await read_current_field(self.page, 'sku') != model or await self._inputs() != inputs:
+                    fail('取消规格读取后原 SKU 或表单值发生变化')
+            colors = model_colors(model, prop_name=prop)
         else:
             fail('当前 SKU 图片入口未接入；仅支持主页面颜色行或编辑规格抽屉', 'no_entry')
-        return {'entry': True, 'route': route, 'colors': list(colors),
+        self._color_prop = prop
+        return {'entry': True, 'route': route, 'colors': list(colors), 'color_prop': prop,
                 'images': list(colors.values()), 'model': model, 'inputs': await self._inputs(),
                 'sku_inputs': await field.locator('input,textarea').evaluate_all(INPUTS_JS)}
+
+    async def _open_drawer(self):
+        edit = self.page.locator('#sell-field-sku').get_by_text('编辑规格', exact=True)
+        await edit.scroll_into_view_if_needed()
+        await self.page.wait_for_timeout(800)
+        await self._check()
+        await edit.click()
+        await self.page.wait_for_timeout(1500)
+        self.drawer = self.page.locator('.next-drawer:visible')
+        if await self.drawer.count() != 1:
+            fail('编辑规格未打开唯一抽屉')
 
     @staticmethod
     def _check_rows(rows, colors):
@@ -244,22 +434,16 @@ class SkuImageAdapter:
         self._mapping = mapping
         self._other_before = await self._other_media()
         if baseline['route'] == 'drawer':
-            edit = self.page.locator('#sell-field-sku').get_by_text('编辑规格', exact=True)
-            await edit.scroll_into_view_if_needed()
-            await self.page.wait_for_timeout(800)
-            await self._check()
-            await edit.click()
-            await self.page.wait_for_timeout(1500)
-            self.drawer = self.page.locator('.next-drawer:visible')
-            if await self.drawer.count() != 1:
-                fail('编辑规格未打开唯一抽屉')
+            await self._open_drawer()
             self.scope = self.drawer
             self._drawer_inputs = await self.drawer.locator('input,textarea').evaluate_all(DRAWER_INPUTS_JS)
         else:
             self.scope = self.page
         await self._check()
         rows = await self._visible_rows(self.scope)
-        self._check_rows(rows, model_colors(baseline['model']))
+        prop = resolve_color_prop(baseline['model'], prop_name=baseline.get('color_prop'), visible_names=set(rows))
+        baseline['color_prop'] = self._color_prop = prop
+        self._check_rows(rows, model_colors(baseline['model'], prop_name=prop))
         if await self._inputs() != baseline['inputs']:
             fail('打开规格编辑区时原表单值发生变化')
         await self._check_other_media()
@@ -389,7 +573,7 @@ class SkuImageAdapter:
         current = await self._visible_rows(self.scope)
         if {k: v['url'] for k, v in current.items()} != {k: v['url'] for k, v in before.items()}:
             fail('新增 SKU 在外层确认前意外写入页面')
-        check_model(model_before, await read_current_field(self.page, 'sku'), {})
+        check_model(model_before, await read_current_field(self.page, 'sku'), {}, prop_name=self._color_prop)
         if await self._inputs() != self.baseline['inputs']:
             fail('新增 SKU 确认前原表单值发生变化')
         await self._check_other_media()
@@ -407,7 +591,7 @@ class SkuImageAdapter:
         await self._check()
         if {k: v['key'] for k, v in (await self._batch_rows(dialog)).items()} != wanted:
             fail('新增 SKU 确认前图片身份发生变化')
-        check_model(model_before, await read_current_field(self.page, 'sku'), {})
+        check_model(model_before, await read_current_field(self.page, 'sku'), {}, prop_name=self._color_prop)
         if await self._inputs() != self.baseline['inputs']:
             fail('等待新增 SKU 确认时原表单值发生变化')
         await self._check_other_media()
@@ -458,6 +642,7 @@ class SkuImageAdapter:
             applied[color] = expected['key']
             if self.drawer is None:
                 check_model(self.baseline['model'], await read_current_field(self.page, 'sku'), applied,
+                            prop_name=self.baseline.get('color_prop'),
                             expected_pix={name: item['pix'] for name, item in self._mapping.items()})
         if self.drawer is not None:
             await self._check()
@@ -484,19 +669,20 @@ class SkuImageAdapter:
         mapping = expected_mapping(self.item_id, material, expected_keys)
         current = await self.read()
         keys = {color: value['key'] for color, value in mapping.items()}
-        colors = model_colors(current['model'])
+        before = baseline or self.baseline
+        prop = (before or current).get('color_prop')
+        colors = model_colors(current['model'], prop_name=prop)
         if any(color not in colors or colors[color]['key'] != key for color, key in keys.items()):
             fail('SKU 颜色图回读与预传身份不一致')
-        before = baseline or self.baseline
         if before is not None:
             check_model(before['model'], current['model'], keys, drawer=before['route'] == 'drawer',
+                        prop_name=prop,
                         expected_pix={name: item['pix'] for name, item in mapping.items()})
             if before['sku_inputs'] != current['sku_inputs']:
                 fail('SKU 换图后规格表单输入或勾选项发生变化')
         return True
 
-    async def cancel(self):
-        """显式放弃规格抽屉；异常由调用者关掉本链接，不用全页首个确定。"""
+    async def _cancel_drawer(self):
         if self.drawer is None:
             return
         await self._check()
@@ -518,6 +704,12 @@ class SkuImageAdapter:
         if await self.page.locator('.next-drawer:visible').count() or await prompt.count():
             fail('放弃规格修改后抽屉或提示未关闭')
         self.drawer = None
+
+    async def cancel(self):
+        """显式放弃规格抽屉；异常由调用者关掉本链接，不用全页首个确定。"""
+        if self.drawer is None:
+            return
+        await self._cancel_drawer()
         result = await self.read()
         if result['model'] != self.baseline['model'] or result['inputs'] != self.baseline['inputs']:
             fail('取消规格修改后未恢复原 SKU 数据')

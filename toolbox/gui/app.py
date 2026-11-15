@@ -1019,6 +1019,9 @@ class ToolboxApp:
 
     def _build_settings(self):
         tab = self.tabs["设置"]
+        from toolbox.version import VERSION
+        ttk.Label(tab, text="淘宝链接优化工具 v" + VERSION).pack(anchor="w", pady=5)
+        ttk.Button(tab, text="运行环境自检", command=self.run_env_check).pack(anchor="w", pady=5)
         ttk.Label(tab, text="工作模式（任务和运行记录分别保存）").pack(anchor="w", pady=5)
         self.driver_var = tk.StringVar(value="fake")
         for value, label in (("fake", "模拟模式"), ("real", "真实模式")):
@@ -1056,6 +1059,10 @@ class ToolboxApp:
                   "真实模式会修改正在出售的链接。尺寸表目前只在一个类目、一个链接上验证过。",
                   wraplength=1000).pack(anchor="w", pady=20)
         self._browser_connection_changed()
+
+    def run_env_check(self):
+        self._send("env_check", callback=lambda report: messagebox.showinfo(
+            "运行环境自检", report['text'], parent=self.root))
 
     def _browser_connection_changed(self):
         self.browser_address_entry.configure(state="normal" if self.browser_connection.get() == "cdp" else "disabled")

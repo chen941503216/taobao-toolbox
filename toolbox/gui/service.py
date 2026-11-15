@@ -424,6 +424,10 @@ class ToolboxService:
             return self._store.add_note(args["item_id"], text.strip(), args.get("module"))
         if command == "settings_get":
             return self._settings_view(self._read_settings())
+        if command == "env_check":
+            from toolbox.core.env_check import collect_env_checks, format_env_report
+            report = await asyncio.to_thread(collect_env_checks, self.root_path)
+            return dict(report, text=format_env_report(report))
         if command == "shops_list":
             return self._mode_info()
         if command == "open_organizer":

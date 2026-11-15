@@ -13,6 +13,7 @@ from toolbox.report.baseline import _baseline_data
 from toolbox.report.excel import export_report_data, report_data
 from toolbox.report.visual import build_visual_data, render_visual_report
 from toolbox.state.store import safe_data, timestamp
+from toolbox.version import VERSION
 
 
 FORBIDDEN = frozenset(('browser_profile', 'cookies', 'cookie', 'local storage', 'session storage',
@@ -35,6 +36,37 @@ def diagnostic_data(value):
             return sanitize(_baseline_data(entry))
         return entry
     return clean(value)
+
+
+def save_driver_details(root, run_id, item_id, error):
+    """仅保存受支持的结构化 SKU 证据；拒绝目录穿越和链接资产。"""
+    details = getattr(error, 'details', None)
+    if not isinstance(details, dict) or details.get('module') != 'sku_images':
+        return None
+    if not re.fullmatch(r'[0-9]+', str(item_id)):
+        raise ValueError('宝贝ID不合法')
+    from toolbox.gui.data_layout import atomic_json
+    directory = run_directory(root, run_id)
+    target = checked_path(directory, directory / 'diagnostics' / (str(item_id) + '_sku_diff.json'))
+    clean = diagnostic_data(details)
+    # 同一品可能经历多次校验，保留每次失败，避免后一次覆盖首次原因。
+    if target.exists():
+        previous = json.loads(target.read_text(encoding='utf-8'))
+        clean = dict(clean, previous=diagnostic_data(previous))
+    atomic_json(target, clean)
+    return target
+
+
+def _json_diagnostics(directory):
+    folder = checked_path(directory, directory / 'diagnostics', directory=True, recursive=True)
+    if not folder.exists():
+        return []
+    result = []
+    for path in sorted(folder.iterdir()):
+        if re.fullmatch(r'[0-9]+_sku_diff\.json', path.name):
+            checked_path(directory, path)
+            result.append((path, diagnostic_data(json.loads(path.read_text(encoding='utf-8')))))
+    return result
 
 
 def _space_metadata(data_path, run):
@@ -92,13 +124,14 @@ def export_diagnostic_bundle(store, data_path, output_zip_path, *, run_id=None, 
         raise ValueError('找不到运行记录')
     run_dir = run_directory(directory / 'runs', run_id) if run_id else None
     manifest = diagnostic_data(dict(_space_metadata(directory, run), schema_version=1,
-        generated_at=timestamp(), python_version=platform.python_version(), operating_system=platform.platform(),
+        generated_at=timestamp(), toolbox_version=VERSION, python_version=platform.python_version(), operating_system=platform.platform(),
         run_id=run_id, privacy='无登录档案、设置、预传原图或原始尺码；报告重新脱敏生成'))
     events = store.list_events(run_id)
     events = diagnostic_data(events[-max_recent_events:] if max_recent_events else [])
     summary = diagnostic_data(report_data(store, run_id)) if run_id else {'run': None, 'items': [], 'details': []}
     include_pixels = bool(run) and not run['plan']['modules']['size_chart']['enabled']
     assets = _png_assets(run_dir, include_pixels) if run_dir else []
+    details = _json_diagnostics(run_dir) if run_dir else []
     # 校验被选报告路径但不复制原始 HTML / OOXML（其中可能夹带凭证/外链/尺码）。
     if run_dir:
         for name in ('report.xlsx', 'visual_report.html', 'summary.png'):
@@ -132,4 +165,7 @@ def export_diagnostic_bundle(store, data_path, output_zip_path, *, run_id=None, 
                 for path in assets:
                     checked_path(run_dir, path)
                     archive.writestr(prefix + path.relative_to(run_dir).as_posix(), image_bytes(path))
+                for path, data in details:
+                    archive.writestr(prefix + path.relative_to(run_dir).as_posix(),
+                                     json.dumps(data, ensure_ascii=False, indent=2))
     return target

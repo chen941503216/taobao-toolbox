@@ -439,6 +439,20 @@ class Engine:
                                      **({"submission_resolved": False} if task.item_id in self._submitted_ids else {}))
         return result
 
+    async def _driver_details(self, task, run_id, error):
+        if not getattr(error, 'details', None):
+            return
+        from toolbox.report.diagnostics import save_driver_details
+        try:
+            path = save_driver_details(self.run_dir, run_id, task.item_id, error)
+            if path:
+                await self._emit('sku_diff', run_id, item_id=task.item_id, module='sku_images',
+                                 message=str(error), diagnostic_path=str(path))
+        except Exception as exc:
+            # 留证失败不改变原始失败的事务/停批判定。
+            await self._emit('diagnostic_warning', run_id, item_id=task.item_id,
+                             message='SKU 差异留证失败：' + sanitize(exc))
+
     async def _validate_driver_materials(self, task, materials, run_id, attempts):
         """驱动专有限制在等待/开页前检查；不合格不进入页面重试。"""
         try:
@@ -640,6 +654,7 @@ class Engine:
                 return self._finish_item(task, run_id, "pending", "用户停止，本链接未提交", attempt)
             except Exception as exc:
                 error = exc if isinstance(exc, DriverError) else DriverError("timeout" if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) else "deterministic", str(exc))
+                await self._driver_details(task, run_id, error)
                 attention = error.kind in ATTENTION_KINDS or error.kind == "mandatory_fields"
                 if error.kind in ("captcha", "slider"):
                     self._verification_count += 1
@@ -744,6 +759,7 @@ class Engine:
             except Exception as exc:
                 error = exc if isinstance(exc, DriverError) else DriverError("unknown", str(exc))
                 any_attention = True
+                await self._driver_details(task, run_id, error)
                 await self._result(task, module, "attention", run_id, reason=str(error), error_type=error.kind, action="readback", attempt=attempt,
                                    platform_text=str(error), screenshot_path=error.screenshot_path)
                 if error.kind in ATTENTION_KINDS:

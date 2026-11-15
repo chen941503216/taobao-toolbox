@@ -258,6 +258,7 @@ def test_desktop_actions_blocked_until_explicit_abort_or_conflict_clear(service_
         with pytest.raises(RuntimeError, match=message):
             cmd(service, command)
     assert request(server)[0] == 200
+    assert request(server, "POST", "/api/sync_tasks", {"scope": server.scope})[0] == 409
     with pytest.raises(RuntimeError, match=message):
         cmd(service, 'organizer_sync_tasks')
     assert request(server, 'POST', '/api/' + release, data)[0] == 200

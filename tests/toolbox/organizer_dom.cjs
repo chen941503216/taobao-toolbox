@@ -1,86 +1,176 @@
-// Standard Node only. Minimal DOM implements real tree/event semantics used by app.js;
-// innerHTML intentionally throws so malicious API strings cannot become markup.
+// Standard Node only. Tree/event fixture with an intentional unsafe-sink trap.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 class Element {
-  constructor(tag='div') { this.tagName=tag.toUpperCase();this.children=[];this.listeners={};this.dataset={};this.className='';this.value='';this._text='';this.checked=false; }
-  set textContent(value) { this._text=String(value);this.children=[]; }
-  get textContent() { return this._text+this.children.map(c=>c.textContent).join(''); }
+  constructor(tag = 'div') { this.tagName = tag.toUpperCase(); this.children = []; this.listeners = {}; this.dataset = {}; this.style = {}; this.className = ''; this.value = ''; this._text = ''; this.checked = false; this.scrollTop = 0; this.hidden = false; this.open = false; this.files = []; this.rect = {left:0,top:0,width:200,height:300}; }
+  set textContent(value) { this._text = String(value); this.children = []; }
+  get textContent() { return this._text + this.children.map(c => c.textContent).join(''); }
   set innerHTML(value) { throw new Error('Unsafe HTML sink'); }
-  appendChild(child) { this.children.push(child);return child; }
-  replaceChildren(...children) { this.children=children;this._text=''; }
-  addEventListener(name,fn) { this.listeners[name]=fn; }
-  setAttribute(name,value) { this[name]=value; }
-  get classList() { return {add:(name)=>{this.className+=' '+name;},contains:(name)=>this.className.split(' ').includes(name)}; }
+  appendChild(child) { this.children.push(child); child.parentNode = this; return child; }
+  replaceChildren(...children) { this.children = []; this._text = ''; children.forEach(child => this.appendChild(child)); }
+  addEventListener(name, fn) { (this.listeners[name] ||= []).push(fn); }
+  setAttribute(name, value) { this[name] = value; }
+  get classList() { const self = this; return {add:(...names) => { self.className = [...new Set([...self.className.split(' ').filter(Boolean), ...names])].join(' '); },remove:(...names) => { self.className = self.className.split(' ').filter(n => !names.includes(n)).join(' '); },contains:name => self.className.split(' ').includes(name)}; }
+  querySelectorAll(selector) { return walk(this).slice(1).filter(n => matches(n, selector)); }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  getBoundingClientRect() { return this.rect; }
+  scrollIntoView() { this.scrolled = true; }
+  showModal() { this.open = true; }
+  close() { this.open = false; return this.fire('close'); }
+  click() { this.clicked = true; if (!this.disabled) return this.fire('click'); }
+  fire(type, args = {}) { const event = {target:this,preventDefault(){this.prevented = true;},stopPropagation(){},...args}; return Promise.all((this.listeners[type] || []).map(fn => fn(event))); }
 }
-function walk(element) { return [element,...element.children.flatMap(walk)]; }
-function find(element,predicate) { return walk(element).find(predicate); }
-function button(element,text) { const node=find(element,e=>e.tagName==='BUTTON'&&e.textContent===text);assert.ok(node,`Button ${text} exists`);return node; }
-const ids={};['space','root','write-state','message','items','workspace','search','filter','refresh','catalog-file','catalog-sync','sync-tasks'].forEach(id=>ids[id]=new Element());ids.filter.value='all';
-const attack='<img src=x onerror=alert(1)>';
-function info(name) { return {name,relpath:'详情图/'+name,url:'/image?path='+encodeURIComponent(name),width:100,height:150,format:'JPEG',bytes:300,ratio_ok:true}; }
-const modules={};['images_34','images_11','long_image','video','detail','sku_images','size_chart'].forEach(name=>modules[name]={status:'no_material',reasons:[],files:[],ordered_files:[],disabled_files:[],untracked_files:[],warnings:[]});
-modules.detail={...modules.detail,status:'ready',files:['a.jpg','b.jpg','c.jpg',attack].map(info),ordered_files:['a.jpg','b.jpg','c.jpg'],disabled_files:[attack]};
-const row={folder_name:attack,bound:false,item_id:'',note:attack,catalog_match:{title:attack,colors:[attack]},candidates:[],loose_files:[],loose_count:0,png_count:0,untracked_count:0,modules};
-const state={space_name:attack,root:'/tmp/materials',scope:'scope-a',csrf_token:'csrf',write_locked:false,items:[row]};
-const requests=[];
-const context=vm.createContext({document:{getElementById:id=>ids[id],createElement:tag=>new Element(tag)},window:{addEventListener(){}},confirm:()=>true,
-  fetch:async(url,options)=>{requests.push([url,options]);return {ok:true,json:async()=>state};},console});
-vm.runInContext(fs.readFileSync(process.argv[2],'utf8'),context);
-const tick=()=>new Promise(resolve=>setImmediate(resolve));
-(async()=>{
-  await tick();
-  assert.equal(ids.space.textContent,attack);
-  assert.ok(ids.items.textContent.includes(attack));
-  const itemButton=find(ids.items,e=>e.tagName==='BUTTON');await itemButton.listeners.click();await tick();
-  const detail=find(ids.workspace,e=>e.tagName==='SECTION'&&e.textContent.includes('05　详情图分屏工作台'));
-  const grid=find(detail,e=>e.className==='grid');
-  const phone=find(detail,e=>e.className==='phone');
-  const names=()=>phone.children.map(n=>n.alt);
-  assert.deepEqual(names(),['a.jpg','b.jpg','c.jpg']);
-  // Shift selects a contiguous range, then drag the whole group ahead of the first slice.
-  let cards=grid.children;
-  cards[1].listeners.click({target:cards[1]});
-  cards=grid.children;cards[2].listeners.click({target:cards[2],shiftKey:true});
-  cards=grid.children;
-  let dragged='';const dataTransfer={setData:(type,value)=>dragged=value,getData:()=>dragged};
-  cards[1].listeners.dragstart({dataTransfer});
-  cards[0].listeners.drop({preventDefault(){},stopPropagation(){},dataTransfer});
-  assert.deepEqual(names(),['b.jpg','c.jpg','a.jpg']);
-  await button(grid.children[1],'设为首图').listeners.click();await tick();
-  assert.deepEqual(names(),['c.jpg','b.jpg','a.jpg']);
-  await button(grid.children[0],'禁用').listeners.click();await tick();
-  assert.deepEqual(names(),['b.jpg','a.jpg']);
-  const disabledCard=find(detail,e=>e.classList.contains('disabled')&&e.textContent.includes('c.jpg'));
-  await button(disabledCard,'启用并排到末尾').listeners.click();await tick();
-  assert.deepEqual(names(),['b.jpg','a.jpg','c.jpg']);
-  // Save carries complete enable/disable lists and a scope fence; uses only local URLs.
-  await button(detail,'保存顺序（零改名）').listeners.click();await tick();
-  const write=requests.find(([url])=>url==='/api/order');assert.ok(write);
-  const payload=JSON.parse(write[1].body);
-  assert.deepEqual(payload.ordered_files,['b.jpg','a.jpg','c.jpg']);
-  assert.deepEqual(payload.disabled_files,[attack]);assert.equal(payload.scope,'scope-a');
-  assert.equal(write[1].headers['X-Organizer-Token'],'csrf');
-  assert.ok(requests.every(([url])=>url.startsWith('/api/')));
-  const css=fs.readFileSync(process.argv[3],'utf8');
-  assert.match(css,/\.phone\{width:375px/);assert.match(css,/\.phone img\{display:block;width:100%;height:auto;margin:0;padding:0;border:0/);
-  // Filter and search show only intended navigation rows without parsing HTML.
-  ids.filter.value='ready';ids.filter.listeners.change();assert.equal(ids.items.children.length,0);
-  ids.filter.value='all';ids.filter.listeners.change();ids.search.value='not-found';ids.search.listeners.input();assert.equal(ids.items.children.length,0);
-  // Web 只提取截图；三态指引和预览均保留，表格审核归桌面。
-  const chart=find(ids.workspace,e=>e.tagName==='SECTION'&&e.textContent.includes('07　提取尺码截图'));
-  assert.ok(chart.textContent.includes('审核尺码'));
-  assert.ok(!walk(chart).some(e=>e.tagName==='TABLE'));
-  assert.ok(!walk(chart).some(e=>e.tagName==='BUTTON'&&/OCR|审核通过/.test(e.textContent)));
-  const source=fs.readFileSync(process.argv[2],'utf8');
-  assert.ok(!/renderReview|review_save|api\('recognize'/.test(source));
-  for (const status of ['无截图','已提取，待回桌面端「审核尺码」识别确认','桌面端已审核通过']) {
-    modules.size_chart.review_status=status;
-    modules.size_chart.files=[info('尺码表.png')];
-    vm.runInContext('renderItem()',context);
-    assert.ok(ids.workspace.textContent.includes(status));
-    assert.ok(walk(ids.workspace).some(e=>e.tagName==='IMG'&&e.alt==='尺码表.png'));
-  }
-  console.log('organizer DOM contract passed: text escaping, Shift multiselect, drag group, first image, enable/disable, preview, scoped save, filters');
-})().catch(error=>{console.error(error);process.exitCode=1;});
+function matches(n, selector) {
+  if (selector === 'dialog[open]') return n.tagName === 'DIALOG' && n.open;
+  if (selector.startsWith('[data-')) { const name = selector.slice(6,-1).replace(/-([a-z])/g,(_, c) => c.toUpperCase()); return n.dataset[name] !== undefined; }
+  if (selector.startsWith('.')) return n.classList.contains(selector.slice(1));
+  return n.tagName === selector.toUpperCase();
+}
+function walk(n) { return [n,...n.children.flatMap(walk)]; }
+function find(n, predicate) { return walk(n).find(predicate); }
+function byClass(n, name) { const result = find(n, e => e.classList.contains(name)); assert.ok(result, 'class ' + name); return result; }
+function btn(n, text) { const result = find(n, e => e.tagName === 'BUTTON' && e.textContent === text); assert.ok(result, 'button ' + text); return result; }
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const clone = value => JSON.parse(JSON.stringify(value));
+const attack = '<img src=x onerror=alert(1)>';
+function info(name, module = 'detail', extra = {}) { return {name,relpath:(module === 'detail' ? '详情图/' : '主图1x1/') + name,url:'/image?path=' + encodeURIComponent(name) + '&v=1',width:100,height:150,format:'JPEG',bytes:300,ratio_ok:true,...extra}; }
+function item(name, revision) {
+  const modules = {};
+  ['images_34','images_11','long_image','video','detail','sku_images','size_chart'].forEach(module => { modules[module] = {status:'no_material',reasons:[],warnings:[],files:[],ordered_files:[],disabled_files:[],untracked_files:[],accepted_files:[],over_99_limit:false}; });
+  modules.images_11 = {...modules.images_11,status:'ready',files:[info('main.jpg','images_11')],ordered_files:['main.jpg'],accepted_files:['main.jpg']};
+  modules.detail = {...modules.detail,status:'ready',files:[info('a.jpg'),info('tall.jpg','detail',{too_tall:true}),info('b.jpg'),info('c.jpg'),info(attack)],ordered_files:['a.jpg','tall.jpg','b.jpg','c.jpg'],disabled_files:[attack],accepted_files:['a.jpg','b.jpg','c.jpg']};
+  modules.size_chart.review_status = '无截图';
+  return {folder_name:name,revision,bound:true,item_id:name,note:attack,catalog_match:{title:attack,colors:['黑/白','黑色','RED','red','CON','点.']},candidates:[],loose_files:[],loose_count:0,png_count:0,untracked_count:0,modules};
+}
+const ids = {};
+const html = fs.readFileSync(process.argv[2].replace(/app.js$/, 'index.html'),'utf8');
+for (const [,tag,id] of html.matchAll(/<([a-z]+)[^>]*\bid="([^"]+)"/g)) ids[id] = new Element(tag);
+for (const value of ['all','draft','invalid','ready']) { const option = new Element('option'); option.value = value; ids.filter.appendChild(option); }
+ids.filter.value = 'all'; ids['crop-confirm'].disabled = true;
+const backend = {space_name:attack,root:'/tmp/materials',scope:'scope-a',csrf_token:'csrf',write_locked:false,catalog_count:12,rollback_conflicts:[],active_uploads:[],items:[item('款A','rev-1'),item('款B','rev-b1')]};
+const requests = [], confirms = [], sessions = new Map(); let orderGate = null, failOrder = false, failBatch = null, rev = 1;
+function currentBackend(body) { const row = backend.items.find(r => r.folder_name === body.folder_name); assert.ok(row, 'frozen folder exists'); return row; }
+function response(result, status = 200) { return {ok:status === 200,status,json:async () => clone(result)}; }
+const windows = new Element('window');
+const context = vm.createContext({document:{getElementById:id => ids[id] || find(ids.workspace,e => e.id === id), createElement:tag => new Element(tag),querySelector:selector => Object.values(ids).find(n => matches(n,selector)) || null},window:windows,confirm:text => { confirms.push(text); return true; },console,Uint8Array,btoa:raw => Buffer.from(raw,'binary').toString('base64'),
+  fetch:async (url,options = {}) => {
+    const body = options.body && JSON.parse(options.body); requests.push({url,options,body});
+    if (url === '/api/state') return response(backend);
+    if (url.startsWith('/api/item?')) { const name = new URL('http://local' + url).searchParams.get('folder_name'); return response(backend.items.find(r => r.folder_name === name)); }
+    if (url.includes('catalog_search')) return response([]);
+    if (url === '/api/size-chart/candidates') return response([info('b.jpg','detail',{hit_words:['尺码']})]);
+    if (url === '/api/clear_conflict') { backend.rollback_conflicts = []; return response({cleared:['款A']}); }
+    if (!body) throw new Error('Unexpected GET ' + url);
+    assert.equal(body.scope,'scope-a'); assert.equal(options.headers['X-Organizer-Token'],'csrf');
+    const row = currentBackend(body);
+    if (url === '/api/upload_abort') { sessions.delete(body.batch_id); return response({aborted:true}); }
+    assert.equal(typeof body.expected_revision,'string'); assert.ok(body.op_id);
+    if (url === '/api/order' && orderGate) { const gate = orderGate; orderGate = null; await gate; }
+    if (url === '/api/order' && failOrder) { failOrder = false; row.revision = 'external-revision'; return response({error:'素材版本已改变'},409); }
+    assert.equal(body.expected_revision,row.revision, 'predecessor revision inherited');
+    if (url === '/api/order') {
+      const m = row.modules[body.module]; assert.equal(new Set([...body.ordered_files,...body.disabled_files]).size,m.files.length); m.ordered_files = [...body.ordered_files]; m.disabled_files = [...body.disabled_files]; m.untracked_files = []; m.accepted_files = m.ordered_files.filter(name => !m.files.find(f => f.name === name).too_tall); m.status = 'ready'; m.warnings = []; m.reasons = [];
+    } else if (url === '/api/clear') { const m = row.modules[body.module]; m.files = []; m.ordered_files = []; m.disabled_files = []; m.accepted_files = []; m.status = 'no_material'; }
+    else if (url === '/api/upload') {
+      if (body.batch_index === failBatch) { failBatch = null; return response({error:'分批校验失败'},400); }
+      if (body.batch_total > 1) { const files = sessions.get(body.batch_id) || []; files.push(...body.files); sessions.set(body.batch_id,files); if (body.batch_index < body.batch_total - 1) return response({staged:true,revision:row.revision}); body.files = files; sessions.delete(body.batch_id); }
+      const m = row.modules[body.module];
+      if (body.color_name) { m.files = [info(body.color_name + '.jpg','sku_images',{color_name:body.color_name})]; }
+      else if (body.mode === 'replace') { const old = m.files.find(n => n.name === body.target_file); old.url += '_new'; }
+      else { const names = body.files.map(f => f.filename); m.files.push(...names.map(n => info(n))); const at = body.mode === 'insert' ? m.ordered_files.indexOf(body.before_file) : m.ordered_files.length; m.ordered_files.splice(at,0,...names); m.accepted_files = m.ordered_files.filter(n => !m.files.find(f => f.name === n).too_tall); }
+    } else if (url === '/api/size-chart/extract') { row.modules.size_chart.files = [info('尺码表.png')]; row.modules.size_chart.review_status = '已提取，待回桌面端「审核尺码」识别确认'; }
+    else if (url === '/api/renumber') { /* fixture keeps names */ }
+    else throw new Error('Unexpected write ' + url);
+    row.revision = 'rev-' + (++rev); return response(row);
+  }});
+const source = fs.readFileSync(process.argv[2],'utf8'); vm.runInContext(source,context);
+const evaluate = code => vm.runInContext(code,context);
+async function idle() { for (let i = 0; i < 40; i++) { await tick(); if (!evaluate('queue.length || pumping')) return; } throw new Error('queue did not settle'); }
+function moduleBox(module) { const n = find(ids.workspace,e => e.dataset.module === module); assert.ok(n,'module ' + module); return n; }
+function card(name, module = 'detail') { const n = find(moduleBox(module),e => e.classList.contains('card') && e.dataset.filename === name); assert.ok(n, 'card ' + name); return n; }
+function phoneNames() { return byClass(moduleBox('detail'),'phone').children.filter(n => n.tagName === 'IMG').map(n => n.alt); }
+function transfer(files) { return {types:['Files'],files,items:[],getData(){return '';}}; }
+function file(name, size = 300) { return {name,size,type:'image/jpeg',_base64:'YWJj'}; }
+async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{dataTransfer,clientX:0,...extras}); await idle(); }
+(async () => {
+  await tick(); assert.equal(ids.space.textContent,attack); assert.equal(ids['catalog-count'].textContent,'商品索引 12 条'); assert.ok(ids.items.textContent.includes(attack));
+  await ids.items.children[0].click();
+  assert.equal(byClass(ids.workspace,'setup').open,false);
+  assert.equal(byClass(ids.workspace,'summary').children.length,7);
+  assert.equal(byClass(moduleBox('images_11'),'slots').children.length,5);
+  assert.deepEqual(phoneNames(),['a.jpg','b.jpg','c.jpg']);
+  assert.ok(moduleBox('detail').textContent.includes('启用 4 张 · 预检通过 3 张 · 跳过超长 1 张'));
+  const mode = find(moduleBox('detail'),e => e.tagName === 'SELECT'); mode.value = 'skipped'; await mode.fire('change'); assert.ok(byClass(moduleBox('detail'),'phone').textContent.includes('超长不上传')); mode.value = 'accepted'; await mode.fire('change');
+  // Delay first write: range drag then first-image enqueue, switch to B in flight.
+  await card('b.jpg').fire('click'); await card('c.jpg').fire('click',{shiftKey:true});
+  assert.ok(card('b.jpg').classList.contains('selected')); assert.ok(card('c.jpg').classList.contains('selected'));
+  let release; orderGate = new Promise(resolve => { release = resolve; });
+  let payload = ''; const internal = {types:['application/x-organizer-cards'],setData(type,value){payload = value;},getData(){return payload;}};
+  await card('b.jpg').fire('dragstart',{dataTransfer:internal});
+  const before = card('a.jpg'); await before.fire('dragover',{dataTransfer:internal,clientX:0}); assert.ok(before.classList.contains('drop-before')); await before.fire('drop',{dataTransfer:internal,clientX:0});
+  btn(card('c.jpg'),'首图').click(); // Intentionally do not await a queued request behind the gate.
+  await tick(); await ids.items.children[1].click(); assert.ok(ids.workspace.textContent.includes('款B'));
+  const bMarkup = ids.workspace.children.slice(); release(); await idle();
+  const orders = requests.filter(r => r.url === '/api/order'); assert.equal(orders.length,2);
+  assert.equal(orders[0].body.folder_name,'款A'); assert.equal(orders[1].body.folder_name,'款A'); assert.equal(orders[0].body.expected_revision,'rev-1'); assert.equal(orders[1].body.expected_revision,'rev-2'); assert.notEqual(orders[0].body.op_id,orders[1].body.op_id);
+  assert.equal(evaluate('state.items[0].revision'),'rev-3'); assert.equal(evaluate('current.folder_name'),'款B'); assert.deepEqual(ids.workspace.children,bMarkup,'other item view is not replaced');
+  await ids.items.children[0].click(); ids.workspace.scrollTop = 234; byClass(moduleBox('detail'),'phone').scrollTop = 86;
+  await btn(moduleBox('detail'),'撤销').click(); await idle(); assert.deepEqual(backend.items[0].modules.detail.ordered_files,['b.jpg','c.jpg','a.jpg','tall.jpg']); assert.equal(ids.workspace.scrollTop,234); assert.equal(byClass(moduleBox('detail'),'phone').scrollTop,86);
+  // Auto enable/disable and selection bulk actions; no explicit save.
+  await btn(card('c.jpg'),'禁用').click(); await idle(); assert.ok(backend.items[0].modules.detail.disabled_files.includes('c.jpg'));
+  const reserve = byClass(moduleBox('detail'),'reserve'); await btn(find(reserve,n => n.dataset.filename === 'c.jpg'),'启用并排到末尾').click(); await idle();
+  await card('a.jpg').fire('click'); await card('c.jpg').fire('click',{ctrlKey:true}); await btn(moduleBox('detail'),'移到最前').click(); await idle();
+  assert.ok(backend.items[0].modules.detail.ordered_files[0] === 'a.jpg');
+  // System drag hover must not read protected drag files until drop.
+  const hover = {types:['Files'],get files(){throw new Error('protected drag data accessed');}};
+  await card('a.jpg').fire('dragover',{dataTransfer:hover}); assert.ok(card('a.jpg').classList.contains('drop-replace'));
+  await drop(card('a.jpg'),transfer([file('replacement.webp')])); let uploads = requests.filter(r => r.url === '/api/upload'); assert.equal(uploads.at(-1).body.mode,'replace'); assert.equal(uploads.at(-1).body.target_file,'a.jpg');
+  assert.equal(btn(moduleBox('detail'),'撤销').disabled,true,'replacement invalidates history');
+  let gap = find(moduleBox('detail'),n => n.dataset.beforeFile === 'a.jpg'); await drop(gap,transfer([file('insert.jpg')])); assert.equal(requests.filter(r => r.url === '/api/upload').at(-1).body.before_file,'a.jpg');
+  const start = requests.length;
+  await drop(byClass(moduleBox('detail'),'dropzone'),transfer([file('large1.jpg',8*1024*1024),file('large2.jpg',8*1024*1024)]));
+  const batches = requests.slice(start).filter(r => r.url === '/api/upload'); assert.equal(batches.length,2); assert.equal(batches[0].body.batch_total,2); assert.equal(batches[0].body.batch_id,batches[1].body.batch_id); assert.deepEqual(batches.map(r => r.body.batch_index),[0,1]); assert.equal(batches[0].body.expected_revision,batches[1].body.expected_revision);
+  const split = evaluate('splitFiles(Array.from({length:51},(_,i)=>({name:i+".png",size:1}))).map(b=>b.length)'); assert.deepEqual(Array.from(split),[50,1]);
+  const count = requests.length; await drop(byClass(moduleBox('detail'),'dropzone'),transfer([file('folder',0)])); assert.equal(requests.length,count); assert.ok(ids.message.classList.contains('error'));
+  // Failure after hidden staging always requests abort, leaving formal files unchanged.
+  const filesBefore = clone(backend.items[0].modules.detail.files); failBatch = 1;
+  await drop(byClass(moduleBox('detail'),'dropzone'),transfer([file('bad1.jpg',8*1024*1024),file('bad2.jpg',8*1024*1024)])); assert.ok(requests.some(r => r.url === '/api/upload_abort')); assert.deepEqual(backend.items[0].modules.detail.files,filesBefore); assert.equal(sessions.size,0);
+  // Invalid and case-colliding cache slots have no picker/drop handlers.
+  for (const name of ['黑/白','RED','red','CON','点.']) { const slot = find(moduleBox('sku_images'),n => n.dataset.color === name); assert.ok(slot.classList.contains('readonly')); assert.ok(!slot.listeners.drop); assert.ok(!find(slot,n => n.type === 'file')); }
+  const black = find(moduleBox('sku_images'),n => n.dataset.color === '黑色'); await drop(black,transfer([file('black.png')])); const skuUpload = requests.filter(r => r.url === '/api/upload').at(-1); assert.equal(skuUpload.body.module,'sku_images'); assert.equal(skuUpload.body.color_name,'黑色');
+  // 409 cancels queued successors for A, refreshes A, and preserves sticky errors.
+  let releaseConflict; orderGate = new Promise(resolve => { releaseConflict = resolve; }); failOrder = true;
+  const initial = requests.filter(r => r.url === '/api/order').length;
+  btn(card('b.jpg'),'首图').click(); btn(card('c.jpg'),'首图').click(); await tick(); await ids.items.children[1].click(); const conflictBView = ids.workspace.children.slice(); releaseConflict(); await idle();
+  assert.equal(evaluate('current.folder_name'),'款B'); assert.deepEqual(ids.workspace.children,conflictBView,'conflict recovery leaves other item view intact');
+  assert.equal(requests.filter(r => r.url === '/api/order').length,initial+1); assert.equal(evaluate('state.items[0].revision'),'external-revision'); assert.ok(requests.some(r => r.url.startsWith('/api/item?'))); assert.ok(ids.message.classList.contains('error')); const sticky = ids.message.textContent;
+  evaluate('message("正在加载…")'); assert.equal(ids.message.textContent,sticky); await ids['dismiss-message'].click(); assert.equal(ids.message.textContent,'');
+  await ids.items.children[0].click();
+  // Thumbnail modifier clicks use the same range and multiselect semantics.
+  await card('a.jpg').querySelector('img').fire('click'); await card('b.jpg').querySelector('img').fire('click',{metaKey:true}); assert.ok(card('a.jpg').classList.contains('selected')); assert.ok(card('b.jpg').classList.contains('selected'));
+  // Clear supplies identity/version/op ID, with exact backup/online-skip disclosure.
+  await btn(moduleBox('images_11'),'清空本模块素材').click(); await idle(); const clear = requests.filter(r => r.url === '/api/clear').at(-1); assert.equal(clear.body.module,'images_11'); assert.ok(clear.body.expected_revision && clear.body.op_id); assert.match(confirms.at(-1),/1 个文件.*\.originals\/.*跑批跳过.*不删线上内容/);
+  // Preview and left card locate each other.
+  const phone = byClass(moduleBox('detail'),'phone'); await phone.children[0].click(); assert.ok(card(phone.children[0].alt).scrolled); const located = phone.children[0].alt; await card(located).querySelector('img').click(); assert.ok(find(byClass(moduleBox('detail'),'phone'),n => n.alt === located).scrolled);
+  // Three chart states, no table or Web review button. Visual crop waits for load.
+  for (const text of ['无截图','已提取，待回桌面端「审核尺码」识别确认','桌面端已审核通过']) { evaluate(`current.modules.size_chart.review_status = ${JSON.stringify(text)}; renderItem(true)`); assert.ok(moduleBox('size_chart').textContent.includes(text)); }
+  assert.ok(!walk(moduleBox('size_chart')).some(n => n.tagName === 'TABLE')); assert.ok(!walk(moduleBox('size_chart')).some(n => n.tagName === 'BUTTON' && /OCR|审核通过/.test(n.textContent)));
+  await btn(moduleBox('size_chart'),'框选提取').click(); assert.equal(ids['crop-dialog'].open,true); assert.equal(ids['crop-confirm'].disabled,true);
+  ids['crop-image'].naturalWidth = 1000; ids['crop-image'].naturalHeight = 1500; ids['crop-image'].onload();
+  await ids['crop-image'].fire('mousedown',{clientX:10,clientY:20}); await windows.fire('mousemove',{clientX:11,clientY:21}); assert.equal(ids['crop-confirm'].disabled,true);
+  await windows.fire('mouseup',{clientX:110,clientY:120}); assert.equal(ids['crop-confirm'].disabled,false);
+  await ids['crop-confirm'].click(); await idle(); const extract = requests.filter(r => r.url === '/api/size-chart/extract').at(-1); assert.deepEqual(extract.body.crop_box,[50,100,550,600]); assert.equal(extract.body.module,'size_chart');
+  // Focus, keyboard exclusions, counted filters, and conflict unlock are wired.
+  await btn(ids.workspace,'收起上方看板').click(); assert.equal(find(ids.workspace,n => n.id === 'panorama').hidden,true); await btn(ids.workspace,'展开上方看板').click();
+  await windows.fire('keydown',{key:'ArrowDown',target:ids.search}); assert.equal(evaluate('current.folder_name'),'款A'); ids['lightbox-dialog'].showModal(); await windows.fire('keydown',{key:'ArrowDown'}); assert.equal(evaluate('current.folder_name'),'款A'); ids['lightbox-dialog'].close(); await windows.fire('keydown',{key:'ArrowDown'}); assert.equal(evaluate('current.folder_name'),'款B');
+  ids.search.value = 'not-found'; await ids.search.fire('input'); assert.equal(ids.items.children.length,0); ids.search.value = ''; ids.filter.value = 'draft'; await ids.filter.fire('change'); assert.equal(ids.items.children.length,0); ids.filter.value = 'all'; await ids.filter.fire('change'); assert.match(ids.filter.children[0].textContent,/全部 \(2\)/);
+  backend.rollback_conflicts = [{folder_name:'款A',message:'incomplete',conflicts:['a.jpg']}]; await ids.refresh.click(); assert.equal(ids['clear-conflict'].hidden,false); await ids['clear-conflict'].click(); assert.equal(ids['clear-conflict'].hidden,true); assert.ok(requests.some(r => r.url === '/api/clear_conflict'));
+  // Module-wide invalid notice and explicit confirmation of newly discovered files.
+  await ids.items.children[0].click(); const detail = backend.items[0].modules.detail; detail.files.push(info('new.jpg')); detail.untracked_files = ['new.jpg']; detail.status = 'invalid'; detail.reasons = ['新增图片未确认']; detail.warnings = ['请确认新图']; detail.accepted_files = []; await ids.refresh.click(); assert.ok(byClass(moduleBox('detail'),'blocker').textContent.includes('新增图片未确认')); assert.deepEqual(phoneNames(),[]); await btn(moduleBox('detail'),'确认全部新图并启用').click(); await idle(); assert.ok(backend.items[0].modules.detail.ordered_files.includes('new.jpg'));
+  // Unsafe text is always text; static contracts are checked independently of event fixture.
+  for (const sink of ['innerHTML','outerHTML','insertAdjacentHTML','document.write','eval(']) assert.ok(!source.includes(sink),sink);
+  assert.ok(!/renderReview|review_save|api\('recognize'/.test(source)); assert.ok(!/https:\/\/|\son\w+\s*=/i.test(html));
+  const css = fs.readFileSync(process.argv[3],'utf8'); assert.match(css,/\.phone\{width:375px/); assert.match(css,/\.phone img\{display:block;width:100%;height:auto;margin:0;padding:0;border:0/);
+  console.log('DOM contract passed: revision chain, item isolation, undo, clear, upload splitting/abort, 409 cancellation, slots, preview, SKU safety, crop, XSS');
+})().catch(error => { console.error(error); process.exitCode = 1; });

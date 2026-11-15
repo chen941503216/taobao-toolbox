@@ -501,7 +501,10 @@ class ToolboxService:
                     except LockOccupied as exc:
                         raise OrganizerConflict(str(exc)) from None
                 if action == "sync_tasks":
-                    self._idle()
+                    try:
+                        self._idle()
+                    except RuntimeError as exc:
+                        raise OrganizerConflict(str(exc)) from None
                     return write()  # SQLite 只在服务线程访问。
                 self._organizer_write_jobs += 1
                 try:

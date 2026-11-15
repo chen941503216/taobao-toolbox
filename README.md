@@ -1,11 +1,11 @@
 # taobao-toolbox v0.7.0：淘宝链接优化工具
 
-用于已上架链接的安全局部替换：商品尺寸表、3:4/1:1 主图、宝贝长图、详情图、SKU 颜色图与单个宝贝讲解视频。阶段 7 已接入多店铺独立空间、本地素材整理台、无人值守挂机、回读验收画报和脱敏诊断包。
+用于已上架链接的安全局部替换：商品尺寸表、3:4/1:1 主图、宝贝长图、详情图、SKU 颜色图与单个宝贝讲解视频。阶段 7 已接入多店铺独立空间、本地素材整理台、无人值守挂机、回读验收画报和脱敏诊断包；阶段 8 H1/H2 完成离线安全加固、共享筛选/查询收敛及旧入口退役。
 
 ## 六步闭环
 
 1. 确认模式与目标店铺空间，加载本店任务、登录档案和商品索引。
-2. 加载原始素材目录，在本地 Web 整理台完成花名绑 ID、PNG 转 JPG、比例分流、拖拽排序、SKU 映射和尺码审核。
+2. 加载原始素材目录，在本地 Web 整理台完成花名绑 ID、PNG 转 JPG、比例分流、拖拽排序、SKU 映射与尺码截图提取；回到 Tk 桌面端「审核尺码」完成 OCR、逐格确认、删行列/撤销。
 3. 选择启用模块与演练/逐品确认/自动方案，查看终态素材预检。
 4. 确认自检店铺后运行；同一链接所有模块处理完只提交一次。
 5. 按既定节奏挂机；单品业务异常安全关页，风控、掉登及回读异常停批并按配置通知。
@@ -43,16 +43,18 @@ macOS/开发环境：
 powershell -ExecutionPolicy Bypass -File tools/build_windows_bundle.ps1 -PythonDir C:\Python311 -Version 0.7.0 -Zip
 ```
 
-默认从根 `.venv\Lib\site-packages` 取运行依赖；可指定 `-SitePackagesDir`。`-EmbedZip` 可叠加本地 3.11 x64 Embeddable ZIP，仍需完整 PythonDir 提供 Tk/标准库。没有网络下载或自动安装步骤。输出默认 `dist/taobao-toolbox-win64-v0.7.0/`，拒绝覆盖旧产物；自校验通过才交付。构建方法与边界见 [交付说明](docs/toolbox/阶段7-任务包E与A-交付说明.md)。
+默认从根 `.venv\Lib\site-packages` 取运行依赖；可指定 `-SitePackagesDir`。`-EmbedZip` 可叠加本地 3.11 x64 Embeddable ZIP，仍需完整 PythonDir 提供 Tk/标准库。没有网络下载或自动安装步骤。输出默认 `dist/taobao-toolbox-win64-v0.7.0/`，拒绝覆盖旧产物；自校验通过才交付。构建方法与边界见 [交付说明](docs/archive/toolbox/阶段7-任务包E与A-交付说明.md)。
 
 ## 文档导航
 
 - [完整使用说明](docs/toolbox/使用说明.md)、[当前交接与待办](docs/toolbox/交接-剩余工作.md)
 - [v3 规划](docs/toolbox/规划书-v3.md)、[线上安全规则](docs/toolbox/规划书.md)
 - [演进日志与专题证据索引](CHANGELOG.md)、[真实页面探查记录](docs/toolbox/真实页面探查记录.md)
-- [Windows 历史验证](docs/toolbox/Windows验证记录.md)、[阶段 7 E 与 A 交付](docs/toolbox/阶段7-任务包E与A-交付说明.md)
+- [Windows 历史验证](docs/archive/toolbox/Windows验证记录.md)、[阶段 7 E 与 A 交付](docs/archive/toolbox/阶段7-任务包E与A-交付说明.md)
 
-`toolbox/` 是工具箱；`sizechart-tool/` 保留尺码独立入口；`services/`、`packages/`、`scripts/` 保留旧页面函数及新品跑批；`tests/toolbox/` 为离线回归。更新时替换程序目录，保留数据根目录、各店登录档案与台账。原命令行跑批及开发环境说明如下。
+`toolbox/` 是工具箱；`sizechart-tool/` 仅保留尺码 OCR/表格/模板及纯校验内核，独立 GUI、命令行生成器和同步上传入口已退役；`services/`、`packages/`、`scripts/` 保留旧页面函数及新品跑批；`tests/toolbox/` 为离线回归。更新时替换程序目录，保留数据根目录、各店登录档案与台账。原命令行跑批及开发环境说明如下。
+
+CLI 默认状态库为 `fake/state.sqlite3`；真实模式必须显式指定 `real/shops/<shop_id>/state.sqlite3` 与非空 `--expected-shop-name`（若店铺空间已登记或已绑定，还须匹配注册表与绑定店铺名），不能使用旧根库或模拟库。Web 候选扫描与桌面 OCR 共用一个后台线程，识别期间禁止开跑、切店或改素材。过程文档已归档到 `docs/archive/`，当前页面事实与历史证据分区阅读。交付见 [H1](docs/archive/阶段8-任务包H1-交付说明.md)、[H2](docs/archive/阶段8-任务包H2-交付说明.md)。
 
 ---
 
@@ -143,6 +145,6 @@ py -3.11 -m venv .venv
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-根目录的一条 pytest 命令会收集 `services/task-runner/tests` 和 `sizechart-tool/tests`，默认测试不启动浏览器、不访问网络。`sizechart-tool/requirements.txt` 保留，尺码表工具仍可按自己的 README 单独安装、运行和测试。
+根目录的一条 pytest 命令会收集 `services/task-runner/tests` 和 `sizechart-tool/tests`，默认测试不启动浏览器、不访问网络。尺码内核随工具箱统一安装、运行与测试，不再提供独立安装或启动入口。
 
 全仓 Python 源码须保持 Python 3.9 语法兼容；统一回归在 Python 3.11 下运行。

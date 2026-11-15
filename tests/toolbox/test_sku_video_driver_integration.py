@@ -15,7 +15,7 @@ from toolbox.drivers import real
 from toolbox.engine import Engine
 from toolbox.engine.driver import DriverError
 from toolbox.engine.plan import default_plan
-from toolbox.engine.real_gate import guard_driver_plan, MANUAL_CONFIRM_MODULES
+from toolbox.engine.real_gate import guard_driver_plan, AUTHORIZED_MODULES
 from toolbox.gui.mode_policy import module_states, selfcheck_text, validate_mode_plan
 from toolbox.gui.service import ToolboxService
 from toolbox.materials.precheck import precheck_module

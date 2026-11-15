@@ -158,7 +158,7 @@ function renderOrdered(row,module) {
       node.addEventListener('drop',event=>{event.preventDefault();event.stopPropagation();if(!infos.has(event.dataTransfer.getData('text/plain')))return;ordered=reorder(ordered,selected,name);changed();});
       const actions=el('div',undefined,'bar');
       append(actions,button('设为首图',()=>{ordered=[name,...ordered.filter(n=>n!==name)];changed();}),button('禁用',()=>{ordered=ordered.filter(n=>n!==name);disabled.push(name);selected.delete(name);if(anchor===name)anchor=null;changed();}));
-      if(detail)actions.appendChild(button('设为尺码表',()=>mutate('extract',{source_relpath:info.relpath})));
+      if(detail)actions.appendChild(button('设为尺码表',()=>mutate('size-chart/extract',{source_relpath:info.relpath})));
       append(node,actions);enabledArea.appendChild(node);
     });
     [...disabled,...untracked].forEach(name=>{
@@ -187,32 +187,19 @@ function renderSKU(row) {
   bar(box,button('应用 SKU 颜色命名',()=>mutate('sku',{mappings:mappings.filter(v=>v.field.value).map(({info,field})=>({source_relpath:info.relpath,color_name:field.value}))})));
 }
 function renderChart(row) {
-  const box=panel('07　尺码表识取与人工核对'),value=row.modules.size_chart;status(box,value);
+  const box=panel('07　提取尺码截图'),value=row.modules.size_chart;status(box,value);
   append(box,el('p',`审核状态：${value.review_status}`,'hint'));
   value.files.forEach(info=>{const node=img(info);node.className='chart-source';box.appendChild(node);});
-  const candidates=el('div'),review=el('div');
+  const candidates=el('div');
   bar(box,button('自动扫描详情图中的尺码表',async()=>{
-    candidates.replaceChildren();message('正在离线扫描，请稍候…');const results=await api('candidates',{folder_name:row.folder_name});
+    candidates.replaceChildren();message('正在离线扫描，请稍候…');const results=await api('size-chart/candidates',{folder_name:row.folder_name});
     if(!results.length)candidates.appendChild(el('p','未发现高频词候选，可在详情图直接点击“设为尺码表”。'));
-    results.forEach(info=>{const node=card(info),crop=input(JSON.stringify(info.suggested_crop_box || []),'[左,上,右,下]');append(node,el('p',(info.hit_words || []).join(' / ')+' '+(info.text_preview || info.error || '')),crop,button('按此裁剪框提取',()=>mutate('extract',{source_relpath:info.relpath,crop_box:JSON.parse(crop.value)})),button('整图提取',()=>mutate('extract',{source_relpath:info.relpath})));candidates.appendChild(node);});message('扫描完成，请核对候选图与裁剪范围。');
+    results.forEach(info=>{const node=card(info),crop=input(JSON.stringify(info.suggested_crop_box || []),'[左,上,右,下]');append(node,el('p',(info.hit_words || []).join(' / ')+' '+(info.text_preview || info.error || '')),crop,button('按此裁剪框提取',()=>mutate('size-chart/extract',{source_relpath:info.relpath,crop_box:JSON.parse(crop.value)})),button('整图提取',()=>mutate('size-chart/extract',{source_relpath:info.relpath})));candidates.appendChild(node);});message('扫描完成，请核对候选图与裁剪范围。');
   }));
   // 任何图片均可由款内相对路径指定，不能读取工作区外文件。
   const source=input('','指定款内图片相对路径，例如 详情图/03.jpg'),crop=input('','可选裁剪框 [左,上,右,下]');
-  bar(box,source,crop,button('提取指定图片为尺码表',()=>mutate('extract',{source_relpath:source.value,crop_box:crop.value?JSON.parse(crop.value):null})));
-  const weight=el('input');weight.type='checkbox';const weightLabel=append(el('label'),weight,el('span','体重原图为斤 → kg（÷2）'));
-  bar(box,weightLabel,button('OCR 识别并打开核对表',async()=>{
-    message('正在离线 OCR 识别…');const result=await api('recognize',{folder_name:row.folder_name,weight_jin_to_kg:weight.checked});renderReview(review,result,row.folder_name);message('请逐格核对红色可疑项与原图，确认后保存。');
-  }));
-  append(box,candidates,review);
-}
-function renderReview(parent,result,folder) {
-  parent.replaceChildren();const image=el('img');image.src=result.preview_png;image.alt='尺码表识别区域';image.className='review-preview';parent.appendChild(image);
-  const wrapper=el('div',undefined,'review-table'),table=el('table'),headers=[],rows=[];
-  const header=el('tr');result.headers.forEach(value=>{const field=input(value);headers.push(field);append(header,append(el('th'),field));});table.appendChild(header);
-  result.rows.forEach((values,r)=>{const line=el('tr'),fields=[];values.forEach((value,c)=>{const field=input(value);if(result.suspects.some(pair=>pair[0]===r && pair[1]===c))field.classList.add('suspect');fields.push(field);append(line,append(el('td'),field));});rows.push(fields);table.appendChild(line);});
-  append(wrapper,table);parent.appendChild(wrapper);
-  const confirmed=el('input');confirmed.type='checkbox';bar(parent,append(el('label'),confirmed,el('span','我已对照截图逐格人工核对，确认通过')));
-  bar(parent,button('人工确认通过并保存 尺码表.json',async()=>{if(!confirmed.checked)throw new Error('请先逐格核对并勾选人工确认');await mutate('review_save',{folder_name:folder,headers:headers.map(v=>v.value),rows:rows.map(row=>row.map(v=>v.value)),screenshot_sha256:result.screenshot_sha256,review_identity:result.review_identity,processing:result.processing,confirmed:true});},'primary'));
+  bar(box,source,crop,button('提取指定图片为尺码表',()=>mutate('size-chart/extract',{source_relpath:source.value,crop_box:crop.value?JSON.parse(crop.value):null})));
+  append(box,candidates,el('p','提取后同步任务，回到桌面端点击「审核尺码」完成 OCR、逐格确认、删行列/撤销与斤转 kg。运行控制与报告也在桌面端。','hint'));
 }
 $('search').addEventListener('input',renderItems);$('filter').addEventListener('change',renderItems);
 $('refresh').addEventListener('click',()=>run(async()=>{if(!dirty || confirm('放弃未保存的排序并刷新？')){drafts.clear();await refresh();}}));

@@ -68,5 +68,19 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
   // Filter and search show only intended navigation rows without parsing HTML.
   ids.filter.value='ready';ids.filter.listeners.change();assert.equal(ids.items.children.length,0);
   ids.filter.value='all';ids.filter.listeners.change();ids.search.value='not-found';ids.search.listeners.input();assert.equal(ids.items.children.length,0);
+  // Web 只提取截图；三态指引和预览均保留，表格审核归桌面。
+  const chart=find(ids.workspace,e=>e.tagName==='SECTION'&&e.textContent.includes('07　提取尺码截图'));
+  assert.ok(chart.textContent.includes('审核尺码'));
+  assert.ok(!walk(chart).some(e=>e.tagName==='TABLE'));
+  assert.ok(!walk(chart).some(e=>e.tagName==='BUTTON'&&/OCR|审核通过/.test(e.textContent)));
+  const source=fs.readFileSync(process.argv[2],'utf8');
+  assert.ok(!/renderReview|review_save|api\('recognize'/.test(source));
+  for (const status of ['无截图','已提取，待回桌面端「审核尺码」识别确认','桌面端已审核通过']) {
+    modules.size_chart.review_status=status;
+    modules.size_chart.files=[info('尺码表.png')];
+    vm.runInContext('renderItem()',context);
+    assert.ok(ids.workspace.textContent.includes(status));
+    assert.ok(walk(ids.workspace).some(e=>e.tagName==='IMG'&&e.alt==='尺码表.png'));
+  }
   console.log('organizer DOM contract passed: text escaping, Shift multiselect, drag group, first image, enable/disable, preview, scoped save, filters');
 })().catch(error=>{console.error(error);process.exitCode=1;});

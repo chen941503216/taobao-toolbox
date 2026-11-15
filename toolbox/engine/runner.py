@@ -23,6 +23,7 @@ from toolbox.report.visual import export_visual_report
 from .driver import ATTENTION_KINDS, DriverError
 from .plan import PlanError, default_plan, validate_plan
 from .real_gate import guard_driver_plan
+from .selection import module_done, select_tasks
 
 
 class _Stopped(Exception):
@@ -72,7 +73,7 @@ class Engine:
     def _manual_reason(self, item_id, reason):
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("人工操作原因必填")
-        if item_id not in {task.item_id for task in self.store.list_tasks()}:
+        if self.store.get_task(item_id) is None:
             raise ValueError("未登记宝贝ID：" + str(item_id))
         return reason.strip()
 
@@ -292,30 +293,13 @@ class Engine:
             for task in tasks:
                 self.store.upsert_task(task)
             self._unresolved_items = self.store.unresolved_submissions()
-            previous_items = {}
-            for previous in self.store.list_runs():
-                for item in self.store.list_run_items(previous["run_id"]):
-                    previous_items[item["item_id"]] = item
-            selected = set(selected_ids or [])
-            if scope == "selected" and selected.difference(ids):
-                raise ValueError("指定的宝贝ID不在任务列表：" + "、".join(sorted(selected.difference(ids))))
-            prepared = []
-            for task in tasks:
-                if scope == "selected" and task.item_id not in selected:
-                    continue
-                before_states = [self.store.get_module(task.item_id, m)["status"] for m in MODULE_ORDER
-                                 if plan["modules"][m]["enabled"]]
-                previously_failed = (any(s in ("failed", "invalid", "attention") for s in before_states)
-                                     or previous_items.get(task.item_id, {}).get("status") in ("failed", "invalid", "attention"))
-                if scope == "failed" and task.item_id not in self._unresolved_items and not previously_failed:
-                    continue
-                held = task.item_id in self._unresolved_items or "attention" in before_states
-                checks = None if held else self._prepare(task, plan)
-                states = [self.store.get_module(task.item_id, m)["status"] for m in MODULE_ORDER
-                          if plan["modules"][m]["enabled"]]
-                if scope == "unfinished" and task.item_id not in self._unresolved_items and states and all(s == "done" for s in states):
-                    continue
-                prepared.append((task, checks))
+            prepared = select_tasks(self.store, tasks, plan, self.prechecker, scope, selected_ids)
+            for selection in prepared:
+                if not selection.held:
+                    for module in MODULE_ORDER:
+                        if plan["modules"][module]["enabled"]:
+                            self.store.sync_fingerprint(selection.task.item_id, module,
+                                                        selection.checks[module].fingerprint)
             self._submitted_ids = set()
             self._verification_count = 0
             self._opened_items = 0
@@ -333,11 +317,12 @@ class Engine:
                 set_run_directory = getattr(self.driver, "set_run_directory", None)
                 if set_run_directory is not None:
                     set_run_directory(self.run_dir / run_id)
-                for task, checks in prepared:
+                for selection in prepared:
+                    task, checks = selection.task, selection.checks
                     await self._safe_point(run_id)
                     # 保留本次报告快照，但不占每日尝试名额、不开页。
                     active = [m for m in MODULE_ORDER if plan["modules"][m]["enabled"]]
-                    if task.item_id not in self._unresolved_items and active and all(self.store.get_module(task.item_id, m)["status"] == "done" for m in active):
+                    if task.item_id not in self._unresolved_items and active and all(module_done(self.store.get_module(task.item_id, m), checks[m]) for m in active):
                         await self._emit("item_skipped", run_id, item_id=task.item_id, result="done", message="素材未变，已完成模块不重跑")
                         self.store.record_item(run_id, task.item_id, "skipped", started_at=self.clock().isoformat(), counted=False,
                                                reason="素材未变，已完成模块不重跑", note=task.note,
@@ -352,7 +337,7 @@ class Engine:
                         continue
                     outcome = await self.run_item(task, plan, run_id, checks)
                     items.append(outcome)
-                    record = next(row for row in self.store.list_run_items(run_id) if row["item_id"] == task.item_id)
+                    record = self.store.get_run_item(run_id, task.item_id)
                     if record.get("counted"):
                         self._opened_items += 1
                         self._pacing_due = True
@@ -482,7 +467,7 @@ class Engine:
         ready = []
         for module in enabled:
             check = checks[module]
-            if self.store.get_module(task.item_id, module)["status"] == "done":
+            if module_done(self.store.get_module(task.item_id, module), check):
                 continue
             if check.status == "invalid":
                 invalid.append(module)
@@ -528,7 +513,7 @@ class Engine:
                     if rejected is not None:
                         return rejected
                     current, action = None, "open"
-                    record = next(row for row in self.store.list_run_items(run_id) if row["item_id"] == task.item_id)
+                    record = self.store.get_run_item(run_id, task.item_id)
                     pacing = plan["pacing"]
                     if not record.get("counted") and self.store.daily_count(self.clock().date()) >= pacing["daily_limit"]:
                         return self._finish_item(task, run_id, "pending", "已达到每日链接上限", attempt - 1, stop_batch=True)

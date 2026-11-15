@@ -7,10 +7,8 @@ from toolbox.engine.plan import default_plan
 
 
 REGISTRY_PATH = Path(__file__).resolve().parents[1] / "drivers" / "verified_modules.json"
-# 用户授权以逐品确认完成首次图片保存验证；不写入虚假的 verified 证据。
-MANUAL_CONFIRM_MODULES = frozenset(("images_34", "images_11", "long_image", "detail"))
-# 2026-11-14 用户明确要求取消仅演练并开启自动提交；不伪造 verified 证据。
-AUTO_SUBMIT_MODULES = MANUAL_CONFIRM_MODULES | frozenset(("sku_images", "video"))
+# 2026-11-14 用户授权已接入媒体模块逐品确认或自动提交；不伪造验证证据。
+AUTHORIZED_MODULES = frozenset(("images_34", "images_11", "long_image", "detail", "sku_images", "video"))
 
 
 def real_pacing_errors(plan):
@@ -43,7 +41,7 @@ def verified_modules(path=None):
 
 def submission_modules(path=None):
     """登记仍严格读取；用户授权不等于完成真实保存验证。"""
-    return verified_modules(path) | AUTO_SUBMIT_MODULES
+    return verified_modules(path) | AUTHORIZED_MODULES
 
 
 def guard_driver_plan(driver, plan, registry_path=None):
@@ -61,7 +59,7 @@ def guard_driver_plan(driver, plan, registry_path=None):
         allowed = submission_modules(registry_path)
         unverified = [name for name in enabled if name not in allowed]
         if unverified:
-            problems.append("以下模块尚未在真实页面验证；未登记图片请使用逐品确认或演练，其他模块只允许演练：{}".format(
+            problems.append("以下模块没有提交授权或真实保存验证登记，请改用演练：{}".format(
                 "、".join("{}({})".format(MODULE_LABELS[name], name) for name in unverified)))
     if problems:
         raise ValueError("；".join(problems))

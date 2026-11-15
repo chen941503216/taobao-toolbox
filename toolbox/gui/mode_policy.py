@@ -5,7 +5,7 @@ from pathlib import Path
 
 from toolbox.core.browser import BrowserSettings
 from toolbox.engine.plan import PlanError
-from toolbox.engine.real_gate import real_pacing_errors, MANUAL_CONFIRM_MODULES, AUTO_SUBMIT_MODULES
+from toolbox.engine.real_gate import real_pacing_errors, AUTHORIZED_MODULES
 from toolbox.models import MODULE_LABELS, MODULE_ORDER
 
 
@@ -18,8 +18,7 @@ REAL_MODE_CONFIRMATION = (
 def module_states(implemented, verified):
     return {name: ("unavailable" if name not in implemented else
                    "verified" if name in verified else
-                   "authorized" if name in AUTO_SUBMIT_MODULES else
-                   "manual" if name in MANUAL_CONFIRM_MODULES else "dry") for name in MODULE_ORDER}
+                   "authorized" if name in AUTHORIZED_MODULES else "dry") for name in MODULE_ORDER}
 
 
 def filter_real_plan(plan, states):
@@ -40,8 +39,7 @@ def validate_mode_plan(plan, driver="fake", states=None, registry_error=""):
     states = states or {}
     enabled = [name for name in MODULE_ORDER if plan["modules"][name]["enabled"]]
     missing = [name for name in enabled if states.get(name, "unavailable") == "unavailable"]
-    unverified = [name for name in enabled if states.get(name) == "dry"
-                  or (states.get(name) == "manual" and plan["run_mode"] != "confirm")]
+    unverified = [name for name in enabled if states.get(name) == "dry"]
     errors = []
     if missing:
         errors.append("尚未接入真实驱动：{}；请取消勾选".format("、".join(MODULE_LABELS[name] for name in missing)))
@@ -49,7 +47,7 @@ def validate_mode_plan(plan, driver="fake", states=None, registry_error=""):
         if registry_error:
             errors.append(registry_error + "；请由维护人员检查验证登记，或改成演练")
         if unverified:
-            errors.append("{}尚未完成真实保存验证；图片请使用逐品确认或演练，其他模块请取消勾选".format("、".join(MODULE_LABELS[name] for name in unverified)))
+            errors.append("{}没有提交授权或真实保存验证登记，请改用演练".format("、".join(MODULE_LABELS[name] for name in unverified)))
     errors.extend(real_pacing_errors(plan))
     if errors:
         raise PlanError(errors)

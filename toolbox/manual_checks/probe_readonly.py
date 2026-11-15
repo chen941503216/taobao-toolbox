@@ -52,7 +52,7 @@ async def probe(item_id, cdp_url):
         if risk:
             raise ValueError("发现验证码/风控，停止只读探查：" + str(risk))
         report["page_ready"] = True
-        # 来源：taobao_flow._open_publish_and_upload；保留原 60000ms 可见等待。
+        # 历史来源（H2 已退役同步壳）：taobao_flow._open_publish_and_upload；保留原 60000ms 可见等待。
         # 只读探查不能调用 _dismiss_overlays；遮挡也如实报告。
         button = page.locator("button.upload-button")
         try:

@@ -90,7 +90,7 @@ async def wait_publish_ready(page, clock=time.monotonic):
         await page.wait_for_timeout(1500)
     else:
         raise DriverError('timeout', '90 秒内未跳转到发布/编辑页')
-    # 来源：sizechart-tool/uploader/taobao_flow.py::_open_publish_and_upload。
+    # 历史来源（H2 已退役）：sizechart-tool/uploader/taobao_flow.py::_open_publish_and_upload。
     await page.wait_for_load_state('domcontentloaded')
 
 
@@ -315,7 +315,7 @@ class RealDriver:
     def _target(self):
         if self.page is None:
             raise DriverError('add_failed', '没有打开编辑页')
-        # 来源：taobao_flow._verify_product_target；复用 product_id 纯逻辑。
+        # 历史来源（H2 已退役同步壳）：taobao_flow._verify_product_target；复用 product_id 纯逻辑。
         # 这是 URL 证据，不声称已核对 DOM 中的宝贝 ID（旧代码无该读取入口）。
         try:
             actual = product_id(self.page.url)
@@ -332,7 +332,7 @@ class RealDriver:
             raise DriverError('captcha', '页面或 iframe 出现验证码/风控元素：请人工处理后继续')
 
     async def _pause(self, lo, hi):
-        # 来源：taobao_flow._pause；原拟人停顿范围、毫秒取整不变。
+        # 历史来源（H2 已退役同步壳）：taobao_flow._pause；原拟人停顿范围、毫秒取整不变。
         await self.page.wait_for_timeout(int(self.random_uniform(lo, hi) * 1000))
 
     async def read_shop_name(self, timeout_ms=15000):
@@ -494,7 +494,7 @@ class RealDriver:
             if isinstance(exc, Exception) and self._preuploaded_keys:
                 error = await self._image_failure(exc, 'open')
             if self.page is not None:
-                # 来源：taobao_flow.upload 的演练关闭；默认不触发 beforeunload、不保存。
+                # 历史来源（H2 已退役同步壳）：taobao_flow.upload 的演练关闭；默认不触发 beforeunload、不保存。
                 try:
                     await self.page.close()
                 except Exception:
@@ -517,7 +517,7 @@ class RealDriver:
             self._guides_cleared = True
 
     async def _dismiss_overlays(self):
-        # 来源：sizechart-tool/uploader/taobao_flow.py::_dismiss_overlays。
+        # 历史来源（H2 已退役）：sizechart-tool/uploader/taobao_flow.py::_dismiss_overlays。
         # 选择器/等待原样保留；每次清障前额外调用既有 guard，绝不清掉已识别风控。
         page = self.page
         await page.wait_for_timeout(2000)
@@ -548,7 +548,7 @@ class RealDriver:
     async def _entry(self):
         self._target()
         await self._guard()
-        # 来源：taobao_flow._open_publish_and_upload；保留等待真实入口 60000ms。
+        # 历史来源（H2 已退役同步壳）：taobao_flow._open_publish_and_upload；保留等待真实入口 60000ms。
         button = self.page.locator('button.upload-button')
         try:
             await button.wait_for(state='visible', timeout=60000)
@@ -788,7 +788,7 @@ class RealDriver:
         return True
 
     async def _enable_range_mode(self, chart):
-        # 来源：sizechart-tool/uploader/taobao_flow.py::_enable_range_mode；脚本原样搬运。
+        # 历史来源（H2 已退役）：sizechart-tool/uploader/taobao_flow.py::_enable_range_mode；脚本原样搬运。
         range_fields = []
         for j, h in enumerate(chart.headers):
             if j == 0:
@@ -1019,18 +1019,12 @@ class RealDriver:
         await self._guard()
         if self._submitted:
             raise DriverError('unknown', '这个编辑副本已经尝试提交，禁止重复提交')
-        if self._sku_expected or self._video_expected:
-            # 与引擎共用用户授权；仍拒绝损坏登记，不改保存和回读判断。
-            from toolbox.engine.real_gate import submission_modules
-            pending_media = ({'sku_images'} if self._sku_expected else set()) | ({'video'} if self._video_expected else set())
-            if pending_media - submission_modules():
-                raise DriverError('not_verified', 'SKU 图片与视频尚未完成真实保存验证，本版仅允许演练')
         if self.expected_chart is None and not self._has_media_expectations():
             raise DriverError('add_failed', '没有已填入且核对过的尺寸表，拒绝提交')
-        # 来源：verification.pending_result；监听在点击前安装，旧提示不算本次保存。
+        # 保存监听在点击前安装，旧提示不算本次保存。
         self.pending = await pending_result(self.page, self.expected_chart, self.upload_path, '等待本次保存确认')
         self._before_errors = await self._mandatory_messages()
-        # 来源：taobao_flow.upload(submit=True)，只保留一次点击，绝无补填/重提。
+        # 历史来源（H2 已退役同步壳）：taobao_flow.upload(submit=True)，只保留一次点击，绝无补填/重提。
         button = self.page.get_by_role('button', name='提交宝贝信息')
         await button.scroll_into_view_if_needed()
         self._submitted = True
@@ -1043,7 +1037,7 @@ class RealDriver:
     async def confirm_saved(self):
         if self.pending is None or not self._submitted:
             return 'unknown'
-        # 来源：taobao_flow.upload 提交后的 30s/500ms 轮询；原 confirm_saved 的证据判定。
+        # 历史来源（H2 已退役同步壳）：taobao_flow.upload 提交后的 30s/500ms 轮询；原 confirm_saved 的证据判定。
         deadline = self.clock() + 30
         while self.clock() < deadline:
             if self.page is None or self.page.is_closed() or self.page.url != self.pending.edit_url:
@@ -1088,7 +1082,7 @@ class RealDriver:
             await self._preupload_page.close()
             self._preupload_page = None
         if self.page is not None:
-            # 来源：taobao_flow.upload 演练关闭；只关闭本驱动新建的标签页，不保存。
+            # 历史来源（H2 已退役同步壳）：taobao_flow.upload 演练关闭；只关闭本驱动新建的标签页，不保存。
             await self.page.close()
             self.page = None
         self._sku_adapter_instance = self._video_adapter_instance = None

@@ -18,8 +18,7 @@ from toolbox.core.validation import validate_item_id
 from toolbox.gui.data_layout import checked_path, atomic_json
 from toolbox.materials.order_manifest import (ORDERED_MODULES, inspect_module_order, natural_key,
     renumber_ordered_files, system_file, validate_filename, write_order_manifest, _schema)
-from toolbox.materials.precheck import (MaterialPrechecker, MaterialSettings, _FOLDERS, _RATIOS,
-                                       save_reviewed_chart)
+from toolbox.materials.precheck import (MaterialPrechecker, MaterialSettings, _FOLDERS, _RATIOS)
 from toolbox.materials.naming import content_fingerprint
 from toolbox.models import MODULE_ORDER, Task, ScanResult
 from .catalog import search_catalog
@@ -261,7 +260,7 @@ class MaterialWorkspace:
                     names = LONG_NAMES if module == 'long_image' else CHART_NAMES
                     value['files'] = [self._info(item, item / n, module) for n in names if (item / n).is_file()]
                     if module == 'size_chart':
-                        value['review_status'] = 'ready' if check.status == 'ready' else '未审核' if value['files'] else '无截图'
+                        value['review_status'] = '桌面端已审核通过' if check.status == 'ready' else '已提取，待回桌面端「审核尺码」识别确认' if value['files'] else '无截图'
                 elif module == 'video':
                     value['files'] = [{'name': p.name, 'bytes': p.stat().st_size} for p in check.files]
             except (OSError, ValueError) as exc:
@@ -554,52 +553,4 @@ class MaterialWorkspace:
                 if path.exists():
                     tx.backup(path)
             tx.write(item / '尺码表.png', output.getvalue())
-        return self.inspect_item(item.name)
-
-    def recognize_size_chart(self, folder_name, *, parser=None, crop_box=None, weight_jin_to_kg=False):
-        item = self._item(folder_name)
-        screenshot = self._chart(item)
-        from toolbox.gui.recognition import recognize_chart
-        from sizechart.parse_chart import parse_image
-        fingerprint = content_fingerprint(screenshot)
-        review = self._path(item / '尺码表.json')
-        identity = content_fingerprint(review) if review.exists() else None
-        result = recognize_chart(screenshot, parser or parse_image, crop_box=crop_box,
-                                 weight_jin_to_kg=weight_jin_to_kg, temporary_dir=item)
-        if content_fingerprint(screenshot) != fingerprint:
-            raise ValueError('识别期间尺码截图发生变化，请重新识别')
-        chart = result.pop('chart')
-        result.update(headers=list(chart.headers), rows=[list(r) for r in chart.rows],
-                      suspects=[list(pair) for pair in sorted(chart.suspects)], screenshot_sha256=fingerprint,
-                      review_identity={'sha256': identity})
-        return result
-
-    def _chart(self, item):
-        files = [item / n for n in CHART_NAMES if (item / n).exists()]
-        if len(files) != 1:
-            raise ValueError('请保留唯一尺码表.png 或 尺码表.jpg 截图')
-        return self._path(files[0])
-
-    def save_size_chart_review(self, folder_name, headers, rows, *, screenshot_sha256,
-                               review_identity, processing=None, confirmed=False):
-        if confirmed is not True:
-            raise ValueError('必须人工确认核对通过才能保存审核')
-        item = self._item(folder_name)
-        screenshot = self._chart(item)
-        review = self._path(item / '尺码表.json')
-        actual = {'sha256': content_fingerprint(review) if review.exists() else None}
-        if not screenshot_sha256 or content_fingerprint(screenshot) != screenshot_sha256 or actual != review_identity:
-            raise ValueError('截图或审核身份已变化，请重新识别并人工审核')
-        # 复用所有审核强校验；先备份旧审核，错误时恢复，不放宽格值或截图校验。
-        temporary = self._path(item / '尺码表.json.tmp')
-        with self._transaction(item) as tx:
-            if review.exists():
-                tx.backup(review)
-            if temporary.exists():
-                tx.backup(temporary)
-            tx.snapshot(temporary)
-            tx.snapshot(review)
-            save_reviewed_chart(screenshot, headers, rows, processing=processing)
-            if content_fingerprint(screenshot) != screenshot_sha256:
-                raise ValueError('保存期间截图变化，请重新审核')
         return self.inspect_item(item.name)

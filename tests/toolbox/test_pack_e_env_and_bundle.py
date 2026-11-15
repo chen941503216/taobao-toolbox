@@ -1,6 +1,5 @@
 """包 E 版本、自检、绿色包、文档入口：全离线安全门禁回归。"""
 from copy import deepcopy
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -300,18 +299,15 @@ def test_batch_and_powershell_entrypoints_use_portable_runtime_and_checks():
     assert 'Compress-Archive' in build and '$LASTEXITCODE' in build
 
 
-def test_document_links_exist_and_historical_cli_readme_unchanged():
+def test_all_live_document_relative_links_exist():
     from urllib.parse import unquote
-    for relative in ('README.md', 'CHANGELOG.md', 'docs/toolbox/使用说明.md', 'docs/toolbox/交接-剩余工作.md'):
+    for relative in ['README.md', 'CHANGELOG.md', 'AGENTS.md', 'docs/跑批说明.md'] + [str(p.relative_to(ROOT)) for p in (ROOT / 'docs/toolbox').glob('*.md')]:
         path = ROOT / relative
         text = path.read_text()
         for link in re.findall(r'\]\(([^)]+)\)', text):
             if '://' in link or link.startswith('#'): continue
             target = unquote(link.split('#', 1)[0])
             assert (path.parent / target).exists(), (relative, link)
-    # 独立固定摘要锁住原文下半部；不调用 Git 或联网。
-    bottom = (ROOT / 'README.md').read_text().split('# taobao-autolist：', 1)[1]
-    assert hashlib.sha256(bottom.encode()).hexdigest() == '70e03b7b490d9a59bbdd815cf925cd7c4c2ebbee6f29098cd263348efe1584bd'
 
 
 def test_runtime_output_cannot_recursively_include_itself(source_repo, runtime):
@@ -338,3 +334,16 @@ def test_gui_env_action_uses_service_result_without_ui_side_effects(monkeypatch)
     ToolboxApp.run_env_check(ui)
     assert calls == ['env_check']
     show.assert_called_once_with('运行环境自检', '体检结果', parent=ui.root)
+
+
+def test_real_repository_bundle_keeps_only_sizechart_kernel_and_active_docs():
+    files = {p.as_posix() for p in bundle.collect_bundle_files(ROOT)}
+    assert set(bundle.REQUIRED_FILES) <= files
+    sizechart = {p for p in files if p.startswith('sizechart-tool/')}
+    assert sizechart and all(p.startswith(('sizechart-tool/sizechart/', 'sizechart-tool/uploader/',
+                                          'sizechart-tool/template/')) for p in sizechart)
+    assert not any(p.endswith(('/browser.py','/taobao_flow.py')) for p in sizechart)
+    assert not any(p.startswith('docs/archive/') for p in files)
+    live = list((ROOT / 'docs/toolbox').glob('*.md'))
+    assert {p.name for p in live} == {'使用说明.md','规划书.md','规划书-v3.md','真实页面探查记录.md','交接-剩余工作.md'}
+    assert sum(p.stat().st_size for p in live) < 200_000

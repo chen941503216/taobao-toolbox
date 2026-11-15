@@ -29,6 +29,7 @@ REQUIRED_FILES = ('toolbox/__init__.py', 'toolbox/version.py', 'toolbox/gui/__ma
     'toolbox/drivers/real.py', 'toolbox/drivers/verified_modules.json', 'toolbox/core/env_check.py',
     'toolbox/organizer/static/index.html', 'toolbox/organizer/static/app.js', 'toolbox/organizer/static/app.css',
     'toolbox/assets/尺码模板.xls', 'sizechart-tool/template/崔婶儿尺码表模板.xls',
+    'sizechart-tool/sizechart/parse_chart.py', 'sizechart-tool/uploader/states.py', 'sizechart-tool/uploader/verification.py',
     'services/task-runner/task_runner/executors/taobao_list_real.py', 'scripts/preupload.py') + ALLOWED_FILES
 RUNTIME_FILES = ('runtime/python/python.exe', 'runtime/python/pythonw.exe', 'runtime/python/python311.dll')
 

@@ -81,7 +81,7 @@ async def test_engine_default_registry_is_unchanged(tmp_path, monkeypatch):
     driver = WiredDriver()
     with StateStore(tmp_path / "state.sqlite3") as store:
         engine = Engine(driver, store, lock_path=tmp_path / "run.lock")
-        with pytest.raises(ValueError, match="尚未在真实页面验证"):
+        with pytest.raises(ValueError, match="没有提交授权或真实保存验证登记"):
             await engine.run_batch([Task("1234567890123", tmp_path)], preset_plan("只传尺码表"))
         assert driver.calls == []
     assert reads == [real_gate.REGISTRY_PATH]

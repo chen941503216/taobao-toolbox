@@ -1,14 +1,11 @@
 """Fail closed when the live form or this submission's save evidence is missing."""
-import copy
 import re
-import threading
-import uuid
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from sizechart.parse_chart import Chart, normalize_size
-from .states import UploadError, UploadResult
+from .states import UploadError
 
 
 def product_id(url):
@@ -110,19 +107,8 @@ def assert_chart_matches(snapshot, chart):
     if len(expected) != len(chart.rows) or actual != expected:
         raise UploadError('商品尺寸表实际值与 Chart 不一致，未验证填入')
 
-
-def verify_filled(page, chart):
-    try:
-        assert_chart_matches(page.evaluate(FORM_READER), chart)
-    except UploadError:
-        raise
-    except Exception as exc:
-        raise UploadError(f'无法读取商品尺寸表，未验证填入：{exc}') from exc
-
-
-def pending_result(page, chart, path, message):
-    token = uuid.uuid4().hex
-    script = r"""token => { // sizechart-install-save-watch
+# 单一权威脚本；异步驱动在启用监听时绑定是否读取尺码表。
+SAVE_WATCH_INSTALL_JS = r"""token => { // sizechart-install-save-watch
       if (window.__sizechartSaveWatch) window.__sizechartSaveWatch.dispose();
       const readForm = FORM_FUNCTION;
       const state = {token, clicked: false, success: false, error: '', submitted: null, url: location.href};
@@ -156,48 +142,10 @@ def pending_result(page, chart, path, message):
       state.dispose = () => { observer.disconnect(); document.removeEventListener('click', onClick, true); };
       window.__sizechartSaveWatch = state;
       return true;
-    }""".replace('FORM_FUNCTION', FORM_READER)
-    try:
-        if page.evaluate(script, token) is not True:
-            raise UploadError('无法启用本次保存校验，请保留页面人工核对')
-    except UploadError:
-        raise
-    except Exception as exc:
-        raise UploadError(f'无法启用本次保存校验：{exc}') from exc
-    return UploadResult(message=message, page=page, path=str(path or ''),
-                        expected_chart=copy.deepcopy(chart), edit_url=page.url,
-                        product_id=product_id(page.url), verification_token=token,
-                        owner_thread=threading.get_ident())
+    }"""
 
-
-def confirm_saved(result):
-    if result.saved:
-        return result
-    if result.owner_thread != threading.get_ident():
-        raise UploadError('保存校验必须在原上传工作线程执行')
-    page = result.page
-    if page is None or page.is_closed():
-        raise UploadError('编辑页已关闭，无法验证保存；关闭页面不代表保存成功')
-    if page.url != result.edit_url:
-        raise UploadError('编辑页已导航，无法验证本次保存；跳转不代表保存成功')
-    try:
-        proof = page.evaluate("""() => { // sizechart-read-save-watch
+SAVE_WATCH_READ_JS = """() => { // sizechart-read-save-watch
           const s = window.__sizechartSaveWatch;
           return s ? {token:s.token, clicked:s.clicked, success:s.success, error:s.error,
                       submitted:s.submitted, url:s.url} : null;
-        }""")
-        if not proof or proof.get('token') != result.verification_token or proof.get('url') != result.edit_url:
-            raise UploadError('缺少本次商品保存校验记录，未验证保存')
-        if proof.get('error'):
-            raise UploadError(f'平台保存失败：{proof["error"]}')
-        if not proof.get('clicked') or not proof.get('success'):
-            raise UploadError('尚未检测到本次提交后的明确保存成功提示，请保存后再次检查')
-        assert_chart_matches(proof.get('submitted'), result.expected_chart)
-        verify_filled(page, result.expected_chart)
-    except UploadError:
-        raise
-    except Exception as exc:
-        raise UploadError(f'保存证据读取失败，未验证保存：{exc}') from exc
-    result.saved = True
-    result.message = '已核对尺码表并验证本次商品保存成功'
-    return result
+        }"""

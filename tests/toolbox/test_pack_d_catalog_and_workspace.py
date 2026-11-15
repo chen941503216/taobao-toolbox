@@ -212,24 +212,19 @@ def test_size_chart_candidate_scan_extract_invalidates_old_review(tmp_path):
     assert not list(item.glob('.ocr-*'))
 
 
-def test_chart_recognition_and_review_share_strong_validation_and_compare_identity(tmp_path):
-    from sizechart.parse_chart import Chart
-    ws,item=workspace(tmp_path,ITEM);image(item/'尺码表.png',(100,100))
-    def parser(path):
-        Path(path).relative_to(item)
-        return Chart(['尺寸','胸围'],[['S','100']])
-    result=ws.recognize_size_chart(item.name,parser=parser)
-    assert not list(item.glob('.sizechart-ocr-*'))
-    args={key:result[key] for key in ('screenshot_sha256','review_identity','processing')}
-    with pytest.raises(ValueError,match='人工确认'):ws.save_size_chart_review(item.name,result['headers'],result['rows'],**args)
-    ws.save_size_chart_review(item.name,result['headers'],result['rows'],confirmed=True,**args)
-    assert precheck_module(Task(ITEM,item),'size_chart').status=='ready'
-    with pytest.raises(ValueError,match='身份已变化'):ws.save_size_chart_review(item.name,result['headers'],result['rows'],confirmed=True,**args)
-    result=ws.recognize_size_chart(item.name,parser=lambda path:Chart(['尺寸','胸围'],[['S','100']]))
-    args={key:result[key] for key in ('screenshot_sha256','review_identity','processing')}
-    before=(item/'尺码表.json').read_bytes()
-    with pytest.raises(ValueError):ws.save_size_chart_review(item.name,['尺寸','胸围'],[['S']],confirmed=True,**args)
-    assert (item/'尺码表.json').read_bytes()==before
+def test_chart_status_guides_to_desktop_review_and_detects_screenshot_change(tmp_path):
+    from toolbox.materials.precheck import save_reviewed_chart
+    ws,item=workspace(tmp_path,ITEM)
+    def status():
+        return ws.inspect_item(item.name)['modules']['size_chart']['review_status']
+    assert status() == '无截图'
+    screenshot=image(item/'尺码表.png',(100,100))
+    assert '审核尺码' in status()
+    save_reviewed_chart(screenshot,['尺寸','胸围'],[['S','100']])
+    assert status() == '桌面端已审核通过'
+    image(screenshot,(120,100))
+    assert '审核尺码' in status()
+    assert not hasattr(ws,'recognize_size_chart') and not hasattr(ws,'save_size_chart_review')
 
 
 @pytest.mark.parametrize('attack',['traversal','absolute','symlink','hardlink','parent_symlink','root_symlink','hidden','review_tmp_link'])

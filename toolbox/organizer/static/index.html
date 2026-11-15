@@ -6,5 +6,5 @@
 <div class="toolbar"><label class="button">导入商品索引 CSV/XLSX<input id="catalog-file" type="file" accept=".csv,.xlsx" hidden></label><button id="catalog-sync">从本店历史留底同步商品 / 颜色</button><button id="sync-tasks">同步已绑目录到工具箱任务列表</button><button id="refresh">全部刷新预检</button></div>
 <p id="message" role="status" aria-live="polite">正在加载本地工作区…</p>
 <div class="layout"><aside><label for="search">查找款文件夹</label><input id="search" type="search" placeholder="目录 / ID / 标题"><label for="filter">状态筛选</label><select id="filter"><option value="all">全部</option><option value="draft">待绑 ID</option><option value="invalid">有红灯异常</option><option value="ready">可运行绿灯</option></select><p class="hint">灯序：3:4 · 1:1 · 长图 · 视频 · 详情 · SKU · 尺码表。灰灯表示无素材。</p><nav id="items" aria-label="款目录列表"></nav></aside><main id="workspace"><div class="empty">从左侧选择一款，开始整理。</div></main></div>
-<footer>整理仅写入本地素材和当前空间商品索引。调序后点击保存，再同步任务并回到桌面重新预检。原件保留在各款 .originals/ 中。</footer>
+<footer>Web 负责整理素材与提取尺码截图；桌面端「审核尺码」负责 OCR 与人工确认，运行控制与报告也在桌面端。整理仅写入本地素材和当前空间商品索引。调序后点击保存，再同步任务并回到桌面重新预检。原件保留在各款 .originals/ 中。</footer>
 </body></html>

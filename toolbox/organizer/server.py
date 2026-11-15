@@ -21,7 +21,7 @@ from .workspace import MaterialWorkspace, IMAGE_EXTENSIONS
 ASSETS = Path(__file__).parent / 'static'
 CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'"
 MAX_BODY = 24 * 1024 * 1024
-WRITE_ACTIONS = {'bind', 'convert', 'route', 'order', 'renumber', 'sku', 'extract', 'review_save',
+WRITE_ACTIONS = {'bind', 'convert', 'route', 'order', 'renumber', 'sku', 'extract',
                  'catalog_import', 'catalog_sync', 'sync_tasks'}
 
 
@@ -35,7 +35,7 @@ class OrganizerConflict(RuntimeError):
 
 class OrganizerServer:
     def __init__(self, material_root, space_path, *, space_name='模拟空间', write_guard=None,
-                 on_mutated=None, sync_tasks=None, request_handler=None, ocr_parser=None):
+                 on_mutated=None, sync_tasks=None, request_handler=None):
         self._lock = threading.RLock()
         self.token = secrets.token_urlsafe(32)
         self.cookie = secrets.token_urlsafe(32)
@@ -43,7 +43,6 @@ class OrganizerServer:
         self.on_mutated = on_mutated or (lambda: None)
         self.sync_tasks = sync_tasks
         self.request_handler = request_handler
-        self.ocr_parser = ocr_parser
         self._closed = False
         self.configure(material_root, space_path, space_name)
         owner = self
@@ -193,6 +192,7 @@ class OrganizerServer:
             self.scope = secrets.token_urlsafe(16)
 
     def request(self, action, data, readonly=False):
+        action = {'size-chart/candidates': 'candidates', 'size-chart/extract': 'extract'}.get(action, action)
         if readonly and action in WRITE_ACTIONS:
             raise ValueError('写操作必须使用 POST')
         if self.request_handler is not None:
@@ -254,16 +254,6 @@ class OrganizerServer:
                 return ws.scan_size_chart_candidates(folder)
             elif action == 'extract':
                 result = ws.extract_size_chart(folder, data['source_relpath'], crop_box=data.get('crop_box'))
-            elif action == 'recognize':
-                value = ws.recognize_size_chart(folder, parser=self.ocr_parser, crop_box=data.get('crop_box'),
-                                                weight_jin_to_kg=data.get('weight_jin_to_kg', False))
-                for name in ('preview_png', 'source_preview_png'):
-                    value[name] = 'data:image/png;base64,' + base64.b64encode(value[name]).decode('ascii')
-                return value
-            elif action == 'review_save':
-                result = ws.save_size_chart_review(folder, data['headers'], data['rows'],
-                    screenshot_sha256=data['screenshot_sha256'], review_identity=data['review_identity'],
-                    processing=data.get('processing'), confirmed=data.get('confirmed', False))
             else:
                 raise ValueError('未知整理台操作')
             if action in WRITE_ACTIONS:

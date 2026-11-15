@@ -1,1 +1,1 @@
-"""Offline regression tests; interactive examples live in manual_checks."""
+"""Offline kernel regression tests; opt-in checks live in toolbox/manual_checks."""

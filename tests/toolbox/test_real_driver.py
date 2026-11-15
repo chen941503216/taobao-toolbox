@@ -750,21 +750,28 @@ def test_real_driver_engine_dry_transaction_and_rejection(tmp_path, monkeypatch,
             assert state['error_type'] == 'template_rejected'
 
 
-def test_adapted_javascript_is_exactly_from_existing_sources():
-    """防止异步适配悄悄发明新选择器/监听逻辑；不运行这些 JavaScript。"""
-    from uploader import taobao_flow, verification
-    from toolbox.drivers import size_chart_verification
-
-    def constants(fn):
-        return [value for value in fn.__code__.co_consts if isinstance(value, str)]
-    for adapted, original, marker in [
-        (real.RealDriver._enable_range_mode, taobao_flow._enable_range_mode, 'querySelector'),
-        (size_chart_verification.pending_result, verification.pending_result, 'sizechart-install-save-watch'),
-        (size_chart_verification.read_save_proof, verification.confirm_saved, 'sizechart-read-save-watch'),
-    ]:
-        copied = [value for value in constants(adapted) if marker in value]
-        source = [value for value in constants(original) if marker in value]
-        assert copied == source
+def test_adapted_javascript_preserves_save_watch_structure_and_markers():
+    """单一脚本源仍保留点击后证据、旧成功提示排除与监听释放契约。"""
+    from uploader import verification
+    from toolbox.drivers import size_chart_verification as adapted
+    assert adapted.FORM_READER is verification.FORM_READER
+    assert adapted.SAVE_WATCH_INSTALL_JS is verification.SAVE_WATCH_INSTALL_JS
+    assert adapted.SAVE_WATCH_READ_JS is verification.SAVE_WATCH_READ_JS
+    script = verification.SAVE_WATCH_INSTALL_JS
+    for marker in ('sizechart-install-save-watch', 'MutationObserver', 'state.clicked',
+                   'seen.get(node) !== text', '!oldSuccess.has(text)', "state.error = text; state.success = false",
+                   "button.innerText.trim() !== '提交宝贝信息'", 'state.submitted = readForm()',
+                   "document.removeEventListener('click', onClick, true)", 'observer.disconnect()'):
+        assert marker in script
+    assert 'sizechart-read-save-watch' in verification.SAVE_WATCH_READ_JS
+    for field in ('token', 'clicked', 'success', 'error', 'submitted', 'url'):
+        assert field + ':s.' + field in verification.SAVE_WATCH_READ_JS
+    assert 'sizechart-read-form' in verification.FORM_READER
+    assert 'button.upload-button' in verification.FORM_READER
+    # 区间值勾选仍在异步驱动，保留唯一商品尺寸表范围定位。
+    import inspect
+    range_source = inspect.getsource(real.RealDriver._enable_range_mode)
+    assert 'querySelector' in range_source and 'button.upload-button' in range_source
 
 
 def test_upload_binding_uses_page_labels_order_and_reviewed_values():

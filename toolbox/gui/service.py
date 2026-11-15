@@ -22,6 +22,7 @@ from toolbox.core.browser import BrowserSettings, BrowserSession
 from toolbox.engine import Engine, FakeDriver, Fault
 from toolbox.engine.plan import checked_plan, default_plan, load_plan, save_plan
 from toolbox.engine.tasks import register_tasks
+from toolbox.engine.selection import select_tasks
 from toolbox.engine.driver import DriverError, ATTENTION_KINDS
 from toolbox.engine.real_gate import guard_driver_plan, verified_modules
 from toolbox.materials import import_tasks, scan_root
@@ -269,6 +270,8 @@ class ToolboxService:
             self._organizer.configure(self._organizer.workspace.root, target, self._organizer_space_name())
 
     async def _change_mode(self, mode, settings):
+        if self._review_jobs:
+            raise RuntimeError("尺码识别尚未结束，不能重建模式或浏览器配置")
         # Constructing BrowserSession/RealDriver is lazy. Validate the complete new
         # assembly before closing the active session or replacing persisted settings.
         configuration = self._build_mode(mode, settings["browser"], settings["active_shop_id"], settings["notification"])
@@ -362,10 +365,10 @@ class ToolboxService:
         return self.submit("organizer_request", action=action, data=data, readonly=readonly).result(timeout=300)
 
     def _task(self, item_id):
-        for task in self._store.list_tasks():
-            if task.item_id == item_id:
-                return task
-        raise ValueError("未登记宝贝ID：" + str(item_id))
+        task = self._store.get_task(item_id)
+        if task is None:
+            raise ValueError("未登记宝贝ID：" + str(item_id))
+        return task
 
     async def _confirm(self, evidence):
         evidence = copy.deepcopy(evidence)
@@ -432,6 +435,8 @@ class ToolboxService:
             return self._mode_info()
         if command == "open_organizer":
             self._idle()
+            if self._review_jobs:
+                raise RuntimeError("尺码识别尚未结束，不能切换素材目录")
             from toolbox.organizer.server import OrganizerServer
             from toolbox.organizer.workspace import MaterialWorkspace
             from toolbox.organizer.catalog import sync_catalog_from_space
@@ -445,7 +450,7 @@ class ToolboxService:
                     self._organizer = OrganizerServer(workspace.root, self.data_path,
                         space_name=self._organizer_space_name(), write_guard=self._organizer_write_guard,
                         on_mutated=self._organizer_mutated, sync_tasks=self._organizer_sync_tasks,
-                        request_handler=self._organizer_http_request, ocr_parser=self._ocr_parser)
+                        request_handler=self._organizer_http_request)
                 else:
                     self._organizer.configure(workspace.root, self.data_path, self._organizer_space_name())
                 self._save_settings({"material_root": str(workspace.root)})
@@ -485,18 +490,18 @@ class ToolboxService:
                         return self._organizer.perform(action, data, args.get("readonly", False))
                 except LockOccupied as exc:
                     raise OrganizerConflict(str(exc)) from None
-            if action in ("recognize", "candidates"):
+            if action == "candidates":
                 try:
                     self._idle()
                 except RuntimeError as exc:
                     raise OrganizerConflict(str(exc)) from None
-                if self._review_jobs:
-                    raise OrganizerConflict("尺码识别尚未结束")
-                self._organizer_jobs += 1
+                job = self._loop.run_in_executor(self._ocr_pool, self._organizer.perform,
+                                                  action, data, args.get("readonly", False))
+                self._review_jobs.add(job)
                 try:
-                    return await asyncio.to_thread(self._organizer.perform, action, data, args.get("readonly", False))
+                    return await job
                 finally:
-                    self._organizer_jobs -= 1
+                    self._review_jobs.discard(job)
             return await asyncio.to_thread(self._organizer.perform, action, data, args.get("readonly", False))
         if command in ("shop_create", "shop_rename", "shop_switch"):
             self._idle()
@@ -724,33 +729,14 @@ class ToolboxService:
 
     def _build_precheck(self, plan, scope, selected_ids):
         plan = self._validate_mode_plan(checked_plan(plan))
-        if scope not in ("all", "selected", "failed", "unfinished"):
-            raise ValueError("请选择有效运行范围")
-        tasks = self._store.list_tasks()
         selected = set(selected_ids or [])
-        if scope == "selected" and (not selected or selected - {t.item_id for t in tasks}):
-            raise ValueError("请先选择任务列表中的链接")
-        latest = {}
-        for run in self._store.list_runs():
-            latest.update({row["item_id"]: row for row in self._store.list_run_items(run["run_id"])})
-        unresolved = self._store.unresolved_submissions()
+        selections = select_tasks(self._store, self._store.list_tasks(), plan,
+                                  self._engine.prechecker, scope, selected)
         active = [m for m in MODULE_ORDER if plan["modules"][m]["enabled"]]
         rows, items, checks_by_id, identities = [], [], {}, []
         summary = {"runnable": 0, "skipped": 0, "invalid": 0, "total": 0}
-        for task in tasks:
-            if scope == "selected" and task.item_id not in selected:
-                continue
-            states = {m: self._store.get_module(task.item_id, m) for m in active}
-            failed = any(s["status"] in ("failed", "invalid", "attention") for s in states.values())
-            failed = failed or latest.get(task.item_id, {}).get("status") in ("failed", "invalid", "attention")
-            if scope == "failed" and task.item_id not in unresolved and not failed:
-                continue
-            checks = self._engine.prechecker(task)
-            done = lambda m: (states[m]["status"] == "done" and
-                              states[m]["fingerprint"] == checks[m].fingerprint)
-            held = task.item_id in unresolved or any(s["status"] == "attention" for s in states.values())
-            if scope == "unfinished" and not held and active and all(done(m) for m in active):
-                continue
+        for selection in selections:
+            task, checks = selection.task, selection.checks
             checks_by_id[task.item_id] = {}
             for module in active:
                 check = checks[module]
@@ -759,15 +745,7 @@ class ToolboxService:
                        "fingerprint": check.fingerprint}
                 rows.append(row)
                 checks_by_id[task.item_id][module] = copy.deepcopy(row)
-            if held:
-                status, reason = "skipped", "待人工，须先登记核查结论或重置；本次跳过"
-            elif any(checks[m].status == "invalid" for m in active):
-                status, reason = "invalid", "启用模块素材不合格，不会打开编辑页"
-            elif any(checks[m].status == "ready" and not done(m) for m in active):
-                status, reason = "runnable", "可以运行"
-            else:
-                status = "skipped"
-                reason = "有素材的启用模块已完成，其余无素材" if any(done(m) for m in active) else "没有可更换的素材或未启用模块"
+            status, reason = selection.status, selection.reason
             items.append({"item_id": task.item_id, "status": status, "reason": reason})
             identities.append((task.item_id, str(task.material_dir), task.note))
             summary[status] += 1

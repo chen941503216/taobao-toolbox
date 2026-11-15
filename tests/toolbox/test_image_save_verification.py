@@ -7,7 +7,6 @@ import pytest
 
 from toolbox.drivers import size_chart_verification as adapted
 from sizechart.parse_chart import Chart
-from uploader import verification as original
 from uploader.states import UploadError
 
 
@@ -62,29 +61,27 @@ def result_fields(result):
     return {key: value for key, value in vars(result).items() if key != 'page'}
 
 
-def test_size_chart_pending_result_matches_legacy_in_every_field_and_script(stable_token):
-    sync_page, async_page = SyncPage(), AsyncPage()
+def test_size_chart_pending_result_has_bound_identity_and_copied_chart(stable_token):
+    page = AsyncPage()
     chart = Chart(**deepcopy(SNAPSHOT))
-    expected = original.pending_result(sync_page, chart, '/output/table.xls', '等待保存')
-    actual = run(adapted.pending_result(async_page, chart, '/output/table.xls', '等待保存'))
-    assert result_fields(actual) == result_fields(expected)
-    assert actual.expected_chart is not chart
-    assert async_page.calls == sync_page.calls
-    assert actual.page is async_page
+    actual = run(adapted.pending_result(page, chart, '/output/table.xls', '等待保存'))
+    assert actual.expected_chart == chart and actual.expected_chart is not chart
+    assert actual.edit_url == URL and actual.product_id == '1099264469298'
+    assert actual.verification_token == 'same-token' and not actual.saved
+    assert actual.path == '/output/table.xls' and actual.message == '等待保存'
+    assert actual.page is page
     chart.rows[0][1] = '99'
     assert actual.expected_chart.rows[0][1] == '60'
+    assert page.calls == [(adapted.SAVE_WATCH_INSTALL_JS.replace('FORM_FUNCTION', adapted.FORM_READER), 'same-token')]
 
 
-def test_images_watch_is_identical_except_absent_form_reader(stable_token):
-    sync_page, async_page = SyncPage(), AsyncPage(allow_form=False)
-    original.pending_result(sync_page, Chart(**deepcopy(SNAPSHOT)), '', '等待保存')
-    actual = run(adapted.pending_result(async_page, None, '', '等待保存'))
-    script, token = async_page.calls[0]
-    assert script == sync_page.calls[0][0].replace(adapted.FORM_READER, '() => null')
-    assert token == 'same-token'
-    assert 'sizechart-read-form' not in script
-    assert actual.expected_chart is None
-    assert actual.product_id == '1099264469298'
+def test_images_watch_uses_shared_script_with_absent_form_reader(stable_token):
+    page = AsyncPage(allow_form=False)
+    actual = run(adapted.pending_result(page, None, '', '等待保存'))
+    script, token = page.calls[0]
+    assert script == adapted.SAVE_WATCH_INSTALL_JS.replace('FORM_FUNCTION', '() => null')
+    assert token == 'same-token' and 'sizechart-read-form' not in script
+    assert actual.expected_chart is None and actual.product_id == '1099264469298'
 
 
 def configure_proof(page, result, fault):
@@ -119,29 +116,23 @@ def configure_proof(page, result, fault):
         page.closed = True
 
 
-def outcome(call):
-    try:
-        value = call()
-        return ('success', result_fields(value))
-    except UploadError as error:
-        return ('error', str(error))
-
-
 @pytest.mark.parametrize('fault', [
     'none', 'closed', 'page_missing', 'navigation', 'thread', 'missing', 'token',
     'proof_url', 'not_clicked', 'no_success', 'failed', 'submitted_mismatch',
     'current_mismatch', 'already_saved',
 ])
-def test_size_chart_confirmation_is_identical_to_legacy(stable_token, fault):
-    sync_page, async_page = SyncPage(), AsyncPage()
-    chart = Chart(**deepcopy(SNAPSHOT))
-    expected = original.pending_result(sync_page, chart, 'table.xls', '等待保存')
-    actual = run(adapted.pending_result(async_page, chart, 'table.xls', '等待保存'))
-    configure_proof(sync_page, expected, fault)
-    configure_proof(async_page, actual, fault)
-    assert outcome(lambda: run(adapted.confirm_saved(actual))) == outcome(
-        lambda: original.confirm_saved(expected))
-    assert async_page.calls == sync_page.calls
+def test_size_chart_confirmation_requires_every_current_submission_proof(stable_token, fault):
+    page = AsyncPage()
+    result = run(adapted.pending_result(page, Chart(**deepcopy(SNAPSHOT)), 'table.xls', '等待保存'))
+    configure_proof(page, result, fault)
+    if fault in ('none', 'already_saved'):
+        assert run(adapted.confirm_saved(result)) is result and result.saved
+    else:
+        with pytest.raises(UploadError):
+            run(adapted.confirm_saved(result))
+        assert not result.saved
+    if fault == 'none':
+        assert [script for script, _ in page.calls[1:]] == [adapted.SAVE_WATCH_READ_JS, adapted.FORM_READER]
 
 
 @pytest.mark.parametrize('fault', [

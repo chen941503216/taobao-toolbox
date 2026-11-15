@@ -128,22 +128,84 @@ def test_organizer_mutations_require_single_instance_lock(service_factory,tmp_pa
         assert not (server.workspace.root/'1234567890123/主图1x1/.order.json').exists()
 
 
-def test_ocr_jobs_lock_start_and_switch_but_keep_stop_responsive(service_factory,tmp_path,monkeypatch):
+@pytest.mark.parametrize('first', ['candidates', 'ocr'])
+def test_candidate_scan_and_desktop_ocr_share_single_worker_and_shutdown_waits(service_factory,tmp_path,monkeypatch,first):
     import threading
     from sizechart.parse_chart import Chart
-    entered,release=threading.Event(),threading.Event()
-    def parser(path):
-        entered.set();assert release.wait(5)
-        return Chart(['尺寸','胸围'],[['S','100']])
-    service=service_factory(browser_opener=Mock(),ocr_parser=parser)
+    from toolbox.organizer.workspace import MaterialWorkspace
+    entered, release = threading.Event(), threading.Event()
+    active, peak, calls = 0, 0, []
+    def work(kind):
+        nonlocal active, peak
+        active += 1; peak = max(peak, active)
+        calls.append((kind, threading.get_ident()))
+        if len(calls) == 1:
+            entered.set(); assert release.wait(10)
+        active -= 1
+        return Chart(['尺寸','胸围'],[['S','100']]) if kind == 'ocr' else []
+    monkeypatch.setattr(MaterialWorkspace,'scan_size_chart_candidates',lambda *args: work('candidates'))
+    service=service_factory(browser_opener=Mock(),ocr_parser=lambda path: work('ocr'))
     material=root(tmp_path);Image.new('RGB',(60,60)).save(material/'1234567890123/尺码表.png')
     cmd(service,'open_organizer',root=str(material));server=service._organizer
-    future=service.submit('organizer_request',action='recognize',data={'folder_name':'1234567890123'},readonly=False)
+    cmd(service,'organizer_sync_tasks')
+    def submit(kind):
+        return (service.submit('ocr',item_id='1234567890123',force_ocr=True) if kind == 'ocr' else
+                service.submit('organizer_request',action='candidates',data={'folder_name':'1234567890123','scope':server.scope},readonly=False))
+    first_job=submit(first)
     try:
         assert entered.wait(5)
+        second_job=submit('ocr' if first == 'candidates' else 'candidates')
+        cmd(service,'capabilities')  # 已排队命令均已进入事件循环。
+        assert len(service._review_jobs)==2 and len(calls)==1
         assert cmd(service,'stop')['action']=='stop'
-        with pytest.raises(RuntimeError,match='正在运行'):cmd(service,'mode_switch',driver='real',confirmed=True)
+        with pytest.raises(RuntimeError,match='尺码识别'):
+            cmd(service,'settings_save',settings={'browser': {'connection':'cdp','cdp_url':'http://127.0.0.1:19222','channel':None}})
+        with pytest.raises(RuntimeError,match='尺码识别'):cmd(service,'mode_switch',driver='real',confirmed=True)
+        with pytest.raises(RuntimeError,match='尺码识别'):cmd(service,'start')
+        with pytest.raises(RuntimeError,match='尺码识别'):cmd(service,'open_organizer',root=str(material))
         assert request(server,'POST','/api/convert',{'folder_name':'1234567890123','scope':server.scope})[0]==409
-    finally:release.set()
-    result=future.result(timeout=10)
-    assert result['headers']==['尺寸','胸围'] and service._organizer_jobs==0
+        closing=service.close()
+        assert not closing.done()
+    finally:
+        release.set()
+    first_job.result(timeout=10);second_job.result(timeout=10);closing.result(timeout=10)
+    assert peak==1 and len({thread for _,thread in calls})==1
+    assert [kind for kind,_ in calls]==[first,'ocr' if first == 'candidates' else 'candidates']
+    assert not service._review_jobs and not server.thread.is_alive()
+
+
+def test_candidate_error_cleans_review_tracking(service_factory,tmp_path,monkeypatch):
+    from toolbox.organizer.workspace import MaterialWorkspace
+    service=service_factory(browser_opener=Mock())
+    cmd(service,'open_organizer',root=str(root(tmp_path)))
+    def broken(*args):
+        raise ValueError('OCR 扫描失败')
+    monkeypatch.setattr(MaterialWorkspace,'scan_size_chart_candidates',broken)
+    with pytest.raises(ValueError,match='扫描失败'):
+        cmd(service,'organizer_request',action='candidates',data={'folder_name':'1234567890123'},readonly=False)
+    assert not service._review_jobs
+    assert cmd(service,'organizer_sync_tasks')['imported']==1
+
+
+@pytest.mark.parametrize('action',['recognize','review_save','size-chart/recognize','size-chart/review'])
+def test_retired_web_review_routes_rejected_without_mutation(service_factory,tmp_path,action):
+    service=service_factory(browser_opener=Mock())
+    material=root(tmp_path);screenshot=material/'1234567890123/尺码表.png'
+    Image.new('RGB',(60,60)).save(screenshot)
+    before=screenshot.read_bytes()
+    cmd(service,'open_organizer',root=str(material));server=service._organizer
+    response=request(server,'POST','/api/'+action,{'folder_name':'1234567890123','scope':server.scope})
+    assert response[0]==400 and screenshot.read_bytes()==before
+    assert not screenshot.with_suffix('.json').exists()
+
+
+def test_chart_namespaced_routes_scan_and_extract(service_factory,tmp_path,monkeypatch):
+    from toolbox.organizer.workspace import MaterialWorkspace
+    service=service_factory(browser_opener=Mock())
+    material=root(tmp_path);source=material/'1234567890123/详情图/source.jpg'
+    source.parent.mkdir();Image.new('RGB',(100,100)).save(source)
+    monkeypatch.setattr(MaterialWorkspace,'scan_size_chart_candidates',lambda *args: [])
+    cmd(service,'open_organizer',root=str(material));server=service._organizer
+    assert request(server,'POST','/api/size-chart/candidates',{'folder_name':'1234567890123','scope':server.scope})[0]==200
+    assert request(server,'POST','/api/size-chart/extract',{'folder_name':'1234567890123','source_relpath':'详情图/source.jpg','scope':server.scope})[0]==200
+    assert source.exists() and (source.parent.parent/'尺码表.png').is_file()

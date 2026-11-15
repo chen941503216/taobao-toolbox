@@ -509,7 +509,8 @@ class MaterialWorkspace:
             content = None
             extension = '.jpg' if kind == 'WEBP' or module == 'sku_images' else source.suffix.lower()
             if module == 'long_image':
-                if any((item / n).exists() for n in LONG_NAMES):
+                if (any((item / n).exists() for n in LONG_NAMES)
+                        or any(t.parent == item and t.name in LONG_NAMES for _, t, _ in plans)):
                     raise ValueError('已有长图，请人工确认，未覆盖')
                 target = item / ('长图' + extension)
             elif module in ORDERED_MODULES:
@@ -716,7 +717,7 @@ class MaterialWorkspace:
             stem = '_' + stem[:79]
         return stem
 
-    def prepare_upload_files(self, raw_files, module):
+    def prepare_upload_files(self, raw_files, module, *, color_name=None):
         if module not in CLEARABLE_MODULES:
             raise ValueError('该模块不允许导入图片')
         if not isinstance(raw_files, list) or not 1 <= len(raw_files) <= 50:
@@ -724,7 +725,12 @@ class MaterialWorkspace:
         prepared, total = [], 0
         for value in raw_files:
             try:
-                stem = self.sanitize_upload_stem(value['filename'])
+                if module == 'sku_images' and color_name is None:
+                    # 文件词干就是颜色身份；不能清洗路径、字符或截断后悄悄改色。
+                    filename = self._color_name(value['filename'])
+                    stem = self._color_name(Path(filename).stem)
+                else:
+                    stem = self.sanitize_upload_stem(value['filename'])
                 encoded = value['content_base64']
                 if not isinstance(encoded, str) or len(encoded) > 4 * ((self.settings.max_image_bytes + 2) // 3):
                     raise ValueError('单张图片输入大小超过上限')
@@ -803,7 +809,15 @@ class MaterialWorkspace:
             elif mode == 'replace':
                 raise ValueError('SKU 原位替换必须指定颜色名')
             else:
-                targets = [self._unique(folder / name, used) for name, _ in prepared]
+                batch_stems = set()
+                for name, _ in prepared:
+                    color = self._color_name(Path(name).stem)
+                    if color.casefold() in batch_stems:
+                        raise ValueError('SKU 导入存在重复颜色名：' + color)
+                    batch_stems.add(color.casefold())
+                    targets.append(folder / (color + '.jpg'))
+                backups = [self._path(p) for p in folder.iterdir() if not system_file(p)
+                           and p.suffix.lower() in IMAGE_EXTENSIONS and p.stem.casefold() in batch_stems] if folder.exists() else []
         else:
             names = LONG_NAMES if module == 'long_image' else CHART_NAMES + ('尺码表.json',)
             backups = [self._path(item / n) for n in names if file_signature(item / n) is not None]
@@ -830,7 +844,7 @@ class MaterialWorkspace:
     def upload_files(self, folder_name, module, files, *, mode='append', target_file=None,
                      before_file=None, color_name=None, expected_revision=None):
         item = self._item(folder_name)
-        prepared = self.prepare_upload_files(files, module)
+        prepared = self.prepare_upload_files(files, module, color_name=color_name)
         return self._apply_prepared_uploads(item, module, prepared, mode=mode, target_file=target_file,
                                             before_file=before_file, color_name=color_name)
 
@@ -876,8 +890,9 @@ class MaterialWorkspace:
                 if previous['payload_sha256'] != payload_sha256:
                     raise ValueError('同一批次索引不允许不同载荷')
                 return previous
-            prepared = self.prepare_upload_files(raw_files, module)
-            files = [{'name': '{}_{}_{}'.format(batch_index, uuid.uuid4().hex, name), 'filename': name} for name, _ in prepared]
+            prepared = self.prepare_upload_files(raw_files, module, color_name=data['meta'].get('color_name'))
+            # 暂存物理名独立于颜色名，合法的长词干或连续点仍在 filename 中原样保留。
+            files = [{'name': '{}_{}{}'.format(batch_index, uuid.uuid4().hex, Path(name).suffix), 'filename': name} for name, _ in prepared]
             record = {'payload_sha256': payload_sha256, 'files': files}
             data['batches'][str(batch_index)] = record
             # 先登记受管名称，发布失败时清单也能定位全部受管文件。

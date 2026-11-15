@@ -91,7 +91,7 @@ async function pump() {
       const row = getRow(target.folder_name);
       if (!row || !row.revision) throw new Error('该款状态已失效，请刷新后操作。');
       // 首次发送才锁定版本：继承前驱成功回读的版本，之后不变。
-      task.expectedRevision = row.revision;
+      if (!task.expectedRevision) task.expectedRevision = row.revision;
       const send = (action, body, opId = task.opId) => api(action, {...body,scope:target.scope,folder_name:target.folder_name,module:target.module,expected_revision:task.expectedRevision,op_id:opId}, target);
       const result = task.execute ? await task.execute(send, task) : await send(task.action, await task.buildBody());
       updateItem(target, result);
@@ -183,9 +183,9 @@ function renderSetup(row, parent) {
   const id = input(row.item_id,'宝贝 ID'), note = input(row.note,'目录备注'); bar(box,id,note,button('绑定 / 修改 ID', () => mutate(target,'bind',{item_id:id.value,note:note.value})));
   if (!row.bound) {
     (row.candidates || []).forEach(entry => bar(box,button(`${entry.item_id} · ${entry.title}`, () => mutate(target,'bind',{item_id:entry.item_id}))));
-    const query = input(row.note,'搜索本店 ID / 款号 / 标题'), results = el('div');
-    bar(box,query,button('搜索本店索引',async () => { const entries = await api('catalog_search?query=' + encodeURIComponent(query.value) + '&scope=' + encodeURIComponent(target.scope)); results.replaceChildren(); entries.forEach(entry => results.appendChild(button(`${entry.item_id} · ${entry.title}`, () => mutate(target,'bind',{item_id:entry.item_id})))); })); box.appendChild(results);
   }
+  const query = input(row.note,'搜索本店 ID / 款号 / 标题'), results = el('div');
+  bar(box,query,button('搜索本店索引',async () => { const entries = await api('catalog_search?query=' + encodeURIComponent(query.value) + '&scope=' + encodeURIComponent(target.scope)); results.replaceChildren(); entries.forEach(entry => results.appendChild(button(`${entry.item_id} · ${entry.title}`, () => mutate(target,'bind',{item_id:entry.item_id})))); })); box.appendChild(results);
   bar(box,el('span',`待转 PNG ${row.png_count} 张 · 散落 JPG / PNG / WebP ${row.loose_count} 张`,'hint'),button('PNG 转白底真 JPG', () => mutate(target,'convert')));
   const assignments = [], listId = 'loose-colors'; box.appendChild(colorList(row, listId));
   (row.loose_files || []).forEach(info => {
@@ -261,7 +261,9 @@ function upload(target, files, options = {}) {
       if (!result || result.staged || !result.modules) throw new Error('分批图片未完整提交，已请求取消暂存，请重新导入。');
       return result;
     } catch (error) {
-      try { await send('upload_abort',{batch_id:batchId},task.opId + '_abort'); } catch (abortError) { error.message += '；暂存取消未确认：' + abortError.message; }
+      if (batches.length > 1) {
+        try { await send('upload_abort',{batch_id:batchId},task.opId + '_abort'); } catch (abortError) { error.message += '；暂存取消未确认：' + abortError.message; }
+      }
       throw error;
     }
   }});
@@ -299,7 +301,7 @@ function renderOrdered(row, module, parent) {
   if (!detail) append(head,el('span',local.ordered.length > 5 ? '超过 5 张：请禁用多余图' : `${local.ordered.length}/5 张 · 1～5 张均可用`,'module-status ' + (local.ordered.length > 5 ? 'invalid' : local.ordered.length ? 'ready' : '')));
   function save(next, remember = true) {
     assertWritable(target);
-    if (next.untracked.length) { message('请先逐张确认新增图片启用或禁用，再自动保存。',true); local = next; drafts.set(k,local); draw(); return; }
+    if (next.untracked.length) { message('请继续逐张确认剩余新增图片启用或禁用，确认完将自动保存。',false); local = next; drafts.set(k,local); draw(); return; }
     if (remember && !local.untracked.length) { history.push({ordered:[...local.ordered],disabled:[...local.disabled],untracked:[]}); if (history.length > 20) history.shift(); }
     local = {ordered:[...next.ordered],disabled:[...next.disabled],untracked:[]}; drafts.set(k,local); draw();
     const frozen = {ordered_files:[...local.ordered],disabled_files:[...local.disabled]};
@@ -441,9 +443,10 @@ $('crop-confirm').addEventListener('click',() => run(async () => {
   const {target,info,box} = cropSession; $('crop-dialog').close(); cropSession = null; return mutate(target,'size-chart/extract',{source_relpath:info.relpath,crop_box:[...box]});
 }));
 $('crop-cancel').addEventListener('click',() => $('crop-dialog').close());
-$('crop-dialog').addEventListener('close',() => { cropSession = null; $('crop-image').onload = null; });
+$('crop-dialog').addEventListener('close',() => { cropSession = null; $('crop-image').onload = null; $('crop-image').onerror = null; });
 $('lightbox-close').addEventListener('click',() => $('lightbox-dialog').close());
 ['crop-dialog','lightbox-dialog'].forEach(id => $(id).addEventListener('close',() => {
+  $(id === 'crop-dialog' ? 'crop-image' : 'lightbox-image').removeAttribute('src');
   const previous = dialogFocus.get(id), target = previous && previous.isConnected ? previous : $('workspace');
   if (target && target.focus) target.focus({preventScroll:true}); dialogFocus.delete(id);
 }));
@@ -460,4 +463,6 @@ $('sync-tasks').addEventListener('click',() => run(async () => { const r = await
 $('clear-conflict').addEventListener('click',() => run(async () => { if (confirm('确认已逐项核对冲突路径、正式素材与 .originals/ 留底？解除锁定不会自动修复磁盘文件。')) { await globalWrite('clear_conflict'); errorVisible = false; message('已解除冲突锁定，请重新预检。'); } }));
 $('catalog-file').addEventListener('change',() => run(async () => { const file = $('catalog-file').files[0]; if (!file) return; if (file.size > 16 * 1024 * 1024) throw new Error('商品表不能超过 16MB'); const content = await readBase64(file); const r = await globalWrite('catalog_import',{filename:file.name,content_base64:content}); message(`已导入 ${r.imported} 条。\n${(r.warnings || []).join('\n')}`); $('catalog-file').value = ''; }));
 window.addEventListener('beforeunload',event => { if (queue.length) { event.preventDefault(); event.returnValue = ''; } });
+window.addEventListener('dragover',event => { if (isExternal(event)) { event.preventDefault(); event.dataTransfer.dropEffect = 'none'; } });
+window.addEventListener('drop',event => { if (isExternal(event)) { event.preventDefault(); message('请将图片拖入具体模块槽位、卡片或追加区（主图视频与只读色槽不支持拖入）。',true); } });
 run(refresh);

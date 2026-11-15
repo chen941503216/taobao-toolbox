@@ -168,6 +168,16 @@ def test_route_duplicate_long_and_format_disguise_refused_before_moving(tmp_path
     assert (item/'a.png').exists()
 
 
+def test_route_mixed_extensions_cannot_create_two_long_images(tmp_path):
+    ws, item = workspace(tmp_path, ITEM)
+    sources = [image(item / 'a.png', (20, 30)), image(item / 'b.jpg', (20, 30))]
+    before = {p.name: p.read_bytes() for p in sources}
+    with pytest.raises(ValueError, match='已有长图'):
+        ws.route_loose_files(ITEM, [{'file': p.name, 'target_module': 'long_image'} for p in sources])
+    assert {p.name: p.read_bytes() for p in item.iterdir()} == before
+    assert not (item / '.originals').exists()
+
+
 def test_sku_mapping_preserves_jpeg_bytes_and_originals_supports_swap(tmp_path):
     ws,item=workspace(tmp_path,ITEM)
     a=image(item/'SKU图/黑色.jpg',color='black');b=image(item/'SKU图/白色.jpg',color='white')
@@ -497,6 +507,95 @@ def upload_image(name='new.png', *, kind='PNG', color='green'):
     output = io.BytesIO()
     Image.new('RGB', (40, 40), color).save(output, format=kind)
     return {'filename': name, 'content_base64': base64.b64encode(output.getvalue()).decode()}
+
+
+@pytest.mark.parametrize('staged', [False, True])
+@pytest.mark.parametrize('existing', [('黑色.png',), ('黑色.jpg',), ('黑色.png', '黑色.jpeg')])
+def test_sku_bulk_upload_backs_up_all_same_color_extensions(tmp_path, existing, staged):
+    ws, item = workspace(tmp_path, ITEM)
+    folder = item / 'SKU图'
+    originals = {name: image(folder / name).read_bytes() for name in existing}
+    white = image(folder / '白色.jpg').read_bytes()
+    files = [upload_image('黑色.webp', kind='WEBP')]
+    if staged:
+        stage = ws.create_upload_stage(ITEM, 'sku_success_01', {'module': 'sku_images', 'batch_total': 2})
+        ws.append_upload_stage(ITEM, 'sku_success_01', 0, 'sha-0', files, 'sku_images')
+        ws.append_upload_stage(ITEM, 'sku_success_01', 1, 'sha-1', [upload_image('蓝色.png')], 'sku_images')
+        result = ws.commit_upload_stage(ITEM, 'sku_success_01')
+        assert not stage.exists()
+    else:
+        result = ws.upload_files(ITEM, 'sku_images', files)
+    assert {p.name for p in folder.iterdir()} == {'黑色.jpg', '白色.jpg'} | ({'蓝色.jpg'} if staged else set())
+    assert (folder / '白色.jpg').read_bytes() == white
+    with Image.open(folder / '黑色.jpg') as uploaded:
+        assert uploaded.format == 'JPEG'
+    backups = list((item / '.originals').iterdir())
+    assert len(backups) == len(originals)
+    for name, content in originals.items():
+        assert next(p for p in backups if p.name.endswith('_' + name)).read_bytes() == content
+    assert result['modules']['sku_images']['status'] == 'ready'
+
+
+@pytest.mark.parametrize('staged', [False, True])
+@pytest.mark.parametrize('colors', [('黑色', '黑色'), ('Blue', 'blue'), ('Straße', 'STRASSE')])
+def test_sku_bulk_duplicate_colors_rejected_before_mutation(tmp_path, colors, staged):
+    ws, item = workspace(tmp_path, ITEM)
+    old = image(item / 'SKU图' / (colors[0] + '.png'))
+    before = old.read_bytes()
+    revision = ws.inspect_item(ITEM)['revision']
+    files = [upload_image(colors[0] + '.png'), upload_image(colors[1] + '.webp', kind='WEBP')]
+    if staged:
+        ws.create_upload_stage(ITEM, 'sku_duplicate_01', {'module': 'sku_images', 'batch_total': 2})
+        for index, value in enumerate(files):
+            ws.append_upload_stage(ITEM, 'sku_duplicate_01', index, 'sha-' + str(index), [value], 'sku_images')
+    with pytest.raises(ValueError, match='^SKU 导入存在重复颜色名：' + colors[1] + '$'):
+        if staged:
+            ws.commit_upload_stage(ITEM, 'sku_duplicate_01')
+        else:
+            ws.upload_files(ITEM, 'sku_images', files)
+    assert list(old.parent.iterdir()) == [old] and old.read_bytes() == before
+    assert ws.inspect_item(ITEM)['revision'] == revision
+    assert not (item / '.originals').exists()
+    if staged:
+        ws.cleanup_upload_stage(ITEM, 'sku_duplicate_01')
+
+
+@pytest.mark.parametrize('staged', [False, True])
+@pytest.mark.parametrize('color', ['黑:色', '黑/色', '黑\\色', 'CON', '黑色.', ' 黑色', '黑\x85色'])
+def test_sku_bulk_illegal_color_filename_is_not_sanitized(tmp_path, color, staged):
+    ws, item = workspace(tmp_path, ITEM)
+    old = image(item / 'SKU图/黑色.jpg')
+    before = old.read_bytes()
+    files = [upload_image('白色.png'), upload_image(color + '.png')]
+    if staged:
+        stage = ws.create_upload_stage(ITEM, 'sku_invalid_01', {'module': 'sku_images', 'batch_total': 2})
+    with pytest.raises(ValueError, match='颜色名'):
+        if staged:
+            ws.append_upload_stage(ITEM, 'sku_invalid_01', 0, 'sha-0', files, 'sku_images')
+        else:
+            ws.upload_files(ITEM, 'sku_images', files)
+    assert list(old.parent.iterdir()) == [old] and old.read_bytes() == before
+    assert not (item / '.originals').exists()
+    if staged:
+        assert [p.name for p in stage.iterdir()] == ['manifest.json']
+        ws.cleanup_upload_stage(ITEM, 'sku_invalid_01')
+
+
+@pytest.mark.parametrize('staged', [False, True])
+@pytest.mark.parametrize('color', ['复古深灰【现货】', '黑..白', 'Blue' * 21])
+def test_sku_bulk_preserves_legal_color_stems(tmp_path, color, staged):
+    ws, item = workspace(tmp_path, ITEM)
+    files = [upload_image(color + '.webp', kind='WEBP')]
+    if staged:
+        ws.create_upload_stage(ITEM, 'sku_color_01', {'module': 'sku_images', 'batch_total': 2})
+        ws.append_upload_stage(ITEM, 'sku_color_01', 0, 'sha-0', files, 'sku_images')
+        ws.append_upload_stage(ITEM, 'sku_color_01', 1, 'sha-1', [upload_image('白色.png')], 'sku_images')
+        result = ws.commit_upload_stage(ITEM, 'sku_color_01')
+    else:
+        result = ws.upload_files(ITEM, 'sku_images', files)
+    assert (item / 'SKU图' / (color + '.jpg')).is_file()
+    assert {p.name for p in (item / 'SKU图').iterdir()} == {color + '.jpg'} | ({'白色.jpg'} if staged else set())
+    assert result['modules']['sku_images']['status'] == 'ready'
 
 
 def test_upload_order_insert_disabled_sku_chart_and_optional_revision(tmp_path):

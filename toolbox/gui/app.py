@@ -252,6 +252,11 @@ class ToolboxApp:
         combo.pack(side="right")
         ttk.Label(bar, text="筛选").pack(side="right", padx=(8, 5))
         combo.bind("<<ComboboxSelected>>", lambda event: self.refresh())
+        organizer_bar = ttk.Frame(tab)
+        organizer_bar.pack(fill="x", pady=(6, 0))
+        ttk.Button(organizer_bar, text="打开素材整理台", command=self.open_organizer).pack(side="left", padx=(0, 6))
+        ttk.Button(organizer_bar, text="重选素材目录并整理", command=lambda: self.open_organizer(reselect=True)).pack(side="left", padx=(0, 6))
+        ttk.Button(organizer_bar, text="导入商品索引", command=self.import_catalog).pack(side="left")
         ttk.Label(tab, text="用 Ctrl（Mac 用 Command）多选，Shift 连选；双击查看详情、追加备注或强制重跑模块。").pack(anchor="w", pady=5)
         columns = [("item_id", "宝贝ID", 140), ("note", "备注", 110)]
         columns += [(m, MODULE_LABELS[m], 92) for m in MODULE_ORDER]
@@ -300,6 +305,26 @@ class ToolboxApp:
             path = filedialog.askopenfilename(parent=self.root, title="表头为 宝贝ID、素材目录", filetypes=[("任务表", "*.xlsx *.csv")])
             if path:
                 self._send("import", self._imported, path=path)
+
+    def open_organizer(self, reselect=False):
+        if not self._idle():
+            return
+        path = self.last_root or self.settings.get("material_root", "")
+        if reselect or not path or not Path(path).is_dir():
+            path = filedialog.askdirectory(parent=self.root, title="选择素材整理根目录", initialdir=path or None)
+        if path:
+            self.last_root = path
+            self._send("open_organizer", lambda result: self.status.set("素材整理台已打开；同步任务后点击刷新"), root=path)
+
+    def import_catalog(self):
+        if not self._idle():
+            return
+        path = filedialog.askopenfilename(parent=self.root, title="导入当前空间商品索引", filetypes=[("商品索引", "*.csv *.xlsx")])
+        if path:
+            def imported(result):
+                self.status.set("商品索引已导入 {} 条".format(result["imported"]))
+                set_text(self.import_log, "\n".join(result["warnings"]) or "商品索引导入完成，整理台刷新后可匹配。")
+            self._send("catalog_import", imported, path=path)
 
     def _imported(self, result):
         set_text(self.import_log, import_result_text(result))
@@ -729,6 +754,10 @@ class ToolboxApp:
         self._send("start", self._finished, **context, precheck_token=token, confirm_auto=self.auto_var.get(), scenario=(SCENARIOS[self.scenario_var.get()] if getattr(self, "driver_mode", "fake") == "fake" else None))
 
     def _event(self, event):
+        if event.get("type") == "organizer_mutated":
+            self._changed()
+            self.status.set("素材整理已更新，请重新预检")
+            return
         kind = event.get("type", "")
         if kind in ("ready", "closed", "mode_changed", "shops_changed"):
             return

@@ -16,7 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from toolbox.compat import sanitize, setup_legacy_paths
-from toolbox.core.lock import SingleInstanceLock
+from toolbox.core.lock import SingleInstanceLock, LockOccupied
 from toolbox.core.paths import data_dir, default_lock_path
 from toolbox.core.browser import BrowserSettings, BrowserSession
 from toolbox.engine import Engine, FakeDriver, Fault
@@ -61,6 +61,8 @@ class ToolboxService:
         self._registry_path = registry_path
         self._browser_opener = browser_opener or webbrowser.open
         self._diagnostic_jobs = 0
+        self._organizer = None
+        self._organizer_jobs = 0
         self.driver_mode = "fake"
         self._session = None
         self._store = None
@@ -203,8 +205,12 @@ class ToolboxService:
             try:
                 await self._close_session()
             finally:
-                if self._store is not None:
-                    self._store.close()
+                try:
+                    if self._organizer is not None:
+                        await asyncio.to_thread(self._organizer.close)
+                finally:
+                    if self._store is not None:
+                        self._store.close()
 
     def _mode_info(self):
         return {"driver": self.driver_mode, "db_path": str(self.db_path),
@@ -220,6 +226,8 @@ class ToolboxService:
         for name in REAL_LEGACY_ASSETS:
             checked_path(self.root_path, target / name, directory=name in LEGACY_DIRECTORIES)
         target.mkdir(parents=True, exist_ok=True)
+        from toolbox.organizer.catalog import load_catalog
+        load_catalog(target)
         store = StateStore(target / "state.sqlite3")
         session = None
         try:
@@ -257,6 +265,8 @@ class ToolboxService:
         self.db_path = target / "state.sqlite3"
         self._precheck = None
         self._confirmed_shop = ""
+        if self._organizer is not None:
+            self._organizer.configure(self._organizer.workspace.root, target, self._organizer_space_name())
 
     async def _change_mode(self, mode, settings):
         # Constructing BrowserSession/RealDriver is lazy. Validate the complete new
@@ -264,6 +274,9 @@ class ToolboxService:
         configuration = self._build_mode(mode, settings["browser"], settings["active_shop_id"], settings["notification"])
         old_session = self._session
         try:
+            if self._organizer is not None:
+                from toolbox.organizer.catalog import sync_catalog_from_space
+                sync_catalog_from_space(configuration[0])
             await self._close_session()
             self._write_json(self.root_path / "settings.json", settings)
         except BaseException:
@@ -312,8 +325,41 @@ class ToolboxService:
     def _idle(self):
         if self._cleanup_error:
             raise RuntimeError("浏览器尚未安全关闭，请再次关闭程序：" + self._cleanup_error)
-        if self.is_running or self._mode_changing or self._diagnostic_jobs:
+        if self.is_running or self._mode_changing or self._diagnostic_jobs or self._organizer_jobs:
             raise RuntimeError("正在运行，请等待批次结束后再修改任务、方案数据或审核结果")
+
+    def _organizer_space_name(self):
+        return ("模拟空间" if self.driver_mode == "fake" else
+                self._profiles.get(self.active_shop_id)["display_name"])
+
+    def _organizer_write_guard(self):
+        if self._closing.is_set() or self.is_closed:
+            return "程序正在安全退出，禁止整理写入"
+        try:
+            self._idle()
+        except RuntimeError as exc:
+            return str(exc)
+        if self._review_jobs:
+            return "尺码识别尚未结束，请等待后整理"
+        return None
+
+    def _organizer_mutated(self):
+        self._precheck = None
+        self.events.put({"type": "organizer_mutated", "driver": self.driver_mode})
+
+    def _organizer_sync_tasks(self):
+        self._idle()
+        if self._organizer is None:
+            raise ValueError("请先打开素材整理台")
+        scan = self._organizer.workspace.scan_bound_tasks()
+        # 调用者持有机器锁；数据库始终在唯一引擎线程访问。
+        result = {"imported": register_tasks(self._store, scan.tasks), "errors": scan.errors,
+                  "unrecognized": scan.unrecognized}
+        self._precheck = None
+        return result
+
+    def _organizer_http_request(self, action, data, readonly):
+        return self.submit("organizer_request", action=action, data=data, readonly=readonly).result(timeout=300)
 
     def _task(self, item_id):
         for task in self._store.list_tasks():
@@ -380,6 +426,74 @@ class ToolboxService:
             return self._settings_view(self._read_settings())
         if command == "shops_list":
             return self._mode_info()
+        if command == "open_organizer":
+            self._idle()
+            from toolbox.organizer.server import OrganizerServer
+            from toolbox.organizer.workspace import MaterialWorkspace
+            from toolbox.organizer.catalog import sync_catalog_from_space
+            root = args.get("root") or self._read_settings()["material_root"]
+            if not root:
+                raise ValueError("请先选择素材根目录")
+            workspace = MaterialWorkspace(root)
+            with SingleInstanceLock(self._engine.lock_path):
+                sync_catalog_from_space(self.data_path)
+                if self._organizer is None:
+                    self._organizer = OrganizerServer(workspace.root, self.data_path,
+                        space_name=self._organizer_space_name(), write_guard=self._organizer_write_guard,
+                        on_mutated=self._organizer_mutated, sync_tasks=self._organizer_sync_tasks,
+                        request_handler=self._organizer_http_request, ocr_parser=self._ocr_parser)
+                else:
+                    self._organizer.configure(workspace.root, self.data_path, self._organizer_space_name())
+                self._save_settings({"material_root": str(workspace.root)})
+                self._precheck = None
+            self._organizer_jobs += 1
+            try:
+                await asyncio.to_thread(self._browser_opener, self._organizer.bootstrap_url)
+            except Exception as exc:
+                raise RuntimeError(sanitize(str(exc)).replace(self._organizer.token, "***")) from None
+            finally:
+                self._organizer_jobs -= 1
+            return {"url": self._organizer.base_url, "root": str(workspace.root), "port": self._organizer.port}
+        if command == "catalog_import":
+            self._idle()
+            from toolbox.organizer.catalog import import_catalog_table, update_catalog
+            with SingleInstanceLock(self._engine.lock_path):
+                imported = import_catalog_table(args["path"])
+                update_catalog(self.data_path, imported["entries"])
+            return {"imported": len(imported["entries"]), "warnings": imported["warnings"]}
+        if command == "organizer_sync_tasks":
+            self._idle()
+            with SingleInstanceLock(self._engine.lock_path):
+                return self._organizer_sync_tasks()
+        if command == "organizer_request":
+            from toolbox.organizer.server import OrganizerConflict, WRITE_ACTIONS
+            if self._organizer is None:
+                raise ValueError("整理台未启动")
+            action, data = args["action"], args["data"]
+            if action in WRITE_ACTIONS:
+                reason = self._organizer_write_guard()
+                if reason:
+                    raise OrganizerConflict(reason)
+                if data.get("scope") != self._organizer.scope:
+                    raise OrganizerConflict("店铺空间或素材目录已切换，请刷新后操作")
+                try:
+                    with SingleInstanceLock(self._engine.lock_path):
+                        return self._organizer.perform(action, data, args.get("readonly", False))
+                except LockOccupied as exc:
+                    raise OrganizerConflict(str(exc)) from None
+            if action in ("recognize", "candidates"):
+                try:
+                    self._idle()
+                except RuntimeError as exc:
+                    raise OrganizerConflict(str(exc)) from None
+                if self._review_jobs:
+                    raise OrganizerConflict("尺码识别尚未结束")
+                self._organizer_jobs += 1
+                try:
+                    return await asyncio.to_thread(self._organizer.perform, action, data, args.get("readonly", False))
+                finally:
+                    self._organizer_jobs -= 1
+            return self._organizer.perform(action, data, args.get("readonly", False))
         if command in ("shop_create", "shop_rename", "shop_switch"):
             self._idle()
             if self.driver_mode != "real":
@@ -402,6 +516,9 @@ class ToolboxService:
                             self._profiles.create(args.get("display_name"), args.get("shop_id"))
                         else:
                             self._profiles.rename(args.get("shop_id"), args.get("display_name"))
+                    if self._organizer is not None and command == "shop_rename":
+                        self._organizer.configure(self._organizer.workspace.root, self.data_path,
+                                                  self._organizer_space_name())
                 result = self._mode_info()
                 self.events.put(dict(result, type="shops_changed"))
                 return result

@@ -1,7 +1,6 @@
 """七个模块的纯离线预检，复用上架侧与尺码表侧既有校验。"""
 import json
 import math
-import re
 import struct
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -14,6 +13,8 @@ from toolbox.compat import setup_legacy_paths
 from toolbox.core.validation import DEFAULT_MIN_ITEM_ID_DIGITS, validate_item_id, validate_min_item_id_digits
 from toolbox.models import MODULE_ORDER, Precheck
 from .naming import FingerprintCache, content_fingerprint, fingerprint_files, image_space_name, video_space_name
+from .order_manifest import natural_key as _natural_key, system_file as _system_file, read_module_order
+from toolbox.gui.data_layout import checked_path
 
 setup_legacy_paths()
 from task_runner.executors import taobao_list_real as legacy_images
@@ -47,23 +48,14 @@ _FOLDERS = {"images_11": ("主图1x1", "1:1主图"),
 _RATIOS = {"images_11": 1.0, "images_34": 3 / 4, "long_image": 2 / 3}
 
 
-def _natural_key(path):
-    # 最后的原始名称打破 1/01 等数值相同的平局，避免依赖目录枚举顺序。
-    parts = tuple((1, int(part)) if part.isdigit() else (0, part.casefold())
-                  for part in re.split(r"([0-9]+)", path.name))
-    return parts, path.name
-
-
-def _system_file(path):
-    return path.name.casefold() in {"thumbs.db", "desktop.ini", ".ds_store"} or path.name.startswith((".", "~$"))
-
-
 def _files_fingerprint(files, cache):
     # 无缓存时保留原公共函数的一参数调用，兼容既有调用方与故障注入。
     return fingerprint_files(files) if cache is None else fingerprint_files(files, cache=cache)
 
 
-def _choose(root, names, directory):
+def _choose(root, names, directory, module=None):
+    for name in names:
+        checked_path(root, root / name, directory=directory)
     candidates = [root / name for name in names if (root / name).exists()]
     if len(candidates) > 1:
         raise ValueError("新旧名称或多个素材同时存在，请只保留一套：{}".format("、".join(names)))
@@ -73,7 +65,16 @@ def _choose(root, names, directory):
     if directory:
         if not source.is_dir():
             raise ValueError("{} 应是素材目录".format(source.name))
-        return sorted((path for path in source.iterdir() if not _system_file(path)), key=_natural_key)
+        manifest = source / ".order.json"
+        if manifest.exists() or manifest.is_symlink():
+            if module == "sku_images":
+                raise ValueError("SKU图 按颜色文件名匹配，不支持 .order.json 排序文件")
+            state = read_module_order(source)
+            return [source / name for name in state["ordered_files"]]
+        files = sorted((path for path in source.iterdir() if not _system_file(path)), key=_natural_key)
+        for path in files:
+            checked_path(root, path)
+        return files
     if not source.is_file():
         raise ValueError("{} 应是素材文件".format(source.name))
     return candidates
@@ -107,8 +108,12 @@ def _images(task, module, settings, cache=None):
     root = task.material_dir
     files = []
     try:
-        files = _choose(root, ("长图.jpg", "长图.png", "长图.jpeg", "竖图.jpg"), False) if module == "long_image" else _choose(root, _FOLDERS[module], True)
+        files = _choose(root, ("长图.jpg", "长图.png", "长图.jpeg", "竖图.jpg"), False) if module == "long_image" else _choose(root, _FOLDERS[module], True, module)
         if not files:
+            if module in ("images_11", "images_34", "detail") and any(
+                    (root / name / ".order.json").exists() for name in _FOLDERS[module]):
+                result.reasons = ["全部图片已在 .order.json 中禁用，跳过"]
+                result.fingerprint = None
             return result
         result.fingerprint = _files_fingerprint(files, cache)
         accepted, notes = [], []

@@ -25,12 +25,13 @@ def chart_previews(screenshot, crop_box=None):
             "preview_png": _preview(selected)}
 
 
-def recognize_chart(screenshot, parser, *, crop_box=None, weight_jin_to_kg=False):
+def recognize_chart(screenshot, parser, *, crop_box=None, weight_jin_to_kg=False, temporary_dir=None):
     image = corrected_image(screenshot)
     processing = validate_processing({"version": 1, "crop_box": crop_box,
                                       "weight_jin_to_kg": weight_jin_to_kg}, image.size)
     selected = image.crop(processing["crop_box"]) if crop_box is not None else image
-    with tempfile.TemporaryDirectory(prefix="sizechart-ocr-") as temporary:
+    prefix = ".sizechart-ocr-" if temporary_dir is not None else "sizechart-ocr-"
+    with tempfile.TemporaryDirectory(prefix=prefix, dir=temporary_dir) as temporary:
         path = Path(temporary) / "ocr.png"
         selected.save(path, format="PNG")
         chart = parser(str(path))

@@ -1,0 +1,149 @@
+"""桌面服务写锁、唯一数据库线程、跨空间生命周期；opener 始终注入。"""
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from PIL import Image
+
+from toolbox.gui.app import ToolboxApp
+from toolbox.organizer.catalog import save_catalog
+from .test_phase6a_service import service_factory,cmd,real
+from .test_phase6a_gui import Var
+from .test_pack_d_organizer_server import request
+from .pack_d_http import memory_http
+
+pytestmark = pytest.mark.usefixtures("memory_http")
+
+
+def root(tmp_path):
+    folder=tmp_path/'素材/1234567890123/主图1x1'
+    folder.mkdir(parents=True)
+    Image.new('RGB',(40,40)).save(folder/'a.jpg')
+    (tmp_path/'素材/草稿').mkdir()
+    return tmp_path/'素材'
+
+
+def test_open_token_only_to_opener_no_result_event_leak_and_sync_tasks(service_factory,tmp_path):
+    opener=Mock();service=service_factory(browser_opener=opener)
+    material=root(tmp_path)
+    value=cmd(service,'open_organizer',root=str(material));server=service._organizer
+    assert value=={'url':server.base_url,'root':str(material),'port':server.port}
+    opener.assert_called_once_with(server.bootstrap_url)
+    assert server.token not in json.dumps(value)
+    events=[]
+    while not service.events.empty():events.append(service.events.get_nowait())
+    assert server.token not in str(events)
+    result=cmd(service,'organizer_sync_tasks')
+    assert result['imported']==1 and result['unrecognized']==['草稿']
+    from toolbox.state import StateStore
+    with StateStore(service.db_path,readonly=True) as store:
+        assert [task.item_id for task in store.list_tasks()]==['1234567890123']
+    again=cmd(service,'open_organizer')
+    assert service._organizer is server and again['port']==value['port']
+
+
+def test_no_root_errors_and_opener_exception_is_redacted(service_factory,tmp_path):
+    service=service_factory(browser_opener=Mock())
+    with pytest.raises(ValueError,match='先选择'):cmd(service,'open_organizer')
+    service._browser_opener=lambda url:(_ for _ in ()).throw(ValueError(url))
+    with pytest.raises(RuntimeError) as error:cmd(service,'open_organizer',root=str(root(tmp_path)))
+    assert service._organizer.token not in str(error.value) and '***' in str(error.value)
+
+
+def test_service_write_guard_running_and_changing_returns_409_and_invalidates_precheck(service_factory,tmp_path):
+    service=service_factory(browser_opener=Mock());cmd(service,'open_organizer',root=str(root(tmp_path)))
+    server=service._organizer
+    data={'folder_name':'1234567890123','module':'images_11','ordered_files':['a.jpg'],'scope':server.scope}
+    service._precheck={'token':'old'}
+    service._running.set()
+    try:
+        assert request(server,'POST','/api/order',data)[0]==409
+        assert request(server)[0]==200
+        assert service._precheck=={'token':'old'}
+        with pytest.raises(RuntimeError):cmd(service,'organizer_sync_tasks')
+    finally:service._running.clear()
+    service._mode_changing=True
+    try:assert request(server,'POST','/api/order',data)[0]==409
+    finally:service._mode_changing=False
+    assert request(server,'POST','/api/order',data)[0]==200
+    assert service._precheck is None
+    assert request(server,'POST','/api/sync_tasks',{'scope':server.scope})[0]==200
+
+
+def test_space_switch_reconfigures_cache_and_rejects_stale_tab(service_factory,tmp_path):
+    service=service_factory(browser_opener=Mock());cmd(service,'open_organizer',root=str(root(tmp_path)))
+    server=service._organizer
+    save_catalog(service.data_path,[{'item_id':'1234567890123','title':'模拟商品'}])
+    old_scope=server.scope
+    real(service)
+    assert service._organizer is server and server.space_path==service.data_path
+    assert '模拟商品' not in request(server)[2].decode()
+    assert request(server,'POST','/api/sync_tasks',{'scope':old_scope})[0]==409
+    cmd(service,'shop_create',display_name='乙店',shop_id='shop-b')
+    save_catalog(service.data_path,[{'item_id':'1234567890123','title':'甲店商品'}])
+    cmd(service,'shop_switch',shop_id='shop-b')
+    assert server.space_path==service.data_path and server.space_name=='乙店'
+    assert '甲店商品' not in request(server)[2].decode()
+    thread=server.thread
+    service.close().result(timeout=10)
+    assert not thread.is_alive()
+
+
+def test_catalog_import_uses_current_space_and_open_syncs_real_baseline_layout(service_factory,tmp_path):
+    service=service_factory(browser_opener=Mock())
+    table=tmp_path/'商品.csv';table.write_text('宝贝ID,标题,货号\n1234567890123,肖邦,A2305\n')
+    assert cmd(service,'catalog_import',path=str(table))['imported']==1
+    base=service.data_path/'runs/run-a/baselines/1234567890123';base.mkdir(parents=True)
+    (base/'sku_images-1.json').write_text(json.dumps({'item_id':'1234567890123','module':'sku_images','data':{'colors':['黑色【现货】']}}))
+    cmd(service,'open_organizer',root=str(root(tmp_path)))
+    row=json.loads(request(service._organizer)[2])['items'][0]
+    assert row['catalog_match']['outer_id']=='A2305'
+    assert row['catalog_match']['colors']==['黑色【现货】']
+
+
+def test_native_gui_buttons_use_selection_or_existing_root_and_cancel_is_noop(monkeypatch):
+    import toolbox.gui.app as module
+    app=ToolboxApp.__new__(ToolboxApp)
+    app.root=object();app._send=Mock();app._idle=Mock(return_value=True)
+    app.last_root='';app.settings={};app.status=Var('')
+    monkeypatch.setattr(module.filedialog,'askdirectory',Mock(return_value='/selected/material'))
+    app.open_organizer()
+    assert app._send.call_args.kwargs=={'root':'/selected/material'}
+    app._send.reset_mock();module.filedialog.askdirectory.return_value=''
+    app.open_organizer(reselect=True);app._send.assert_not_called()
+    monkeypatch.setattr(module.filedialog,'askopenfilename',Mock(return_value='/chosen/catalog.xlsx'))
+    app.import_catalog();assert app._send.call_args.kwargs=={'path':'/chosen/catalog.xlsx'}
+    app._send.reset_mock();app._idle.return_value=False;app.import_catalog();app._send.assert_not_called()
+
+
+def test_organizer_mutations_require_single_instance_lock(service_factory,tmp_path):
+    from toolbox.core.lock import SingleInstanceLock
+    service=service_factory(browser_opener=Mock());cmd(service,'open_organizer',root=str(root(tmp_path)))
+    server=service._organizer
+    with SingleInstanceLock(service._engine.lock_path):
+        response=request(server,'POST','/api/order',{'scope':server.scope,'folder_name':'1234567890123','module':'images_11','ordered_files':['a.jpg']})
+        assert response[0]==409
+        assert not (server.workspace.root/'1234567890123/主图1x1/.order.json').exists()
+
+
+def test_ocr_jobs_lock_start_and_switch_but_keep_stop_responsive(service_factory,tmp_path,monkeypatch):
+    import threading
+    from sizechart.parse_chart import Chart
+    entered,release=threading.Event(),threading.Event()
+    def parser(path):
+        entered.set();assert release.wait(5)
+        return Chart(['尺寸','胸围'],[['S','100']])
+    service=service_factory(browser_opener=Mock(),ocr_parser=parser)
+    material=root(tmp_path);Image.new('RGB',(60,60)).save(material/'1234567890123/尺码表.png')
+    cmd(service,'open_organizer',root=str(material));server=service._organizer
+    future=service.submit('organizer_request',action='recognize',data={'folder_name':'1234567890123'},readonly=False)
+    try:
+        assert entered.wait(5)
+        assert cmd(service,'stop')['action']=='stop'
+        with pytest.raises(RuntimeError,match='正在运行'):cmd(service,'mode_switch',driver='real',confirmed=True)
+        assert request(server,'POST','/api/convert',{'folder_name':'1234567890123','scope':server.scope})[0]==409
+    finally:release.set()
+    result=future.result(timeout=10)
+    assert result['headers']==['尺寸','胸围'] and service._organizer_jobs==0

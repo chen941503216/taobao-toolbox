@@ -169,7 +169,8 @@ def wired(tmp_path, monkeypatch):
     async def guard_image(page):
         calls.append(('guard_library',))
 
-    async def read_shop():
+    async def read_shop(timeout_ms=15000):
+        assert timeout_ms in (15000, 2000)
         return driver.page.shop
 
     async def clear_overlays():
@@ -468,3 +469,33 @@ async def test_service_selfcheck_reads_and_closes_without_preparing_or_mutating(
     assert all(page.closed for page in session.pages)
     evidence = next(event for event in list(service.events.queue) if event['type'] == 'selfcheck_confirmation')
     assert evidence['evidence']['modules'][0]['current_summary']['count'] == 1
+
+
+@pytest.mark.asyncio
+async def test_sku_dom_timeout_reaches_real_driver_abort_and_engine_closes_without_submit(wired, media, tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from toolbox.drivers.sku_adapter import SkuImageAdapter
+    from tests.toolbox.test_h1_sku_waits import ClockPage, Node
+    driver, session, calls = wired
+    task, checks = media
+    slow_page = ClockPage()
+    slow_page.field.children['编辑规格'] = Node()  # 抽屉永不就绪
+    adapter = SkuImageAdapter(slow_page, ITEM)
+    adapter._check = AsyncMock()
+    async def timeout(self, material, keys):
+        await adapter._open_drawer()
+    monkeypatch.setattr(SkuStub, 'replace', timeout)
+    submitted = AsyncMock(side_effect=AssertionError('超时后绝不能提交'))
+    monkeypatch.setattr(driver, 'submit', submitted)
+    with StateStore(tmp_path / 'timeout.sqlite3') as store:
+        engine = Engine(driver, store, prechecker=lambda task: deepcopy(checks),
+                        lock_path=tmp_path / 'timeout.lock', run_dir=tmp_path / 'timeout-runs')
+        result = await engine.run_batch([task], media_plan('sku_images', mode='auto'))
+        assert result['items'][0]['status'] == 'failed'
+        assert store.get_module(ITEM, 'sku_images')['status'] == 'failed'
+        assert store.list_run_items(result['run_id'])[0]['error_type'] == 'timeout'
+        assert not store.unresolved_submissions()
+    submitted.assert_not_awaited()
+    assert 9900 <= sum(slow_page.waits) <= 10000
+    assert session.pages and all(page.closed for page in session.pages)
+    assert driver.page is None and driver._submitted is False

@@ -201,75 +201,76 @@ class OrganizerServer:
             return self.perform(action, data, readonly)
 
     def perform(self, action, data, readonly=False):
-        """Service 在唯一引擎线程调用，独立服务在 RLock 下调用。"""
-        if self._closed:
-            raise OrganizerConflict('整理台已关闭')
-        if readonly and action in WRITE_ACTIONS:
-            raise ValueError('写操作必须使用 POST')
-        if data.get('scope') is not None and data['scope'] != self.scope:
-            raise OrganizerConflict('店铺空间或素材目录已切换，请刷新后操作')
-        if action in WRITE_ACTIONS:
-            reason = self._write_reason()
-            if reason is False or isinstance(reason, str) and reason:
-                raise OrganizerConflict(reason or '正在跑批或切换空间，暂时禁止整理写入')
-        entries = load_catalog(self.space_path)
-        ws = self.workspace
-        folder = data.get('folder_name')
-        result = None
-        if action == 'state':
-            reason = self._write_reason()
-            return {'space_name': self.space_name, 'root': str(ws.root), 'scope': self.scope,
-                    'csrf_token': self.token, 'write_locked': bool(reason is False or isinstance(reason, str) and reason),
-                    'items': ws.list_items(entries)}
-        if action == 'item':
-            return ws.inspect_item(folder, entries)
-        if action == 'catalog_search':
-            return search_catalog(entries, data.get('query', ''), 20)
-        if action == 'catalog_import':
-            raw = base64.b64decode(data['content_base64'], validate=True)
-            imported = import_catalog_bytes(data['filename'], raw)
-            update_catalog(self.space_path, imported['entries'])
-            result = {'imported': len(imported['entries']), 'warnings': imported['warnings']}
-        elif action == 'catalog_sync':
-            result = sync_catalog_from_space(self.space_path)
-        elif action == 'sync_tasks':
-            if self.sync_tasks is None:
-                raise ValueError('请从桌面工具箱打开整理台后同步任务')
-            result = self.sync_tasks()
-        elif action == 'bind':
-            result = ws.bind_item_id(folder, data['item_id'], data.get('note'))
-            folder = result['folder_name']
-        elif action == 'convert':
-            result = ws.convert_pngs(folder, data.get('files'))
-        elif action == 'route':
-            result = ws.route_loose_files(folder, data.get('assignments'))
-        elif action == 'order':
-            result = ws.save_order(folder, data['module'], data['ordered_files'], data.get('disabled_files', []))
-        elif action == 'renumber':
-            result = ws.renumber_files(folder, data['module'])
-        elif action == 'sku':
-            result = ws.apply_sku_mapping(folder, data['mappings'])
-        elif action == 'candidates':
-            return ws.scan_size_chart_candidates(folder)
-        elif action == 'extract':
-            result = ws.extract_size_chart(folder, data['source_relpath'], crop_box=data.get('crop_box'))
-        elif action == 'recognize':
-            value = ws.recognize_size_chart(folder, parser=self.ocr_parser, crop_box=data.get('crop_box'),
-                                            weight_jin_to_kg=data.get('weight_jin_to_kg', False))
-            for name in ('preview_png', 'source_preview_png'):
-                value[name] = 'data:image/png;base64,' + base64.b64encode(value[name]).decode('ascii')
-            return value
-        elif action == 'review_save':
-            result = ws.save_size_chart_review(folder, data['headers'], data['rows'],
-                screenshot_sha256=data['screenshot_sha256'], review_identity=data['review_identity'],
-                processing=data.get('processing'), confirmed=data.get('confirmed', False))
-        else:
-            raise ValueError('未知整理台操作')
-        if action in WRITE_ACTIONS:
-            self.on_mutated()
-        if folder and isinstance(result, dict) and 'folder_name' in result:
-            result = ws.inspect_item(folder, load_catalog(self.space_path))
-        return result
+        """读写与切店配置共用锁；允许 request 的嵌套调用。"""
+        with self._lock:
+            if self._closed:
+                raise OrganizerConflict('整理台已关闭')
+            if readonly and action in WRITE_ACTIONS:
+                raise ValueError('写操作必须使用 POST')
+            if data.get('scope') is not None and data['scope'] != self.scope:
+                raise OrganizerConflict('店铺空间或素材目录已切换，请刷新后操作')
+            if action in WRITE_ACTIONS:
+                reason = self._write_reason()
+                if reason is False or isinstance(reason, str) and reason:
+                    raise OrganizerConflict(reason or '正在跑批或切换空间，暂时禁止整理写入')
+            entries = load_catalog(self.space_path)
+            ws = self.workspace
+            folder = data.get('folder_name')
+            result = None
+            if action == 'state':
+                reason = self._write_reason()
+                return {'space_name': self.space_name, 'root': str(ws.root), 'scope': self.scope,
+                        'csrf_token': self.token, 'write_locked': bool(reason is False or isinstance(reason, str) and reason),
+                        'items': ws.list_items(entries)}
+            if action == 'item':
+                return ws.inspect_item(folder, entries)
+            if action == 'catalog_search':
+                return search_catalog(entries, data.get('query', ''), 20)
+            if action == 'catalog_import':
+                raw = base64.b64decode(data['content_base64'], validate=True)
+                imported = import_catalog_bytes(data['filename'], raw)
+                update_catalog(self.space_path, imported['entries'])
+                result = {'imported': len(imported['entries']), 'warnings': imported['warnings']}
+            elif action == 'catalog_sync':
+                result = sync_catalog_from_space(self.space_path)
+            elif action == 'sync_tasks':
+                if self.sync_tasks is None:
+                    raise ValueError('请从桌面工具箱打开整理台后同步任务')
+                result = self.sync_tasks()
+            elif action == 'bind':
+                result = ws.bind_item_id(folder, data['item_id'], data.get('note'))
+                folder = result['folder_name']
+            elif action == 'convert':
+                result = ws.convert_pngs(folder, data.get('files'))
+            elif action == 'route':
+                result = ws.route_loose_files(folder, data.get('assignments'))
+            elif action == 'order':
+                result = ws.save_order(folder, data['module'], data['ordered_files'], data.get('disabled_files', []))
+            elif action == 'renumber':
+                result = ws.renumber_files(folder, data['module'])
+            elif action == 'sku':
+                result = ws.apply_sku_mapping(folder, data['mappings'])
+            elif action == 'candidates':
+                return ws.scan_size_chart_candidates(folder)
+            elif action == 'extract':
+                result = ws.extract_size_chart(folder, data['source_relpath'], crop_box=data.get('crop_box'))
+            elif action == 'recognize':
+                value = ws.recognize_size_chart(folder, parser=self.ocr_parser, crop_box=data.get('crop_box'),
+                                                weight_jin_to_kg=data.get('weight_jin_to_kg', False))
+                for name in ('preview_png', 'source_preview_png'):
+                    value[name] = 'data:image/png;base64,' + base64.b64encode(value[name]).decode('ascii')
+                return value
+            elif action == 'review_save':
+                result = ws.save_size_chart_review(folder, data['headers'], data['rows'],
+                    screenshot_sha256=data['screenshot_sha256'], review_identity=data['review_identity'],
+                    processing=data.get('processing'), confirmed=data.get('confirmed', False))
+            else:
+                raise ValueError('未知整理台操作')
+            if action in WRITE_ACTIONS:
+                self.on_mutated()
+            if folder and isinstance(result, dict) and 'folder_name' in result:
+                result = ws.inspect_item(folder, load_catalog(self.space_path))
+            return result
 
     def _write_reason(self):
         try:

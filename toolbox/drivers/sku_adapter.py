@@ -1,6 +1,8 @@
 """已探查的 SKU 颜色图添加与替换；不创建规格、不填写 SKU 搜索主图、不提交商品。"""
 from copy import deepcopy
+import inspect
 import re
+import time
 from urllib.parse import parse_qs, urlsplit
 
 from PIL import Image
@@ -30,6 +32,15 @@ INPUTS_JS = """es => es.filter(e => !e.closest('.next-drawer')).map(e => ({
 }))"""
 DRAWER_INPUTS_JS = """es => es.map(e => ({name:e.name,type:e.type,placeholder:e.placeholder,
     value:e.value,checked:e.checked,disabled:e.disabled}))"""
+DRAWER_TRANSIENT_NONE_FIELDS = frozenset({'_originalIndex', 'skuSpecification', 'skuTitle', 'skuUniqueName'})
+
+
+def _row_metadata(expected, actual, index, drawer):
+    """共享主页面/抽屉新增字段归一化；索引只允许抽屉中的严格行号。"""
+    allowed = DRAWER_TRANSIENT_NONE_FIELDS if drawer else DRAWER_TRANSIENT_NONE_FIELDS - {'_originalIndex'}
+    return {field: actual[field] for field in set(actual) - set(expected) if field in allowed
+            and (type(actual[field]) is int and actual[field] == index
+                 if field == '_originalIndex' else actual[field] is None)}
 
 
 def fail(message, kind='mismatch'):
@@ -151,17 +162,13 @@ def _check_model(before, after, replacements, *, drawer=False, expected_pix=None
         extra = set(new) - set(expected)
         # 三个可选空元数据可在回填后的异步渲染中补齐，主页面/抽屉共用。
         # 只允许从缺失到严格 None；已存在字段仍走下方完整比较。
-        allowed = {'skuSpecification', 'skuTitle', 'skuUniqueName'}
-        if drawer:
-            allowed.add('_originalIndex')
+        allowed = DRAWER_TRANSIENT_NONE_FIELDS if drawer else DRAWER_TRANSIENT_NONE_FIELDS - {'_originalIndex'}
         if extra - allowed:
             fail('SKU 出现未识别新增字段，停止：' + '、'.join(sorted(extra - allowed)))
-        for field in extra:
-            valid = (type(new[field]) is int and new[field] == index
-                     if field == '_originalIndex' else new[field] is None)
-            if not valid:
-                fail('SKU 新增字段不符合探查值：' + field)
-            expected[field] = new[field]
+        metadata = _row_metadata(expected, new, index, drawer)
+        if extra - set(metadata):
+            fail('SKU 新增字段不符合探查值：' + '、'.join(sorted(extra - set(metadata))))
+        expected.update(metadata)
         if expected != new:
             fail('SKU ID、规格、价格、库存或其他原有字段发生变化')
     return True
@@ -238,10 +245,7 @@ def explain_model_diff(before, after, replacements, *, drawer=False, expected_pi
                 prop['img'] = actual.get('img') if image_file_key(actual.get('img')) == key else key
                 if expected_pix is not None and color in expected_pix and 'pix' in actual:
                     prop['pix'] = expected_pix[color]
-            for field in set(new) - set(expected):
-                if (field in {'skuSpecification', 'skuTitle', 'skuUniqueName'} and new[field] is None
-                        or drawer and field == '_originalIndex' and type(new[field]) is int and new[field] == index):
-                    expected[field] = new[field]
+            expected.update(_row_metadata(expected, new, index, drawer))
         walk(index, old, '', expected, new)
     if not diffs:
         add(0, left[0] if left else {}, 'model_identity', before, after)
@@ -303,6 +307,42 @@ class SkuImageAdapter:
 
     async def _inputs(self):
         return await self.page.locator('input,textarea').evaluate_all(INPUTS_JS)
+
+    async def _wait_until(self, predicate, *, timeout_ms=10000, interval_ms=200,
+                          check_guard=True, message='SKU 页面状态等待超时'):
+        """先检查条件；墙钟和累计等待双重有界，兼容无真实等待的离线桩。"""
+        deadline, waited = time.monotonic() + timeout_ms / 1000, 0
+        while True:
+            if check_guard:
+                await self._check()
+            value = predicate()
+            if inspect.isawaitable(value):
+                value = await value
+            if value:
+                return value
+            remaining = min(timeout_ms - waited, int((deadline - time.monotonic()) * 1000))
+            if remaining <= 0:
+                fail(message, 'timeout')
+            step = min(interval_ms, remaining)
+            await self.page.wait_for_timeout(step)
+            waited += step
+
+    async def _button_ready(self, button):
+        count = await button.count()
+        if count > 1:
+            fail('SKU 操作按钮不唯一')
+        return (count == 1 and await button.is_visible() and await button.is_enabled()
+                and 'next-btn-loading' not in (await button.get_attribute('class') or ''))
+
+    async def _unique(self, locator):
+        count = await locator.count()
+        if count > 1:
+            fail('SKU 页面出现多个目标浮层')
+        return count == 1
+
+    async def _color_filled(self, color, key):
+        rows = await self._visible_rows(self.scope)
+        return color in rows and rows[color]['key'] == key
 
     async def _other_media(self):
         cards = await self.page.evaluate(CARD_IMAGE_SOURCES_JS)
@@ -404,13 +444,10 @@ class SkuImageAdapter:
     async def _open_drawer(self):
         edit = self.page.locator('#sell-field-sku').get_by_text('编辑规格', exact=True)
         await edit.scroll_into_view_if_needed()
-        await self.page.wait_for_timeout(800)
-        await self._check()
+        await self._wait_until(lambda: self._button_ready(edit), message='编辑规格入口未就绪')
         await edit.click()
-        await self.page.wait_for_timeout(1500)
         self.drawer = self.page.locator('.next-drawer:visible')
-        if await self.drawer.count() != 1:
-            fail('编辑规格未打开唯一抽屉')
+        await self._wait_until(lambda: self._unique(self.drawer), message='编辑规格未打开唯一抽屉')
 
     @staticmethod
     def _check_rows(rows, colors):
@@ -450,9 +487,7 @@ class SkuImageAdapter:
         return baseline
 
     async def _new_selector(self, previous, *, batch=False):
-        for _ in range(10):
-            await self.page.wait_for_timeout(1000)
-            await self._check()
+        async def fresh_selector():
             fresh = [frame for frame in self.page.frames if not frame.is_detached()
                      and 'sucai-selector-ng/index' in frame.url
                      and all(frame is not old for old in previous)]
@@ -470,7 +505,8 @@ class SkuImageAdapter:
                 if not known:
                     fail('SKU 图片选择器参数不符合已探查路径')
                 return frame
-        fail('SKU 图片选择器未新建', 'timeout')
+            return None
+        return await self._wait_until(fresh_selector, message='SKU 图片选择器未新建')
 
     async def _pick_image(self, frame, expected):
         await selector_search(self.page, frame, expected['name'].rsplit('.', 1)[0])
@@ -489,8 +525,22 @@ class SkuImageAdapter:
         if await img.count() != 1 or image_file_key(await img.get_attribute('src')) != expected['key']:
             fail('SKU 图片搜索结果与本次预传文件键不一致')
         await card.click()
-        await self.page.wait_for_timeout(1500)
-        await self._check()
+        async def selected():
+            # 仅供独立卡片测试桩；真实页面总有外层定位上下文。
+            if not hasattr(self.page, 'locator'):
+                return image_file_key(await img.get_attribute('src')) == expected['key']
+            if parse_qs(urlsplit(frame.url).query).get('realTimeSelect') == ['true']:
+                dialog = self.page.locator('.batch-fill-sku-image-dialog:visible')
+                if not await self._unique(dialog):
+                    return False
+                focused = dialog.locator('.sku-item.focused .sku-text')
+                if not await self._unique(focused):
+                    return False
+                color = await focused.text_content()
+                rows = await self._batch_rows(dialog)
+                return color in rows and rows[color]['key'] == expected['key']
+            return await self._button_ready(frame.get_by_role('button', name='确定（1）', exact=True))
+        await self._wait_until(selected, message='SKU 选图未生效')
 
     async def _check_color_change(self, color, expected, before):
         after = await self._visible_rows(self.scope)
@@ -544,8 +594,7 @@ class SkuImageAdapter:
         previous = tuple(self.page.frames)
         target = before[color]['empty']
         await target.scroll_into_view_if_needed()
-        await self.page.wait_for_timeout(800)
-        await self._check()
+        await self._wait_until(lambda: target.is_visible(), message='SKU 空槽入口未就绪')
         current = await self._visible_rows(self.scope)
         if {k: v['url'] for k, v in current.items()} != {k: v['url'] for k, v in before.items()}:
             fail('打开新增入口前 SKU 图片状态已变化')
@@ -578,16 +627,7 @@ class SkuImageAdapter:
             fail('新增 SKU 确认前原表单值发生变化')
         await self._check_other_media()
         confirm = dialog.get_by_role('button', name='确定', exact=True)
-        for _ in range(10):
-            await self._check()
-            if await confirm.count() != 1:
-                fail('新增 SKU 外层确认按钮不唯一')
-            if (await confirm.is_visible() and await confirm.is_enabled()
-                    and 'next-btn-loading' not in (await confirm.get_attribute('class') or '')):
-                break
-            await self.page.wait_for_timeout(1000)
-        else:
-            fail('新增 SKU 外层确认按钮未就绪', 'timeout')
+        await self._wait_until(lambda: self._button_ready(confirm), message='新增 SKU 外层确认按钮未就绪')
         await self._check()
         if {k: v['key'] for k, v in (await self._batch_rows(dialog)).items()} != wanted:
             fail('新增 SKU 确认前图片身份发生变化')
@@ -596,10 +636,9 @@ class SkuImageAdapter:
             fail('等待新增 SKU 确认时原表单值发生变化')
         await self._check_other_media()
         await confirm.click()
-        await self.page.wait_for_timeout(1500)
-        await self._check()
-        if await dialog.count():
-            fail('新增 SKU 确认后弹窗未关闭')
+        async def applied():
+            return not await dialog.count() and await self._color_filled(color, expected['key'])
+        await self._wait_until(applied, message='新增 SKU 确认后弹窗未关闭或目标颜色未回填')
         await self._check_color_change(color, expected, before)
 
     async def _replace_color(self, color, expected):
@@ -627,11 +666,16 @@ class SkuImageAdapter:
         if await confirm.count() != 1:
             fail('SKU 图片选择器未出现唯一单图确认')
         await confirm.hover()
-        await self.page.wait_for_timeout(800)
-        await self._check()
+        await self._wait_until(lambda: self._button_ready(confirm), message='SKU 单图确认按钮未就绪')
         await confirm.click()
-        await self.page.wait_for_timeout(1500)
-        await self._check()
+        async def applied():
+            if not await self._color_filled(color, expected['key']):
+                return False
+            # 完整 frame 上还须确认选择器关闭；纯同步测试桩只提供回填模型。
+            if hasattr(frame, 'is_detached'):
+                return frame.is_detached() or frame not in self.page.frames
+            return True
+        await self._wait_until(applied, message='SKU 替换后选择器未关闭或目标颜色未回填')
         await self._check_color_change(color, expected, before)
 
     async def replace(self, material, expected_keys):
@@ -652,13 +696,11 @@ class SkuImageAdapter:
             if await confirm.count() != 1:
                 fail('未找到唯一的规格抽屉确认创建按钮')
             await confirm.hover()
-            await self.page.wait_for_timeout(800)
-            await self._check()
+            await self._wait_until(lambda: self._button_ready(confirm), message='规格确认创建按钮未就绪')
             await confirm.click()
-            await self.page.wait_for_timeout(2500)
-            await self._check()
-            if await self.page.locator('.next-drawer:visible').count():
-                fail('规格确认后抽屉未关闭')
+            async def closed():
+                return not await self.page.locator('.next-drawer:visible').count()
+            await self._wait_until(closed, message='规格确认后抽屉未关闭')
             self.drawer = None
         if await self._inputs() != self.baseline['inputs']:
             fail('SKU 外层确认时其他表单值发生变化')
@@ -690,19 +732,15 @@ class SkuImageAdapter:
         if await cancel.count() != 1:
             fail('规格抽屉取消按钮不唯一')
         await cancel.click()
-        await self.page.wait_for_timeout(1500)
-        await self._check()
         prompt = self.page.locator('.next-overlay-wrapper.opened:visible').filter(has_text=EXIT_TEXT)
-        if await prompt.count() != 1:
-            fail('未找到唯一的放弃规格修改提示')
+        await self._wait_until(lambda: self._unique(prompt), message='未找到唯一的放弃规格修改提示')
         confirm = prompt.get_by_role('button', name='确定', exact=True)
         if await confirm.count() != 1:
             fail('放弃规格修改提示内的确定按钮不唯一')
         await confirm.click()
-        await self.page.wait_for_timeout(1500)
-        await self._check()
-        if await self.page.locator('.next-drawer:visible').count() or await prompt.count():
-            fail('放弃规格修改后抽屉或提示未关闭')
+        async def closed():
+            return not await self.page.locator('.next-drawer:visible').count() and not await prompt.count()
+        await self._wait_until(closed, message='放弃规格修改后抽屉或提示未关闭')
         self.drawer = None
 
     async def cancel(self):

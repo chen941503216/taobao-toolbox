@@ -156,7 +156,7 @@ class RealDriver:
         await self._guard()
         expected = (getattr(getattr(self.session, 'settings', None), 'expected_shop_name', None)
                     or self.shop_name or '').strip()
-        current = await self.read_shop_name()
+        current = await self.read_shop_name(timeout_ms=2000)
         if not expected or not current or current != expected:
             raise DriverError('account_mismatch', '店铺身份无法核对或已变化，停止整批')
         self._target()
@@ -335,16 +335,29 @@ class RealDriver:
         # 来源：taobao_flow._pause；原拟人停顿范围、毫秒取整不变。
         await self.page.wait_for_timeout(int(self.random_uniform(lo, hi) * 1000))
 
-    async def read_shop_name(self):
+    async def read_shop_name(self, timeout_ms=15000):
         """只读店铺名；无法读取时返回空，不暴露底层页面异常。"""
-        if self.page is None:
+        if self.page is None or timeout_ms <= 0:
             return ''
         try:
             # 依据：真实页面探查记录第 7、11 条；构建哈希后缀不能写死。
             # 编辑页就绪不保证店铺区域已渲染，最多等 15 秒再读取。
             names = self.page.locator('[class*="UserArea_shopName"]')
-            await names.first.wait_for(state='visible', timeout=15000)
-            return (await names.first.inner_text(timeout=2000) or '').strip()
+            started = time.monotonic()
+            deadline = started + timeout_ms / 1000
+            await names.first.wait_for(state='visible', timeout=timeout_ms)
+            for _ in range((timeout_ms + 199) // 200 + 1):
+                remaining = timeout_ms - int((time.monotonic() - started) * 1000)
+                if remaining <= 0:
+                    break
+                name = (await names.first.inner_text(timeout=min(2000, remaining)) or '').strip()
+                if name:
+                    return name
+                remaining = int((deadline - time.monotonic()) * 1000)
+                if remaining <= 0:
+                    break
+                await self.page.wait_for_timeout(min(200, remaining))
+            return ''
         except Exception:
             return ''
 
@@ -465,6 +478,10 @@ class RealDriver:
             self._target()
             # 必须在 check_page 清浮层和任何填表/选图操作之前核对账号。
             self.shop_name = await self.read_shop_name()
+            if not self.shop_name:
+                await self.page.wait_for_timeout(1000)
+                await self._guard()
+                self.shop_name = await self.read_shop_name()
             self._say('当前登录店铺：' + (self.shop_name or '未读取到'))
             settings = getattr(self.session, 'settings', None)
             expected_shop_name = (getattr(settings, 'expected_shop_name', None) or '').strip()

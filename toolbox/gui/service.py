@@ -497,7 +497,7 @@ class ToolboxService:
                     return await asyncio.to_thread(self._organizer.perform, action, data, args.get("readonly", False))
                 finally:
                     self._organizer_jobs -= 1
-            return self._organizer.perform(action, data, args.get("readonly", False))
+            return await asyncio.to_thread(self._organizer.perform, action, data, args.get("readonly", False))
         if command in ("shop_create", "shop_rename", "shop_switch"):
             self._idle()
             if self.driver_mode != "real":

@@ -440,3 +440,44 @@ async def test_video_side_effect_guard_checks_hidden_sku_identity(tmp_path, monk
     root.count.return_value = 2
     with pytest.raises(DriverError, match='SKU 字段不唯一'):
         await driver._check_others()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stuck', [False, True])
+async def test_choose_waits_for_initial_loading_before_clicking_card(tmp_path, monkeypatch, stuck):
+    from types import SimpleNamespace
+    driver, prepared = prepared_adapter(tmp_path, monkeypatch)
+    rows = cards(prepared['name'])
+    button = AsyncMock()
+    target = AsyncMock()
+    target.bounding_box.return_value = {'width': 100, 'height': 100}
+    selector = SimpleNamespace(url='url')
+    selector.is_detached = lambda: button.click.await_count > 0
+    selector.locator = lambda css: SimpleNamespace(nth=lambda index: target if css == adapter.VIDEO_CARD else button)
+    states = []
+    async def evaluate(code):
+        if code == adapter.CURRENT_CARDS_JS:
+            return rows
+        loading = stuck or len(states) < 3
+        n = int(target.click.await_count > 0)
+        states.append(loading)
+        return [{'index': 0, 'text': '确认上传({})'.format(n), 'n': n,
+                 'loading': loading, 'disabled': False}]
+    selector.evaluate = evaluate
+    driver._assert_selector = AsyncMock()
+    driver._guard = AsyncMock()
+    driver.verify = AsyncMock()
+    if stuck:
+        with pytest.raises(DriverError, match='5秒'):
+            await driver._choose(selector, selector.url, CID)
+        assert sum(call.args[0] for call in driver.page.wait_for_timeout.await_args_list) == 5000
+        target.click.assert_not_awaited()
+        button.click.assert_not_awaited()
+        assert driver._assert_selector.await_count == 10
+    else:
+        await driver._choose(selector, selector.url, CID)
+        assert states[:4] == [True, True, True, False]
+        assert [call.args[0] for call in driver.page.wait_for_timeout.await_args_list[:3]] == [500] * 3
+        target.click.assert_awaited_once()
+        button.click.assert_awaited_once()
+        driver.verify.assert_awaited_once_with(CID, '宝贝讲解')

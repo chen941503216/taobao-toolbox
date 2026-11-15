@@ -75,6 +75,9 @@ def mode_data_path(root, driver):
 
 
 def _check_asset(path, directory, recursive=True):
+    # Chromium 自己管理内部锁链接和缓存；只检查档案目录与祖先边界。
+    if directory and path.name == "browser_profile":
+        recursive = False
     if path.is_symlink():
         raise ValueError("数据资产不能为符号链接，请先人工核查：{}".format(path))
     if not path.exists():
@@ -103,13 +106,16 @@ def prepare_data_layout(root):
     default = checked_path(root, real / "shops" / "default", directory=True)
     checked_path(root, real / "shops.json")
     from toolbox.gui.shop_profiles import ShopProfiles
-    ShopProfiles(root).list()  # 损坏/重复的注册表也必须在任何资产移动前拒绝。
+    shops = ShopProfiles(root).list()  # 损坏/重复的注册表也必须在任何资产移动前拒绝。
+    for shop in shops:
+        checked_path(root, real / 'shops' / shop['shop_id'] / 'browser_profile',
+                     directory=True, recursive=False)
     real_pending = []
     for name in REAL_LEGACY_ASSETS:
         directory = name in LEGACY_DIRECTORIES
         source, target = real / name, default / name
-        checked_path(root, source, directory, recursive=True)
-        checked_path(root, target, directory, recursive=True)
+        checked_path(root, source, directory, recursive=name != "browser_profile")
+        checked_path(root, target, directory, recursive=name != "browser_profile")
         if source.exists():
             if target.exists():
                 raise ValueError("旧真实数据与默认店铺冲突，未覆盖，请先人工核查")
@@ -119,9 +125,9 @@ def prepare_data_layout(root):
     for name in LEGACY_ASSETS:
         directory = name in LEGACY_DIRECTORIES
         source, target = root / name, fake / name
-        _check_asset(source, directory)
-        _check_asset(target, directory)
-        _check_asset(real / name, directory)
+        checked_path(root, source, directory, recursive=name != "browser_profile")
+        checked_path(root, target, directory, recursive=name != "browser_profile")
+        checked_path(root, real / name, directory, recursive=name != "browser_profile")
         if source.exists():
             if target.exists():
                 raise ValueError("旧模拟数据与模拟目录冲突，未覆盖，请先人工核查：{} 和 {}".format(

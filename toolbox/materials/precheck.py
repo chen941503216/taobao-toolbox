@@ -103,6 +103,13 @@ def _check_image(path, settings):
     return size
 
 
+def _image_check_info(path, settings, cache):
+    def validate():
+        width, height = _check_image(path, settings)
+        return width, height, legacy_images.detail_too_tall(path)
+    return validate() if cache is None else cache.check_image(path, settings.max_image_bytes, validate)
+
+
 def _images(task, module, settings, cache=None):
     result = Precheck(module, "no_material", reasons=["无素材，跳过"])
     root = task.material_dir
@@ -119,10 +126,10 @@ def _images(task, module, settings, cache=None):
         accepted, notes = [], []
         colors = set()
         for path in files:
-            width, height = _check_image(path, settings)
+            width, height, too_tall = _image_check_info(path, settings, cache)
             if module in _RATIOS and abs(width / height - _RATIOS[module]) / _RATIOS[module] > settings.ratio_tolerance:
                 raise ValueError("{} 宽高比不合格（{}×{}，目标 {}，容差 {:.1%}）".format(path.name, width, height, {"images_11": "1:1", "images_34": "3:4", "long_image": "2:3"}[module], settings.ratio_tolerance))
-            if module == "detail" and legacy_images.detail_too_tall(path):
+            if module == "detail" and too_tall:
                 notes.append("{} 高/宽 > 2，跳过超长图并备注".format(path.name))
                 continue
             if module == "sku_images":
@@ -200,7 +207,7 @@ def _size_chart(task, settings, cache=None):
             raise ValueError("只有尺码截图，没有审核结果，请先人工审核")
         if not images:
             raise ValueError("缺少审核时使用的尺码截图，请恢复截图并重新审核")
-        _check_image(images[0], settings)
+        _image_check_info(images[0], settings, cache)
         data = json.loads(review.read_text(encoding="utf-8"))
         _review_data(data)
         if "processing" in data:

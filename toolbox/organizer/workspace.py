@@ -3,6 +3,7 @@ import io
 import json
 import os
 import re
+import struct
 import tempfile
 import unicodedata
 import uuid
@@ -29,6 +30,30 @@ LONG_NAMES = ('长图.jpg', '长图.png', '长图.jpeg', '竖图.jpg')
 CHART_NAMES = ('尺码表.png', '尺码表.jpg')
 KEYWORDS = ('尺码', '尺寸', '号型', '身高', '体重', '胸围', '腰围', '臀围', '肩宽',
             '衣长', '袖长', '裙长', '裤长', '摆围', '均码')
+
+
+def _header_orientation(image, path):
+    # Pillow 的 PNG getexif() 在没有预读到 eXIf 时会调用 load()。按块头
+    # seek 跳过 IDAT 像素流，兼容 eXIf 在 IDAT 之后，也不做完整性校验。
+    if image.format == 'PNG' and 'exif' not in image.info:
+        with path.open('rb') as stream:
+            stream.seek(8)
+            size = path.stat().st_size
+            while stream.tell() + 12 <= size:
+                length, kind = struct.unpack('>I4s', stream.read(8))
+                if stream.tell() + length + 4 > size:
+                    return None
+                if kind == b'eXIf':
+                    if length > 1024 * 1024:
+                        return None
+                    exif = Image.Exif()
+                    exif.load(stream.read(length))
+                    return exif.get(274)
+                if kind == b'IEND':
+                    return None
+                stream.seek(length + 4, os.SEEK_CUR)
+        return None
+    return image.getexif().get(274)
 
 
 def _blob(path, content):
@@ -92,6 +117,7 @@ class MaterialWorkspace:
             raise ValueError('素材根目录不存在或不是普通目录')
         self.settings = MaterialSettings(**settings) if isinstance(settings, dict) else settings or MaterialSettings()
         self.prechecker = MaterialPrechecker(self.settings)
+        self._image_info_cache = {}
 
     def _path(self, path, directory=False, recursive=False):
         path = Path(path)
@@ -174,16 +200,30 @@ class MaterialWorkspace:
 
     def _info(self, item, path, module=None):
         self._path(path)
+        stat = path.stat()
         relative = path.relative_to(item).as_posix()
-        result = {'name': path.name, 'relpath': relative, 'bytes': path.stat().st_size,
+        result = {'name': path.name, 'relpath': relative, 'bytes': stat.st_size,
                   'url': '/image?path=' + quote(path.relative_to(self.root).as_posix(), safe=''),
                   'width': None, 'height': None, 'format': '', 'ratio_ok': False, 'too_tall': False}
         try:
-            with Image.open(path) as image:
-                kind = image.format
-                image.load()
-                oriented = ImageOps.exif_transpose(image)
-                width, height = oriented.size
+            key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ino)
+            info = self._image_info_cache.get(key)
+            if info is None:
+                with Image.open(path) as image:
+                    kind = image.format
+                    width, height = image.size
+                    try:
+                        if _header_orientation(image, path) in (5, 6, 7, 8):
+                            width, height = height, width
+                    except Exception:
+                        pass  # 损坏/不支持的 EXIF 只回退到文件头尺寸。
+                info = (width, height, kind)
+                after = path.stat()
+                if (after.st_size, after.st_mtime_ns, after.st_ino) == key[1:]:
+                    if len(self._image_info_cache) >= 4096:
+                        self._image_info_cache.pop(next(iter(self._image_info_cache)))
+                    self._image_info_cache[key] = info
+            width, height, kind = info
             result.update(width=width, height=height, format=kind, too_tall=height / width > 2,
                           recommended_module=self._recommend(width, height),
                           ratio_ok=module not in _RATIOS or abs(width / height - _RATIOS[module]) / _RATIOS[module] <= self.settings.ratio_tolerance)

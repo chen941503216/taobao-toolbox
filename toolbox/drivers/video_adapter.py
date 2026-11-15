@@ -419,6 +419,14 @@ class VideoAdapter:
         cards = await selector.evaluate(CURRENT_CARDS_JS)
         card = pick_identity_card(cards, self.prepared['name'], expected_id)
         state = confirmation_state(await selector.evaluate(CONFIRM_BUTTONS_JS))
+        for attempt in range(11):
+            if not state or not state['loading']:
+                break
+            if attempt == 10:
+                raise DriverError('mismatch', '视频选择器初始确认按钮在5秒内仍加载', module='video')
+            await self.page.wait_for_timeout(500)
+            await self._assert_selector(selector, url)
+            state = confirmation_state(await selector.evaluate(CONFIRM_BUTTONS_JS))
         if not state or state['n'] != 0 or state['loading']:
             raise DriverError('mismatch', '视频选择器已有未预期的选中项', module='video')
         target = selector.locator(VIDEO_CARD).nth(card['index'])

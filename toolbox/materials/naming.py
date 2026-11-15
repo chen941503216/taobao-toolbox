@@ -11,6 +11,22 @@ class FingerprintCache:
     """一次引擎会话内复用未变化文件的内容哈希；不在磁盘持久化。"""
     def __init__(self):
         self._entries = {}
+        self._image_checks = {}
+
+    def check_image(self, path, max_image_bytes, validate):
+        """只缓存完整校验成功且读取期间未变化的图片，策略变化也重新校验。"""
+        path = Path(path).resolve()
+        before = self._signature(path)
+        key = (str(path), before, max_image_bytes)
+        if key in self._image_checks:
+            return self._image_checks[key]
+        value = validate()
+        if self._signature(path) != before:
+            raise ValueError("{} 在图片校验期间发生变化，请重新预检".format(path.name))
+        if len(self._image_checks) >= 4096:
+            self._image_checks.pop(next(iter(self._image_checks)))
+        self._image_checks[key] = value
+        return value
 
     @staticmethod
     def _signature(path):

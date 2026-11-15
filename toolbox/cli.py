@@ -20,7 +20,7 @@ RESULT_LABELS = dict(STATUS_LABELS, ready="可做", completed="已结束", dry="
 def parser():
     result = argparse.ArgumentParser(prog="python -m toolbox", description="淘宝链接优化工具：假驱动 / 受验证登记限制的真实驱动")
     result.add_argument("--version", action="version", version="%(prog)s " + VERSION)
-    result.add_argument("--db", type=Path, default=data_dir() / "state.sqlite3", help="状态库路径（所有命令共用）")
+    result.add_argument("--db", type=Path, default=None, help="状态库路径；默认 fake/state.sqlite3，真实运行必须显式指定店铺库")
     result.add_argument("--min-item-id-digits", type=int, default=DEFAULT_MIN_ITEM_ID_DIGITS,
                         help="宝贝ID最少位数，默认9；所有登记与运行入口共用")
     sub = result.add_subparsers(dest="command", required=True)
@@ -258,8 +258,42 @@ def execute(args):
     return 0
 
 
+def _validate_database(args):
+    if args.command != "run" or args.driver != "real":
+        if args.db is None:
+            args.db = data_dir() / "fake" / "state.sqlite3"
+        return
+    if args.db is None:
+        raise ValueError("真实运行必须显式提供 --db 店铺状态库")
+    if not args.expected_shop_name or not args.expected_shop_name.strip():
+        raise ValueError("真实运行必须提供非空白 --expected-shop-name")
+    from .gui.data_layout import checked_path
+    from .gui.shop_profiles import ShopProfiles, checked_shop_id
+    path = args.db.expanduser().absolute()
+    if (".." in path.parts or len(path.parts) < 5 or path.name != "state.sqlite3"
+            or path.parent.parent.name != "shops" or path.parent.parent.parent.name != "real"):
+        raise ValueError("真实 --db 必须为 <root>/real/shops/<shop_id>/state.sqlite3")
+    shop_id = checked_shop_id(path.parent.name)
+    root = path.parents[3]
+    checked_path(root, root, directory=True)
+    checked_path(root, path)
+    args.expected_shop_name = args.expected_shop_name.strip()
+    profiles = ShopProfiles(root)
+    checked_path(root, profiles.path)
+    if profiles.path.exists():
+        shop = profiles.get(shop_id)
+        if shop['bound_shop_name'] and args.expected_shop_name != shop['bound_shop_name']:
+            raise ValueError("--expected-shop-name 与空间绑定店铺名不一致")
+    args.db = path
+
+
 def main(argv=None):
-    args = parser().parse_args(argv)
+    argument_parser = parser()
+    args = argument_parser.parse_args(argv)
+    try:
+        _validate_database(args)
+    except (OSError, ValueError) as exc:
+        argument_parser.error(str(exc))
     try:
         return execute(args)
     except (OSError, ValueError, RuntimeError, sqlite3.Error, DriverError) as exc:

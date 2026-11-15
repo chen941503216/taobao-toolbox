@@ -10,11 +10,12 @@ ATTENTION_KINDS = frozenset(("captcha", "slider", "login_expired", "account_mism
 class DriverError(Exception):
     """驱动只携带证据，不替执行引擎决定重试或补填。"""
 
-    def __init__(self, kind, message, screenshot_path="", *, module=None):
+    def __init__(self, kind, message, screenshot_path="", *, module=None, item_failure=False):
         super().__init__(message)
         self.kind = kind
         self.screenshot_path = screenshot_path
         self.module = module
+        self.item_failure = item_failure
 
 
 class PageDriver(Protocol):

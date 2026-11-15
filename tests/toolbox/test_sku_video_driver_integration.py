@@ -434,10 +434,14 @@ async def test_engine_stops_failed_replacement_and_closes_owned_pages(wired, med
 
 @pytest.mark.parametrize('module', ['sku_images', 'video'])
 @pytest.mark.asyncio
-async def test_service_selfcheck_reads_and_closes_without_preparing_or_mutating(wired, media, module):
+async def test_service_selfcheck_reads_and_closes_without_preparing_or_mutating(wired, media, module, tmp_path):
+    from toolbox.gui.shop_profiles import ShopProfiles
     driver, session, calls = wired
     task, checks = media
     service = ToolboxService.__new__(ToolboxService)
+    service._profiles = ShopProfiles(tmp_path / 'service-data')
+    service._profiles.ensure_default()
+    service.active_shop_id = 'default'
     service.events = queue.Queue()
     service._closing = threading.Event()
     service._loop = asyncio.get_running_loop()

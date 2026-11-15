@@ -810,7 +810,7 @@ class RealDriver:
             self._target()
             upload_chart = bind_chart_to_page(chart, snapshot)
         except ValueError as exc:
-            raise DriverError('invalid_material', str(exc), module=module) from exc
+            raise DriverError('invalid_material', str(exc), module=module, item_failure=True) from exc
         # 以下页面步骤来自 taobao_flow._open_publish_and_upload；除下载外顺序/等待不变。
         await self._enable_range_mode(chart)
         await self._pause(1.2, 3.0)

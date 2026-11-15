@@ -159,8 +159,9 @@ def test_modes_isolate_tasks_status_runs_reports_and_restart(service_factory, tm
     with StateStore(service.db_path, readonly=True) as store:
         assert store.get_module(ITEM, "images_11")["status"] == "pending"
     assert Path(fake_result["report_path"]).parents[2] == fake_db.parent
-    assert service._engine.run_dir == tmp_path / "data" / "real" / "runs"
-    assert service._engine.driver.output_dir == tmp_path / "data" / "real" / "uploads"
+    assert service.db_path.parent == tmp_path / "data" / "real" / "shops" / "default"
+    assert service._engine.run_dir == service.db_path.parent / "runs"
+    assert service._engine.driver.output_dir == service.db_path.parent / "uploads"
     session = service._session
     service.close().result(timeout=10)
     assert session.closed == 1

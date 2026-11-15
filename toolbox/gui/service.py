@@ -21,7 +21,7 @@ from toolbox.core.browser import BrowserSettings, BrowserSession
 from toolbox.engine import Engine, FakeDriver, Fault
 from toolbox.engine.plan import checked_plan, default_plan, load_plan, save_plan
 from toolbox.engine.tasks import register_tasks
-from toolbox.engine.driver import DriverError
+from toolbox.engine.driver import DriverError, ATTENTION_KINDS
 from toolbox.engine.real_gate import guard_driver_plan, verified_modules
 from toolbox.materials import import_tasks, scan_root
 from toolbox.materials.naming import content_fingerprint
@@ -30,7 +30,11 @@ from toolbox.models import MODULE_ORDER, Task
 from toolbox.report import export_report, report_data
 from toolbox.state import StateStore
 from toolbox.gui.fake import GuiFakeDriver
-from toolbox.gui.data_layout import prepare_data_layout, mode_data_path, relocated_legacy_path
+from toolbox.gui.data_layout import (prepare_data_layout, mode_data_path, relocated_legacy_path,
+                                     relocated_real_legacy_path, atomic_json, checked_path)
+from toolbox.gui.data_layout import REAL_LEGACY_ASSETS, LEGACY_DIRECTORIES
+from toolbox.gui.shop_profiles import ShopProfiles
+from toolbox.core.notifier import WebhookNotifier, checked_notification, masked_webhook
 
 
 class ToolboxService:
@@ -61,6 +65,8 @@ class ToolboxService:
         self._selfcheck_confirmation = None
         self._mode_changing = False
         self._confirmed_shop = ""
+        self.active_shop_id = "default"
+        self._profiles = ShopProfiles(self.root_path)
         self._cleanup_error = ""
         self._engine_options = dict(engine_options or {})
         self._ocr_parser = ocr_parser
@@ -157,6 +163,10 @@ class ToolboxService:
     async def _serve(self):
         with SingleInstanceLock(self._engine_options.get("lock_path") or default_lock_path()):
             prepare_data_layout(self.root_path)
+            self._profiles.ensure_default()
+            settings = self._read_settings()
+            self.active_shop_id = settings["active_shop_id"]
+            self._write_json(self.root_path / "settings.json", settings)
         self._ocr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="toolbox-ocr")
         self._shutdown_requested = asyncio.Event()
         try:
@@ -196,10 +206,16 @@ class ToolboxService:
     def _mode_info(self):
         return {"driver": self.driver_mode, "db_path": str(self.db_path),
                 "data_path": str(self.data_path), "root_path": str(self.root_path),
-                "shop_name": self._confirmed_shop}
+                "shop_name": self._confirmed_shop, "active_shop_id": self.active_shop_id,
+                "shop": self._profiles.get(self.active_shop_id), "shops": self._profiles.list()}
 
-    def _build_mode(self, mode, browser=None):
-        target = mode_data_path(self.root_path, mode)
+    def _build_mode(self, mode, browser=None, shop_id=None, notification=None):
+        settings_data = self._read_settings()
+        profile = self._profiles.get(shop_id or self.active_shop_id)
+        target = (self._profiles.directory(profile["shop_id"]) if mode == "real"
+                  else mode_data_path(self.root_path, mode))
+        for name in REAL_LEGACY_ASSETS:
+            checked_path(self.root_path, target / name, directory=name in LEGACY_DIRECTORIES)
         target.mkdir(parents=True, exist_ok=True)
         store = StateStore(target / "state.sqlite3")
         session = None
@@ -210,7 +226,8 @@ class ToolboxService:
                     raise ValueError("模拟模式必须使用假驱动")
             else:
                 from toolbox.drivers.real import RealDriver
-                settings = BrowserSettings(**(browser or self._read_settings()["browser"]))
+                settings = BrowserSettings(**dict(browser or settings_data["browser"],
+                                                  expected_shop_name=profile["bound_shop_name"] or None))
                 session = self._session_factory(settings, status_callback=self._browser_status,
                                                 data_root=target)
                 driver = (self._real_driver_factory or RealDriver)(
@@ -219,6 +236,7 @@ class ToolboxService:
                     raise ValueError("真实模式必须使用真实驱动")
             options = dict(self._engine_options)
             options["registry_path"] = self._registry_path or options.get("registry_path")
+            options.setdefault("notifier", WebhookNotifier(notification or settings_data["notification"]))
             engine = Engine(driver, store, event_callback=self.events.put,
                             confirm_callback=self._confirm, run_dir=target / "runs", **options)
         except BaseException:
@@ -240,7 +258,7 @@ class ToolboxService:
     async def _change_mode(self, mode, settings):
         # Constructing BrowserSession/RealDriver is lazy. Validate the complete new
         # assembly before closing the active session or replacing persisted settings.
-        configuration = self._build_mode(mode, settings["browser"])
+        configuration = self._build_mode(mode, settings["browser"], settings["active_shop_id"], settings["notification"])
         old_session = self._session
         try:
             await self._close_session()
@@ -251,6 +269,7 @@ class ToolboxService:
             # run; a failed close retains its ownership for a later retry.
             self._session = old_session
             raise
+        self.active_shop_id = settings["active_shop_id"]
         self._activate_mode(mode, configuration)
 
     async def _close_session(self):
@@ -355,7 +374,36 @@ class ToolboxService:
                 raise ValueError("备注不能为空")
             return self._store.add_note(args["item_id"], text.strip(), args.get("module"))
         if command == "settings_get":
-            return self._read_settings()
+            return self._settings_view(self._read_settings())
+        if command == "shops_list":
+            return self._mode_info()
+        if command in ("shop_create", "shop_rename", "shop_switch"):
+            self._idle()
+            if self.driver_mode != "real":
+                raise ValueError("请先进入真实模式再管理店铺空间")
+            if self._review_jobs:
+                raise RuntimeError("尺码识别尚未结束，不能修改店铺")
+            self._mode_changing = True
+            try:
+                if command == "shop_switch":
+                    shop_id = args.get("shop_id")
+                    self._profiles.get(shop_id)
+                    if shop_id != self.active_shop_id:
+                        settings = self._read_settings()
+                        settings["active_shop_id"] = shop_id
+                        with SingleInstanceLock(self._engine.lock_path):
+                            await self._change_mode("real", settings)
+                else:
+                    with SingleInstanceLock(self._engine.lock_path):
+                        if command == "shop_create":
+                            self._profiles.create(args.get("display_name"), args.get("shop_id"))
+                        else:
+                            self._profiles.rename(args.get("shop_id"), args.get("display_name"))
+                result = self._mode_info()
+                self.events.put(dict(result, type="shops_changed"))
+                return result
+            finally:
+                self._mode_changing = False
         if command == "capabilities":
             return self._capabilities()
         if command == "mode_switch":
@@ -371,16 +419,20 @@ class ToolboxService:
             self._mode_changing = True
             try:
                 settings = self._settings_candidate({"driver": target}, mode=target)
-                await self._change_mode(target, settings)
+                with SingleInstanceLock(self._engine.lock_path):
+                    await self._change_mode(target, settings)
                 result = self._mode_info()
                 self.events.put(dict(result, type="mode_changed"))
                 return result
             finally:
                 self._mode_changing = False
         if command == "open_path":
-            path = Path(args["path"]).expanduser().resolve()
+            path = Path(args["path"]).expanduser().absolute()
             if self.driver_mode == "fake":
                 path = Path(relocated_legacy_path(self.root_path, path))
+            elif self.active_shop_id == "default":
+                path = Path(relocated_real_legacy_path(self.root_path, path))
+            checked_path(self.data_path, path, directory=path.is_dir())
             try:
                 path.relative_to(self.root_path.resolve())
             except ValueError:
@@ -401,12 +453,16 @@ class ToolboxService:
                     self._idle()
                     self._mode_changing = True
                     try:
-                        await self._change_mode(self.driver_mode, settings)
+                        with SingleInstanceLock(self._engine.lock_path):
+                            await self._change_mode(self.driver_mode, settings)
                         self.events.put({"type": "shop_confirmed", "shop_name": "", "driver": self.driver_mode})
-                        return settings
+                        return self._settings_view(settings)
                     finally:
                         self._mode_changing = False
-            return self._save_settings(args["settings"])
+            saved = self._save_settings(args["settings"])
+            if not self.is_running:
+                self._engine.notifier = WebhookNotifier(saved["notification"])
+            return self._settings_view(saved)
         if command == "plan_list":
             return sorted(path.stem for path in (self.root_path / "plans").glob("*.json"))
         if command == "plan_load":
@@ -598,6 +654,8 @@ class ToolboxService:
         if self._closing.is_set():
             raise RuntimeError("程序正在安全退出，不能开始运行")
         self._engine.reset_controls()
+        if "notifier" not in self._engine_options:
+            self._engine.notifier = WebhookNotifier(self._read_settings()["notification"])
         self._running.set()
         phase = "selfcheck" if self.driver_mode == "real" else "run"
         try:
@@ -631,6 +689,9 @@ class ToolboxService:
                              "action": phase,
                              "error_type": getattr(exc, "kind", "selfcheck_failed"),
                              "message": sanitize(str(exc))})
+            if phase == "selfcheck" and getattr(exc, "kind", "") in ATTENTION_KINDS.union({"close_failed"}):
+                await self._engine.notify_selfcheck_failure(current["plan"],
+                    self._profiles.get(self.active_shop_id)["bound_shop_name"])
             raise
         finally:
             self._running.clear()
@@ -662,7 +723,9 @@ class ToolboxService:
         # confirmation becomes the expected identity for every subsequent open().
         self._confirmed_shop = ""
         self.events.put({"type": "shop_confirmed", "shop_name": "", "driver": "real"})
-        self._session.settings = replace(self._session.settings, expected_shop_name=None)
+        profile = self._profiles.get(self.active_shop_id)
+        bound = profile["bound_shop_name"]
+        self._session.settings = replace(self._session.settings, expected_shop_name=bound or None)
         self._session.recheck_login()
         self._browser_status("正在只读自检：连接浏览器、确认登录并读取第一个链接")
         modules = []
@@ -677,6 +740,12 @@ class ToolboxService:
             shop = str(getattr(driver, "shop_name", "") or "").strip()
             if not shop:
                 raise DriverError("account_mismatch", "自检未读取到店铺名，不能确认账号，请检查登录后重新预检并运行")
+            if bound and bound != shop:
+                raise DriverError("account_mismatch", "当前空间绑定店铺：{}；实际登录店铺：{}".format(bound, shop))
+            try:
+                self._profiles.check_binding(self.active_shop_id, shop)
+            except ValueError as exc:
+                raise DriverError("account_mismatch", str(exc)) from None
             for module in MODULE_ORDER:
                 if current["plan"]["modules"][module]["enabled"]:
                     existing = await driver.read_current(module)
@@ -702,7 +771,7 @@ class ToolboxService:
             return False
         request_id, future = uuid.uuid4().hex, self._loop.create_future()
         self._selfcheck_confirmation = (request_id, future)
-        evidence = {"shop_name": shop, "item_id": task.item_id, "modules": modules,
+        evidence = {"shop_name": shop, "shop": profile, "item_id": task.item_id, "modules": modules,
                     "total": len(runnable), "run_mode": current["plan"]["run_mode"], "driver": "real"}
         self.events.put({"type": "selfcheck_confirmation", "request_id": request_id, "evidence": evidence})
         try:
@@ -712,9 +781,14 @@ class ToolboxService:
             self.events.put({"type": "selfcheck_confirmation_closed", "request_id": request_id})
         if not accepted or self._closing.is_set() or self._engine._stopped.is_set():
             return False
+        try:
+            self._profiles.bind(self.active_shop_id, shop)
+        except ValueError as exc:
+            raise DriverError("account_mismatch", str(exc)) from None
         self._confirmed_shop = shop
         self._session.settings = replace(self._session.settings, expected_shop_name=shop)
-        self.events.put({"type": "shop_confirmed", "shop_name": shop, "driver": "real"})
+        self.events.put({"type": "shop_confirmed", "shop_name": shop, "driver": "real",
+                         "shop": self._profiles.get(self.active_shop_id)})
         return True
 
     @staticmethod
@@ -798,6 +872,7 @@ class ToolboxService:
 
     def _read_settings(self):
         path = self.root_path / "settings.json"
+        checked_path(self.root_path, path)
         if not path.exists():
             data = {}
         else:
@@ -805,9 +880,12 @@ class ToolboxService:
         if not isinstance(data, dict):
             raise ValueError("设置文件格式不合格")
         result = dict({"material_root": "", "plan": default_plan(), "geometry": "1280x820", "driver": "fake",
-                       "browser": {"connection": "launch", "cdp_url": None, "channel": None}}, **data)
+                       "browser": {"connection": "launch", "cdp_url": None, "channel": None},
+                       "active_shop_id": "default", "notification": checked_notification({})}, **data)
         mode_data_path(self.root_path, result["driver"])
         result["browser"] = self._checked_browser(result["browser"])
+        self._profiles.get(result["active_shop_id"])
+        result["notification"] = checked_notification(result["notification"])
         return result
 
     @staticmethod
@@ -819,10 +897,19 @@ class ToolboxService:
         return normalized
 
     def _settings_candidate(self, updates, mode=None):
-        if not isinstance(updates, dict) or set(updates) - {"material_root", "plan", "geometry", "driver", "browser"}:
+        if not isinstance(updates, dict) or set(updates) - {"material_root", "plan", "geometry", "driver", "browser", "active_shop_id", "notification"}:
             raise ValueError("设置字段不合格")
         settings = self._read_settings()
+        if updates.get("active_shop_id", self.active_shop_id) != self.active_shop_id:
+            raise ValueError("切换店铺空间必须使用店铺切换命令")
+        old_notification = settings["notification"]
         settings.update(updates)
+        candidate = settings["notification"]
+        if isinstance(candidate, dict) and candidate.get("url") == masked_webhook(old_notification["url"]):
+            candidate = dict(candidate, url=old_notification["url"])
+        settings["notification"] = checked_notification(candidate)
+        if settings["notification"] != old_notification:
+            self._idle()
         if settings.get("driver") != (mode or self.driver_mode):
             raise ValueError("切换真实驱动或模拟驱动必须使用模式切换并完成确认")
         settings["browser"] = self._checked_browser(settings["browser"])
@@ -840,7 +927,10 @@ class ToolboxService:
 
     @staticmethod
     def _write_json(path, data):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(path.name + ".tmp")
-        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(path)
+        atomic_json(path, data)
+
+    @staticmethod
+    def _settings_view(settings):
+        result = copy.deepcopy(settings)
+        result["notification"]["url"] = masked_webhook(result["notification"]["url"])
+        return result

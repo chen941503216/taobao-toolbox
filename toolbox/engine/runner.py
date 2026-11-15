@@ -12,6 +12,8 @@ from pathlib import Path
 from toolbox.compat import sanitize
 from toolbox.core.lock import SingleInstanceLock
 from toolbox.core.paths import default_lock_path
+from toolbox.core.sleep_guard import SleepGuard
+from toolbox.core.notifier import WebhookNotifier
 from toolbox.models import MODULE_ORDER
 from toolbox.modules import MODULES
 from toolbox.report import export_report, save_baseline
@@ -37,7 +39,7 @@ class Engine:
     def __init__(self, driver, store, *, prechecker=None, sleep=asyncio.sleep,
                  clock=datetime.now, event_callback=None, confirm_callback=None,
                  lock_path=None, run_dir=None, random_uniform=random.uniform,
-                 registry_path=None):
+                 registry_path=None, sleep_guard_factory=SleepGuard, notifier=None):
         self.driver = driver
         self.store = store
         if prechecker is None:
@@ -52,6 +54,8 @@ class Engine:
         self.run_dir = Path(run_dir) if run_dir is not None else Path(store.path).parent / "runs"
         self.random_uniform = random_uniform
         self.registry_path = Path(registry_path) if registry_path is not None else None
+        self.sleep_guard_factory = sleep_guard_factory
+        self.notifier = notifier or WebhookNotifier()
         self._paused = threading.Event()
         self._stopped = threading.Event()
         self._submitted_ids = set()
@@ -220,6 +224,8 @@ class Engine:
             await self.driver.close()
             return True
         except Exception as exc:
+            self.stop()
+            self._item_close_failure = exc
             intervention = isinstance(exc, DriverError) and exc.kind in ATTENTION_KINDS
             if intervention:
                 self.stop()
@@ -275,7 +281,7 @@ class Engine:
         if scope not in ("all", "selected", "failed", "unfinished"):
             raise ValueError("范围必须是 all、selected、failed 或 unfinished")
         guard_driver_plan(self.driver, plan, registry_path=self.registry_path)
-        with self._run_guard():
+        with self._run_guard(), self.sleep_guard_factory():
             tasks = list(self.store.list_tasks() if tasks is None else tasks)
             ids = [task.item_id for task in tasks]
             if len(ids) != len(set(ids)):
@@ -332,7 +338,8 @@ class Engine:
                         await self._emit("item_skipped", run_id, item_id=task.item_id, result="done", message="素材未变，已完成模块不重跑")
                         self.store.record_item(run_id, task.item_id, "skipped", started_at=self.clock().isoformat(), counted=False,
                                                reason="素材未变，已完成模块不重跑", attempts=0, finished_at=self.clock().isoformat())
-                        items.append({"item_id": task.item_id, "status": "skipped", "reason": "素材未变，已完成模块不重跑", "attempts": 0})
+                        items.append({"item_id": task.item_id, "status": "skipped", "reason": "素材未变，已完成模块不重跑", "attempts": 0,
+                                      "systemic_failure": False, "stop_batch": False})
                         continue
                     held = task.item_id in self._unresolved_items or any(
                         self.store.get_module(task.item_id, m)["status"] == "attention" for m in active)
@@ -349,9 +356,9 @@ class Engine:
                         status = "attention" if outcome["status"] == "attention" else "stopped"
                         stopped_reason = outcome.get("reason", "需要人工介入")
                         break
-                    if outcome["status"] in ("failed", "invalid", "attention"):
+                    if outcome.get("systemic_failure"):
                         consecutive += 1
-                    else:
+                    elif outcome["status"] in ("done", "dry"):
                         consecutive = 0
                     if consecutive >= pacing["stop_after_consecutive_failures"]:
                         status, stopped_reason = "stopped", "连续失败达到上限，已停止整批"
@@ -368,12 +375,24 @@ class Engine:
                 raise
             finally:
                 elapsed = max(0.0, (self.clock() - started).total_seconds())
-                self.store.finish_run(run_id, finished_at=self.clock().isoformat(), status=status,
-                                      elapsed_seconds=elapsed, verification_count=self._verification_count,
-                                      stopped_reason=stopped_reason)
-                report_path = export_report(self.store, run_id, self.run_dir / run_id / "report.xlsx")
-                await self._emit("batch_end", run_id, result=status, message=stopped_reason, report_path=str(report_path),
-                                 elapsed_seconds=elapsed, verification_count=self._verification_count)
+                summary = self._notification_summary(items, confirmed_shop, plan, elapsed,
+                    "intervention" if status == "attention" or any(i.get("stop_batch") and i.get("action") in ("close", "readback") for i in items)
+                    else "systemic" if consecutive >= pacing["stop_after_consecutive_failures"] else status)
+                # 停批告警在导出报告之前发出；通知的网络/日志异常不会中断收尾。
+                if status in ("attention", "stopped") and summary["reason"] in ("intervention", "systemic"):
+                    await self._notify("stopped", summary, run_id)
+                try:
+                    self.store.finish_run(run_id, finished_at=self.clock().isoformat(), status=status,
+                                          elapsed_seconds=elapsed, verification_count=self._verification_count,
+                                          stopped_reason=stopped_reason)
+                    report_path = export_report(self.store, run_id, self.run_dir / run_id / "report.xlsx")
+                    await self._emit("batch_end", run_id, result=status, message=stopped_reason, report_path=str(report_path),
+                                     elapsed_seconds=elapsed, verification_count=self._verification_count)
+                except BaseException:
+                    summary["reason"] = "failed"
+                    raise
+                finally:
+                    await self._notify("finished", summary, run_id)
             return {"run_id": run_id, "status": status, "items": items, "report_path": str(report_path),
                     "reason": stopped_reason, "elapsed_seconds": elapsed, "verification_count": self._verification_count,
                     "driver": "fake" if self.driver.is_fake else "real", "shop_name": confirmed_shop}
@@ -395,14 +414,17 @@ class Engine:
     async def run_item(self, task, plan, run_id, checks=None):
         """内部事务入口；调用方应优先使用 run_batch([task]) 持有单实例锁。"""
         close_interventions = []
+        self._item_close_failure = None
         result = await self._run_item(task, plan, run_id, checks, close_interventions)
-        if close_interventions:
-            error = close_interventions[-1]
+        if self._item_close_failure is not None:
+            exc = self._item_close_failure
+            error = exc if isinstance(exc, DriverError) else DriverError("close_failed", str(exc))
             # 关闭在 finally 中执行；在正常收尾后更新结果，不能吞掉取消或异常。
             return self._finish_item(task, run_id, "attention",
                                      result["reason"] + "；关闭编辑页失败：" + str(error), result["attempts"],
                                      action="close", error_type=error.kind, platform_text=str(error),
-                                     screenshot_path=error.screenshot_path, stop_batch=True)
+                                     screenshot_path=error.screenshot_path, stop_batch=True,
+                                     **({"submission_resolved": False} if task.item_id in self._submitted_ids else {}))
         return result
 
     async def _validate_driver_materials(self, task, materials, run_id, attempts):
@@ -461,6 +483,7 @@ class Engine:
             baseline_summaries = {}
             prepared = []
             submitted = False
+            mutation_started = False
             try:
                 await self._safe_point(run_id)
                 for module in ready:
@@ -533,6 +556,7 @@ class Engine:
                     if latest.status != "ready" or latest.fingerprint != checks[current].fingerprint:
                         raise DriverError("material_changed", "删除前素材发生变化或已不合格，请重新预检：" + "；".join(latest.reasons))
                     action = "delete"
+                    mutation_started = True
                     await module.delete(self.driver)
                     action = "add"
                     await module.add(self.driver, checks[current])
@@ -616,8 +640,14 @@ class Engine:
                                              stop_batch=error.kind in ATTENTION_KINDS)
                 retry = error.kind in ("timeout", "transient") and not submitted and attempt < plan["retry"]["max_attempts"]
                 if not retry:
+                    item_failure = (error.kind in ("template_rejected", "material_changed")
+                                    or (error.kind == "no_entry" and action == "read_current")
+                                    or (error.kind in ("missing_item", "no_entry", "invalid_material") and not mutation_started)
+                                    or (getattr(error, "item_failure", False)
+                                        and error.kind not in ("timeout", "transient", "add_failed") and action != "verify"))
                     return self._finish_item(task, run_id, "failed", str(error), attempt, action=action,
-                                             error_type=error.kind, platform_text=str(error), screenshot_path=error.screenshot_path)
+                                             error_type=error.kind, platform_text=str(error), screenshot_path=error.screenshot_path,
+                                             systemic_failure=not item_failure)
             finally:
                 await self._close(run_id, task, interventions=None if submitted else close_interventions)
             backoffs = plan["retry"]["backoff_seconds"]
@@ -627,10 +657,13 @@ class Engine:
                 return self._finish_item(task, run_id, "pending", "重试前已停止，本链接未提交", attempt)
 
     def _finish_item(self, task, run_id, status, reason, attempts, **fields):
+        fields.setdefault("systemic_failure", False)
         self.store.record_item(run_id, task.item_id, status, reason=sanitize(reason), attempts=attempts,
                                finished_at=self.clock().isoformat(), **fields)
         return dict(item_id=task.item_id, status=status, reason=sanitize(reason), attempts=attempts,
-                    stop_batch=fields.get("stop_batch", False), unprocessed=fields.get("unprocessed", False))
+                    stop_batch=fields.get("stop_batch", False), unprocessed=fields.get("unprocessed", False),
+                    systemic_failure=fields["systemic_failure"], action=fields.get("action", ""),
+                    error_type=fields.get("error_type", ""))
 
     async def _commit_and_readback(self, task, run_id, checks, prepared, attempt):
         """不可暂停区：不检查 stop/pause，不调用补填，不重试提交。"""
@@ -650,6 +683,7 @@ class Engine:
                 await self._emit("attention", run_id, item_id=task.item_id, action="submit", result="attention", message=str(error))
                 return self._finish_item(task, run_id, "attention", str(error), attempt,
                                          submission_resolved=error.kind == "mandatory_fields",
+                                         action="submit", error_type=error.kind,
                                          stop_batch=error.kind in ATTENTION_KINDS)
             if error.kind == "save_failed":
                 saved = "failed"
@@ -661,7 +695,7 @@ class Engine:
                         if save_error is not None else {})
             for module in prepared:
                 await self._result(task, module, "failed", run_id, reason="平台明确提示保存失败；本次不再提交", error_type="save_failed", action="confirm_saved", attempt=attempt, **evidence)
-            return self._finish_item(task, run_id, "failed", "平台明确提示保存失败；本次不再提交", attempt, submission_resolved=True, **evidence)
+            return self._finish_item(task, run_id, "failed", "平台明确提示保存失败；本次不再提交", attempt, submission_resolved=True, systemic_failure=True, **evidence)
         # 即使平台提示成功，也重新打开，从已保存内容回读；旧提示没有完成效力。
         if not await self._close(run_id, task):
             for module in prepared:
@@ -679,7 +713,7 @@ class Engine:
                 await self._result(task, module, "attention", run_id, reason="提交后无法回读：" + str(error), error_type=error.kind, action="readback", attempt=attempt,
                                    platform_text=str(error), screenshot_path=error.screenshot_path)
             await self._emit("attention", run_id, item_id=task.item_id, action="readback", result="attention", message=str(error))
-            return self._finish_item(task, run_id, "attention", "提交后无法回读：" + str(error), attempt, stop_batch=True)
+            return self._finish_item(task, run_id, "attention", "提交后无法回读：" + str(error), attempt, stop_batch=True, action="readback")
         any_attention = False
         for index, module in enumerate(prepared):
             try:
@@ -704,4 +738,29 @@ class Engine:
             await self._emit("attention", run_id, item_id=task.item_id, action="readback", result="attention", message="部分模块回读未通过，请人工核查")
         return self._finish_item(task, run_id, "attention" if any_attention else "done",
                                  "部分模块回读未通过" if any_attention else "所有参与模块回读一致", attempt,
-                                 submission_resolved=not any_attention, stop_batch=any_attention)
+                                 submission_resolved=not any_attention, stop_batch=any_attention,
+                                 action="readback")
+
+    def _notification_summary(self, items, shop, plan, elapsed, reason):
+        counts = {status: sum(row["status"] == status for row in items)
+                  for status in ("done", "dry", "skipped", "invalid", "failed", "attention")}
+        return dict(counts, shop_name=shop, mode=plan["run_mode"], driver="fake" if self.driver.is_fake else "real", total=len(items),
+                    skipped_invalid=counts["skipped"] + counts["invalid"], elapsed_seconds=elapsed, reason=reason)
+
+    async def _notify(self, kind, summary, run_id):
+        if isinstance(self.notifier, WebhookNotifier) and not self.notifier.enabled:
+            return
+        try:
+            # urllib 是同步 API，不占用引擎事件循环，停止/界面仍可响应。
+            error = await asyncio.to_thread(self.notifier.send, kind, summary)
+        except Exception:
+            error = "远程通知发送失败，批次状态保留"
+        if error:
+            try:
+                await self._emit("notification_error", run_id, action="notification", message="远程通知发送失败，批次状态保留")
+            except Exception:
+                pass
+
+    async def notify_selfcheck_failure(self, plan, shop_name):
+        # 自检尚未创建 run_id；不向不存在的批次写事件，仅发固定摘要。
+        await self._notify("stopped", self._notification_summary([], shop_name, plan, 0, "intervention"), None)

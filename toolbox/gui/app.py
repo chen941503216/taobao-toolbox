@@ -112,6 +112,8 @@ class ToolboxApp:
         self.settings = {}
         self.driver_mode = "fake"
         self.confirmed_shop = ""
+        self.shop = None
+        self.shops = []
         self.capability_states = {}
         self.registry_error = ""
         self.mode_switching = False
@@ -123,6 +125,18 @@ class ToolboxApp:
         self.mode_banner = tk.Label(root, text="模拟模式：不会操作真实店铺", background="#fff2cc", foreground="#754500",
                                     anchor="w", padx=16, pady=10, font=font.nametofont("TkHeadingFont"))
         self.mode_banner.pack(fill="x")
+        self.shop_bar = ttk.Frame(root, padding=(12, 6))
+        ttk.Label(self.shop_bar, text="当前店铺空间").pack(side="left")
+        self.shop_var = tk.StringVar()
+        self.shop_combo = ttk.Combobox(self.shop_bar, textvariable=self.shop_var, state="readonly", width=24)
+        self.shop_combo.pack(side="left", padx=8)
+        self.shop_combo.bind("<<ComboboxSelected>>", lambda event: self.switch_shop())
+        self.shop_add_button = ttk.Button(self.shop_bar, text="新增店铺", command=self.create_shop)
+        self.shop_add_button.pack(side="left", padx=4)
+        self.shop_rename_button = ttk.Button(self.shop_bar, text="重命名空间", command=self.rename_shop)
+        self.shop_rename_button.pack(side="left", padx=4)
+        self.shop_binding = tk.StringVar()
+        ttk.Label(self.shop_bar, textvariable=self.shop_binding).pack(side="left", padx=8)
         self.notebook = ttk.Notebook(root)
         self.notebook.pack(fill="both", expand=True, padx=10, pady=8)
         self.tabs = {}
@@ -157,6 +171,7 @@ class ToolboxApp:
 
     def _ready(self, result):
         self.driver_mode = result.get("driver", "fake")
+        self._shops_loaded(result)
         self.reader = GuiReader(result.get("db_path", self.service.db_path))
         self._update_mode_view()
         self.refresh()
@@ -181,9 +196,11 @@ class ToolboxApp:
                         review._controls()
                 if command == "start":
                     self.running = False
-                if command == "mode_switch":
+                if command in ("mode_switch", "shop_switch"):
                     self.mode_switching = False
                     self.driver_var.set(getattr(self, "driver_mode", "fake"))
+                    self._shops_loaded({})
+                self._shop_controls()
                 self._error(exc)
         for _ in range(150):
             try:
@@ -696,6 +713,7 @@ class ToolboxApp:
         token = self.receipt
         self._invalidate()
         self.running = True
+        self._shop_controls()
         self.processed = set()
         self.run_total = len(context["selected_ids"]) if context["scope"] == "selected" else len(self.snapshot["tasks"])
         self._set_alert("")
@@ -708,7 +726,7 @@ class ToolboxApp:
 
     def _event(self, event):
         kind = event.get("type", "")
-        if kind in ("ready", "closed", "mode_changed"):
+        if kind in ("ready", "closed", "mode_changed", "shops_changed"):
             return
         if kind == "selfcheck_confirmation":
             if self.running and not self.closing:
@@ -728,6 +746,8 @@ class ToolboxApp:
             return
         if kind == "shop_confirmed":
             self.confirmed_shop = event.get("shop_name", "")
+            if event.get("shop"):
+                self.shop = event["shop"]
             self._update_mode_view()
             return
         if kind == "confirmation" and (not self.running or self.closing):
@@ -825,6 +845,7 @@ class ToolboxApp:
 
     def _finished(self, result):
         self.running = False
+        self._shop_controls()
         if self.confirm_window:
             self.confirm_window.destroy()
             self.confirm_window = None
@@ -972,6 +993,16 @@ class ToolboxApp:
         self.browser_error = tk.StringVar()
         tk.Label(self.browser_frame, textvariable=self.browser_error, foreground="#b42318", wraplength=950).pack(anchor="w")
         ttk.Button(self.browser_frame, text="保存浏览器设置", command=self.save_browser_settings).pack(anchor="w")
+        notify = ttk.LabelFrame(tab, text="挂机通知（默认关闭）", padding=10)
+        notify.pack(fill="x", pady=8)
+        self.notification_enabled = tk.BooleanVar(value=False)
+        self.notification_provider = tk.StringVar(value="wecom")
+        self.notification_url = tk.StringVar()
+        ttk.Checkbutton(notify, text="启用停批及完工通知", variable=self.notification_enabled).pack(side="left")
+        ttk.Combobox(notify, textvariable=self.notification_provider, values=["wecom", "dingtalk"], state="readonly", width=10).pack(side="left", padx=6)
+        ttk.Entry(notify, textvariable=self.notification_url, show="•", width=42).pack(side="left", padx=6)
+        ttk.Button(notify, text="保存通知设置", command=self.save_notification_settings).pack(side="left")
+        self.shop_settings_label = ttk.Label(tab, textvariable=self.shop_binding, wraplength=950)
         self.data_path_var = tk.StringVar()
         ttk.Label(tab, textvariable=self.data_path_var, wraplength=1000).pack(anchor="w", pady=20)
         ttk.Button(tab, text="打开当前模式数据目录", command=lambda: self.open_path(self.service.db_path.parent)).pack(anchor="w")
@@ -982,6 +1013,69 @@ class ToolboxApp:
 
     def _browser_connection_changed(self):
         self.browser_address_entry.configure(state="normal" if self.browser_connection.get() == "cdp" else "disabled")
+
+    def save_notification_settings(self):
+        if not self._idle():
+            return
+        def saved(settings):
+            self.settings = settings
+            self.notification_url.set(settings["notification"]["url"])
+            self.status.set("通知设置已保存")
+        self._send("settings_save", saved, settings={"notification": {
+            "enabled": self.notification_enabled.get(), "provider": self.notification_provider.get(),
+            "url": self.notification_url.get()}})
+
+    def _shops_loaded(self, result):
+        self.shop = result.get("shop", getattr(self, "shop", None))
+        self.shops = result.get("shops", getattr(self, "shops", []))
+        if hasattr(self, "shop_combo"):
+            self.shop_combo.configure(values=[row["display_name"] for row in self.shops])
+            self.shop_var.set(self.shop["display_name"] if self.shop else "")
+            self.shop_binding.set(("绑定淘宝店铺：" + self.shop["bound_shop_name"]
+                                   if self.shop.get("bound_shop_name") else "首次自检后绑定店铺") if self.shop else "")
+            self._shop_controls()
+
+    def _shops_changed_view(self, result):
+        self._shops_loaded(result)
+        self._update_mode_view()
+
+    def _shop_controls(self):
+        if not hasattr(self, "shop_combo"):
+            return
+        available = self.driver_mode == "real" and not self.running and not self.mode_switching and not self.closing
+        self.shop_combo.configure(state="readonly" if available else "disabled")
+        for button in (self.shop_add_button, self.shop_rename_button):
+            button.configure(state="normal" if available else "disabled")
+
+    def _shop_idle(self):
+        if not self._idle() or self.driver_mode != "real":
+            return False
+        if self.review_window and not self.review_window.closed:
+            self._error("请先完成或关闭尺码审核窗口，再修改店铺空间。")
+            return False
+        return True
+
+    def switch_shop(self):
+        if not self._shop_idle():
+            self._shops_loaded({})
+            return
+        row = next((row for row in self.shops if row["display_name"] == self.shop_var.get()), None)
+        if row and row["shop_id"] != self.shop["shop_id"]:
+            self.mode_switching = True
+            self._shop_controls()
+            self._send("shop_switch", self._switched_mode, shop_id=row["shop_id"])
+
+    def create_shop(self):
+        if self._shop_idle():
+            name = simpledialog.askstring("新增店铺空间", "空间显示名（首次自检确认后绑定淘宝店铺）", parent=self.root)
+            if name:
+                self._send("shop_create", self._shops_changed_view, display_name=name)
+
+    def rename_shop(self):
+        if self._shop_idle() and self.shop:
+            name = simpledialog.askstring("重命名空间", "新的空间显示名（淘宝店铺绑定不变）", parent=self.root)
+            if name:
+                self._send("shop_rename", self._shops_changed_view, shop_id=self.shop["shop_id"], display_name=name)
 
     def save_browser_settings(self):
         if not self._idle():
@@ -1023,6 +1117,9 @@ class ToolboxApp:
         self.mode_switching = False
         self.driver_mode = result["driver"]
         self.settings["driver"] = self.driver_mode
+        if "active_shop_id" in result:
+            self.settings["active_shop_id"] = result["active_shop_id"]
+        self._shops_loaded(result)
         if hasattr(self, "auto_var"):
             self.auto_var.set(False)
         self.confirmed_shop = ""
@@ -1072,7 +1169,7 @@ class ToolboxApp:
         self._invalidate()
 
     def _update_mode_view(self):
-        identity = mode_identity(self.driver_mode, self.confirmed_shop)
+        identity = mode_identity(self.driver_mode, self.confirmed_shop, getattr(self, "shop", None))
         self.root.title(identity["title"])
         self.mode_banner.configure(text=identity["banner"], background=identity["background"], foreground=identity["foreground"])
         self.task_mode_var.set(identity["tasks"])
@@ -1081,9 +1178,16 @@ class ToolboxApp:
         if self.driver_mode == "real":
             self.practice_frame.pack_forget()
             self.browser_frame.pack(fill="x", pady=12)
+            if hasattr(self, "shop_bar"):
+                self.shop_bar.pack(fill="x", after=self.mode_banner)
+                self.shop_settings_label.pack(anchor="w", pady=6)
         else:
             self.practice_frame.pack(fill="x", after=self.run_controls, pady=(0, 6))
             self.browser_frame.pack_forget()
+            if hasattr(self, "shop_bar"):
+                self.shop_bar.pack_forget()
+                self.shop_settings_label.pack_forget()
+        self._shops_loaded({})
         self.start_button.configure(text="按当前方案开始运行（先自检）" if self.driver_mode == "real" else "按当前方案开始模拟运行")
         self.auto_label.configure(text="我确认使用自动模式：本批符合条件的{}链接将自动提交".format("真实店铺" if self.driver_mode == "real" else "模拟"))
         help_text = ATTENTION_HELP
@@ -1118,6 +1222,11 @@ class ToolboxApp:
 
     def _restore_settings(self, settings):
         self.settings = settings
+        if hasattr(self, "notification_url"):
+            notification = settings.get("notification", {})
+            self.notification_enabled.set(notification.get("enabled", False))
+            self.notification_provider.set(notification.get("provider", "wecom"))
+            self.notification_url.set(notification.get("url", ""))
         if hasattr(self, "driver_var"):
             self.driver_mode = settings.get("driver", getattr(self, "driver_mode", "fake"))
             self._update_mode_view()

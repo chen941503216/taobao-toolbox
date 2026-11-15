@@ -268,9 +268,9 @@ class VideoAdapter:
         self._require_prepared(prepared)
         before = await self.read()
         if len(before['videos']) > 1 or any(kind != '宝贝讲解' for kind in before['types']):
-            raise DriverError('no_entry', '当前只接入一个宝贝讲解视频，其他视频结构须另行探查', module='video')
+            raise DriverError('no_entry', '当前只接入一个宝贝讲解视频，其他视频结构须另行探查', module='video', item_failure=True)
         if not before['slots']:
-            raise DriverError('no_entry', '商品视频没有可用槽位', module='video')
+            raise DriverError('no_entry', '商品视频没有可用槽位', module='video', item_failure=True)
         self.baseline = before
         self.other_baseline = await self.page.evaluate(NON_VIDEO_STATE_JS)
         self.other_sku_baseline = await self._read_other_sku()

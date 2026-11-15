@@ -238,7 +238,8 @@ class SkuImageAdapter:
         baseline = await self.read()
         missing = set(mapping) - set(baseline['colors'])
         if missing:
-            fail('素材颜色未精确匹配页面：' + '、'.join(sorted(missing)), 'invalid_material')
+            raise DriverError('invalid_material', '素材颜色未精确匹配页面：' + '、'.join(sorted(missing)),
+                              module='sku_images', item_failure=True)
         self.baseline = baseline
         self._mapping = mapping
         self._other_before = await self._other_media()

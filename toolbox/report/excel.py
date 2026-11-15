@@ -16,13 +16,18 @@ def _category(status):
 
 
 def relocated_report_paths(store, value):
-    """迁移后只映射模拟历史的返回副本，绝不重写只追加的审计记录。"""
-    if store.path.parent.name != "fake":
+    """只映射模拟/默认真实店铺的旧证据副本，不重写审计或跨店猜测。"""
+    parent = store.path.parent
+    if parent.name == "fake":
+        root = parent.parent
+        from toolbox.gui.data_layout import relocated_legacy_path as project
+    elif parent.name == "default" and parent.parent.name == "shops" and parent.parent.parent.name == "real":
+        root = parent.parent.parent.parent
+        from toolbox.gui.data_layout import relocated_real_legacy_path as project
+    else:
         return value
-    from toolbox.gui.data_layout import relocated_legacy_path
-    root = store.path.parent.parent
     if isinstance(value, dict):
-        return {key: (relocated_legacy_path(root, entry)
+        return {key: (project(root, entry)
                       if key in {"report_path", "baseline_path", "screenshot_path"}
                       and isinstance(entry, str) else relocated_report_paths(store, entry))
                 for key, entry in value.items()}

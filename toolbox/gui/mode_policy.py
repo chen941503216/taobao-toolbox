@@ -56,13 +56,21 @@ def validate_mode_plan(plan, driver="fake", states=None, registry_error=""):
     return plan
 
 
-def mode_identity(driver, shop_name=""):
+def shop_space_text(profile):
+    if not profile:
+        return ""
+    return "店铺空间：{} · {}".format(profile["display_name"],
+        "绑定淘宝店铺：" + profile["bound_shop_name"] if profile.get("bound_shop_name") else "首次自检后绑定店铺")
+
+
+def mode_identity(driver, shop_name="", profile=None):
     if driver == "real":
         shop = shop_name or "尚未确认店铺"
-        return {"title": "淘宝链接优化工具 · 真实模式 · " + shop,
-                "banner": "真实模式：会修改店铺里的链接 · " + shop,
+        space = shop_space_text(profile)
+        return {"title": "淘宝链接优化工具 · 真实模式 · " + (space or shop),
+                "banner": "真实模式：会修改店铺里的链接 · " + (space or shop),
                 "background": "#8f1d22", "foreground": "#ffffff",
-                "tasks": "当前查看：真实模式任务（与模拟任务分开）"}
+                "tasks": "当前查看：真实模式任务（与模拟任务分开）" + (" · " + space if space else "")}
     return {"title": "淘宝链接优化工具 · 模拟模式",
             "banner": "模拟模式：不会操作真实店铺", "background": "#fff2cc",
             "foreground": "#754500", "tasks": "当前查看：模拟模式任务（与真实任务分开）"}
@@ -81,6 +89,8 @@ def selfcheck_text(evidence):
              "第一个可运行链接的宝贝ID：" + str(evidence.get("item_id", "")),
              "本次将处理 {} 个链接；运行模式：{}".format(evidence.get("total", 0),
                   MODE_LABELS.get(evidence.get("run_mode"), "未知")), ""]
+    if evidence.get("shop"):
+        lines.insert(1, shop_space_text(evidence["shop"]))
     for row in evidence.get("modules", []):
         name = row.get("module")
         count = _current_count(row.get("current_summary", {}), name)

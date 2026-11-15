@@ -467,6 +467,9 @@ def test_real_tk_review_selection_delete_undo_and_busy_controls():
     from pathlib import Path
     import subprocess
     import sys
+    # 与既有原生审核测试使用同一隔离探测；只有已知无显示环境才跳过。
+    from .test_review_weight import require_native_tk
+    require_native_tk()
     if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         pytest.skip("没有显示环境，真实 Tk 审核控件未验证")
     script = r'''

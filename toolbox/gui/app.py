@@ -679,6 +679,10 @@ class ToolboxApp:
         self.runs_combo.bind("<<ComboboxSelected>>", lambda event: self.select_report())
         for label, callback in (("打开 Excel 报告", lambda: self.open_path(self.report_path)), ("打开报告文件夹", lambda: self.open_path(Path(self.report_path).parent if self.report_path else None)), ("重新导出报告", self.export_report)):
             ttk.Button(bar, text=label, command=callback).pack(side="left", padx=5)
+        actions = ttk.Frame(tab)
+        actions.pack(fill="x", pady=6)
+        ttk.Button(actions, text="打开可视化验收画报", command=self.open_visual_report).pack(side="left", padx=5)
+        ttk.Button(actions, text="导出诊断包", command=self.export_diagnostics).pack(side="left", padx=5)
 
     def _set_alert(self, text):
         self.alert_var.set(text)
@@ -879,6 +883,19 @@ class ToolboxApp:
             self._error("请先完成一批运行，再选择要导出的运行记录。")
             return
         self._send("export", lambda result: (setattr(self, "report_path", result["path"]), self.status.set("报告已导出")), run_id=run_id)
+
+    def open_visual_report(self):
+        self._send("open_visual_report", lambda result: None, run_id=self.run_var.get() or None)
+
+    def export_diagnostics(self):
+        if not self._idle():
+            return
+        path = filedialog.asksaveasfilename(parent=self.root, title="导出脱敏诊断包", defaultextension=".zip",
+            initialfile="diagnostic-{}.zip".format(self.run_var.get() or "environment"), filetypes=[("Zip 诊断包", "*.zip")])
+        if path:
+            self.status.set("正在后台生成脱敏诊断包…")
+            self._send("export_diagnostics", lambda result: self.status.set("诊断包已导出：" + result["path"]),
+                       path=path, run_id=self.run_var.get() or None)
 
     def _build_attention(self):
         tab = self.tabs["待人工"]

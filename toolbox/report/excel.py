@@ -74,8 +74,15 @@ def _append(sheet, values):
 
 
 def export_report(store, run_id, path):
-    data = report_data(store, run_id)
+    return export_report_data(report_data(store, run_id), path)
+
+
+def export_report_data(data, path):
+    from toolbox.report.baseline import _baseline_data
+    from toolbox.report.artifacts import atomic_target
+    data = _baseline_data(data)
     run = data["run"]
+    run_id = run["run_id"]
     workbook = Workbook()
     summary = workbook.active
     summary.title = "汇总"
@@ -113,7 +120,9 @@ def export_report(store, run_id, path):
             width = max(len(str(cell.value or "")) for cell in column)
             sheet.column_dimensions[column[0].column_letter].width = min(max(width + 4, 14), 65)
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    workbook.save(target)
-    workbook.close()
+    try:
+        with atomic_target(target) as temporary:
+            workbook.save(temporary)
+    finally:
+        workbook.close()
     return target

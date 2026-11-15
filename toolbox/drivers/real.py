@@ -348,6 +348,80 @@ class RealDriver:
         except Exception:
             return ''
 
+    async def read_title(self):
+        """复用旧 fill_title 的只读定位，不滚动、不点击、不填写。"""
+        try:
+            value = await self.page.evaluate("""() => {
+                const labels = [...document.querySelectorAll('span,label,div')].filter(e =>
+                    (e.textContent||'').trim().includes('宝贝标题') && e.children.length === 0 && e.offsetParent);
+                for (const label of labels) {
+                    let node = label.parentElement;
+                    for (let i=0; i<5 && node; i++, node=node.parentElement) {
+                        const input = node.querySelector && node.querySelector('input');
+                        if (input && input.offsetParent) return input.value;
+                    }
+                }
+                return '';
+            }""")
+            return value if isinstance(value, str) else ''
+        except Exception:
+            return ''
+
+    async def capture_acceptance_proof(self, item_id, modules, proof_dir, stage='readback'):
+        """仅当前已核对页取样；不走 operation 的业务失败截图/重试路径。"""
+        from toolbox.gui.data_layout import checked_path
+        from toolbox.report.artifacts import atomic_target
+        if item_id != self.item_id or stage not in ('readback', 'dry_verify'):
+            raise ValueError('验收证据身份或阶段不合法')
+        self._target()
+        proof_dir = checked_path(self.run_directory, proof_dir, directory=True)
+        proof_dir.mkdir(parents=True, exist_ok=True)
+        snapshots, warnings = {}, []
+        for module in modules:
+            try:
+                if module in IMAGE_MODULES:
+                    snapshots[module] = await self._image_snapshot(module, strict=False)
+                elif module == 'sku_images':
+                    snapshot = await self._sku_adapter().read()
+                    snapshots[module] = {'images': snapshot['images'], 'protection_verified': True,
+                                         'sku_summary': [{key: row[key] for key in ('skuId', 'salePropKey', 'skuPrice', 'skuStock')
+                                                          if key in row} for row in snapshot['model']]}
+                elif module == 'video':
+                    snapshot = await self._video_adapter().read()
+                    snapshots[module] = {key: snapshot[key] for key in ('videos', 'types', 'filled')}
+                elif module == 'size_chart':
+                    snapshots[module] = await self.page.evaluate(FORM_READER)
+            except Exception:
+                warnings.append('状态摘要采集不完整')
+        # 容器来源均为现有适配器/探查记录；缺少唯一容器则只截当前视口。
+        regions = []
+        media = [m for m in modules if m in IMAGE_MODULES or m == 'video']
+        for module in media:
+            if module in IMAGE_CARDS:
+                label = IMAGE_CARDS[module][0]
+                locator = self.page.locator('.sell-component-info-wrapper-wrap').filter(
+                    has=self.page.locator('.sell-component-info-wrapper-label', has_text=label))
+            else:
+                locator = self.page.locator('#sell-field-auctionVideos' if module == 'video' else '#sell-field-descRepublicOfSell')
+            regions.append(('media' if len(media) == 1 else module, locator))
+        if 'sku_images' in modules:
+            regions.append(('sku', self.page.locator('#sell-field-sku')))
+        if 'size_chart' in modules:
+            regions.append(('size_chart', self.page.locator('.sell-component-info-wrapper-wrap').filter(
+                has=self.page.locator('button.upload-button'))))
+        for name, locator in regions:
+            try:
+                path = checked_path(proof_dir, proof_dir / (name + '.png'))
+                with atomic_target(path) as temporary:
+                    if await locator.count() == 1 and await locator.is_visible():
+                        await locator.screenshot(path=str(temporary), type='png', timeout=3000)
+                    else:
+                        await self.page.screenshot(path=str(temporary), type='png', timeout=3000)
+            except Exception:
+                warnings.append('后台截图未能保存')
+        return {'title': await self.read_title(), 'modules': snapshots, 'stage': stage,
+                'warnings': sorted(set(warnings))}
+
     @operation
     async def open(self, item_id):
         validate_item_id(item_id)

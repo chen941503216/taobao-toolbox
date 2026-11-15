@@ -29,7 +29,7 @@ MESSAGES = {
     "unknown": "已提交，但保存结果不明", "mandatory_fields": "平台要求补填其他必填项",
 }
 
-ACTIONS = frozenset(("open", "check_page", "read_current", "delete", "add", "verify", "submit", "confirm_saved", "readback", "close"))
+ACTIONS = frozenset(("open", "check_page", "read_current", "read_title", "capture_acceptance_proof", "delete", "add", "verify", "submit", "confirm_saved", "readback", "close"))
 
 
 class FakeDriver:
@@ -65,6 +65,7 @@ class FakeDriver:
         self.working = None
         self._before_submit = None
         self._submitted = False
+        self._proof_materials = {}
 
     def count(self, action, item_id=None, module=None):
         return sum(c["action"] == action and (item_id is None or c["item_id"] == item_id)
@@ -128,6 +129,39 @@ class FakeDriver:
         self._require_page()
         self._raise(self._call("add", module))
         self.working[module] = material.fingerprint
+        self._proof_materials[module] = deepcopy(material)
+
+    async def read_title(self):
+        self._require_page()
+        self._raise(self._call("read_title"))
+        return str(self.working.get("title", "模拟商品 " + self.item_id))
+
+    async def capture_acceptance_proof(self, item_id, modules, proof_dir, stage="readback"):
+        from toolbox.report.artifacts import atomic_target, proof_directory
+        from PIL import Image
+        self._require_page()
+        self._raise(self._call("capture_acceptance_proof"))
+        proof_dir = proof_directory(proof_dir.parent.parent, item_id)
+        snapshots = {}
+        for module in modules:
+            material = self._proof_materials.get(module)
+            payload = material.payload if material else {}
+            if module == "size_chart":
+                snapshots[module] = {"headers": payload.get("headers", ["尺寸", "胸围"]),
+                                     "rows": payload.get("rows", [["M", "100"]])}
+            elif module == "sku_images":
+                snapshots[module] = {"images": [{"color": color, "url": "https://img.alicdn.com/fake-{}.jpg".format(index)}
+                                                for index, color in enumerate(payload.get("colors", ["模拟白色"]))],
+                                     "protection_verified": True}
+            elif module == "video":
+                snapshots[module] = {"videos": ["123456"], "types": ["宝贝讲解"]}
+            else:
+                count = len(material.files) if material and material.files else 1
+                snapshots[module] = {"sources": ["https://img.alicdn.com/fake-{}-{}.jpg".format(module, i)
+                                                 for i in range(count)]}
+        with atomic_target(proof_dir / "media.png") as temporary:
+            Image.new("RGB", (480, 240), "#e6eef3").save(temporary, format="PNG")
+        return {"title": await self.read_title(), "modules": snapshots, "simulated": True, "stage": stage}
 
     async def verify(self, module, material):
         self._require_page()

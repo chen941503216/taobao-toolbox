@@ -17,6 +17,9 @@ from toolbox.core.notifier import WebhookNotifier
 from toolbox.models import MODULE_ORDER
 from toolbox.modules import MODULES
 from toolbox.report import export_report, save_baseline
+from toolbox.report.baseline import _baseline_data
+from toolbox.report.artifacts import run_directory, proof_directory, atomic_target
+from toolbox.report.visual import export_visual_report
 from .driver import ATTENTION_KINDS, DriverError
 from .plan import PlanError, default_plan, validate_plan
 from .real_gate import guard_driver_plan
@@ -270,7 +273,7 @@ class Engine:
         """唯一建议的运行入口；单链接也传 [task]，以共享锁和运行记录。
 
         scope 为 all/selected/failed/unfinished；已完成且指纹不变的模块总跳过。
-        返回 run_id/status/items/report_path。每次调用重新开始一个运行记录。
+        返回 run_id/status/items/report_path/visual_report_path。每次调用重新开始一个运行记录。
         initial_gap 供真实界面只读自检后使用，首个实际访问前执行一次链接间隔。
         shop_name 保存本次人工确认的店铺名；它是报告快照，不替代驱动账号核对。
         """
@@ -337,7 +340,8 @@ class Engine:
                     if task.item_id not in self._unresolved_items and active and all(self.store.get_module(task.item_id, m)["status"] == "done" for m in active):
                         await self._emit("item_skipped", run_id, item_id=task.item_id, result="done", message="素材未变，已完成模块不重跑")
                         self.store.record_item(run_id, task.item_id, "skipped", started_at=self.clock().isoformat(), counted=False,
-                                               reason="素材未变，已完成模块不重跑", attempts=0, finished_at=self.clock().isoformat())
+                                               reason="素材未变，已完成模块不重跑", note=task.note,
+                                               attempts=0, finished_at=self.clock().isoformat())
                         items.append({"item_id": task.item_id, "status": "skipped", "reason": "素材未变，已完成模块不重跑", "attempts": 0,
                                       "systemic_failure": False, "stop_batch": False})
                         continue
@@ -385,8 +389,15 @@ class Engine:
                     self.store.finish_run(run_id, finished_at=self.clock().isoformat(), status=status,
                                           elapsed_seconds=elapsed, verification_count=self._verification_count,
                                           stopped_reason=stopped_reason)
-                    report_path = export_report(self.store, run_id, self.run_dir / run_id / "report.xlsx")
+                    directory = run_directory(self.run_dir, run_id)
+                    report_path = export_report(self.store, run_id, directory / "report.xlsx")
+                    visual_report_path = ""
+                    try:
+                        visual_report_path = str(export_visual_report(self.store, run_id, directory))
+                    except Exception:
+                        await self._artifact_warning("visual_report_warning", run_id)
                     await self._emit("batch_end", run_id, result=status, message=stopped_reason, report_path=str(report_path),
+                                     visual_report_path=visual_report_path,
                                      elapsed_seconds=elapsed, verification_count=self._verification_count)
                 except BaseException:
                     summary["reason"] = "failed"
@@ -394,12 +405,13 @@ class Engine:
                 finally:
                     await self._notify("finished", summary, run_id)
             return {"run_id": run_id, "status": status, "items": items, "report_path": str(report_path),
+                    "visual_report_path": visual_report_path,
                     "reason": stopped_reason, "elapsed_seconds": elapsed, "verification_count": self._verification_count,
                     "driver": "fake" if self.driver.is_fake else "real", "shop_name": confirmed_shop}
 
     async def _skip_attention(self, task, run_id):
         reason = "待人工，未处理；请先 resolve 人工核查结论或 reset 待人工模块"
-        self.store.record_item(run_id, task.item_id, "attention", started_at=self.clock().isoformat(), counted=False)
+        self.store.record_item(run_id, task.item_id, "attention", started_at=self.clock().isoformat(), counted=False, note=task.note)
         if task.item_id in self._unresolved_items:
             reason = "待人工，未处理：上次提交结果未确认，必须先 resolve；保留原素材指纹"
             previous = self._unresolved_items[task.item_id]
@@ -448,7 +460,7 @@ class Engine:
         return None
 
     async def _run_item(self, task, plan, run_id, checks, close_interventions):
-        self.store.record_item(run_id, task.item_id, "running", started_at=self.clock().isoformat(), counted=False)
+        self.store.record_item(run_id, task.item_id, "running", started_at=self.clock().isoformat(), counted=False, note=task.note)
         await self._emit("item_start", run_id, item_id=task.item_id, result="running")
         checks = checks if checks is not None else self._prepare(task, plan)
         enabled = [m for m in MODULE_ORDER if plan["modules"][m]["enabled"]]
@@ -533,6 +545,14 @@ class Engine:
                     self.store.record_item(run_id, task.item_id, "running", counted=True, opened_at=self.clock().isoformat())
                 action = "check_page"
                 await self.driver.check_page()
+                title = ""
+                try:
+                    reader = getattr(self.driver, "read_title", None)
+                    value = await asyncio.wait_for(reader(), timeout=3) if reader is not None else ""
+                    title = _baseline_data(value) if isinstance(value, str) else ""
+                except Exception:
+                    pass
+                self.store.record_item(run_id, task.item_id, "running", title=title, note=task.note)
                 for current in ready:
                     await self._safe_point(run_id)
                     await self._emit("module_start", run_id, item_id=task.item_id, module=current, action="read_current", attempt=attempt)
@@ -545,7 +565,8 @@ class Engine:
                             await self._result(task, current, "skipped", run_id, reason=str(exc), error_type=exc.kind, action=action, attempt=attempt)
                             continue
                         raise
-                    baseline = save_baseline(self.run_dir, run_id, task.item_id, current, existing, attempt=attempt)
+                    baseline = save_baseline(self.run_dir, run_id, task.item_id, current,
+                                             dict(existing, title=title), attempt=attempt)
                     baseline_paths[current] = str(baseline)
                     baseline_summaries[current] = json.loads(baseline.read_text(encoding="utf-8"))["data"]
                     self._set(task, current, "pending", run_id, baseline_path=str(baseline), attempt=attempt)
@@ -577,6 +598,7 @@ class Engine:
                         raise DriverError("mismatch", "最终提交前核对不一致，已中止本链接")
                 current = None
                 if plan["run_mode"] == "dry":
+                    await self._capture_acceptance(task, run_id, checks, prepared, "dry_verify")
                     return self._finish_item(task, run_id, "dry", "演练核对通过，未提交", attempt)
                 if plan["run_mode"] == "confirm":
                     action = "confirm"
@@ -736,10 +758,46 @@ class Engine:
                                    fingerprint=checks[module].fingerprint)
         if any_attention:
             await self._emit("attention", run_id, item_id=task.item_id, action="readback", result="attention", message="部分模块回读未通过，请人工核查")
+        else:
+            await self._capture_acceptance(task, run_id, checks, prepared, "readback")
         return self._finish_item(task, run_id, "attention" if any_attention else "done",
                                  "部分模块回读未通过" if any_attention else "所有参与模块回读一致", attempt,
                                  submission_resolved=not any_attention, stop_batch=any_attention,
                                  action="readback")
+
+    async def _artifact_warning(self, kind, run_id, item_id=None):
+        # 不把原始异常文本或尺码值写入事件；记录器自身失败同样不能影响事务。
+        try:
+            await self._emit(kind, run_id, item_id=item_id, action="report",
+                             message="验收附件生成不完整，业务核对结论保留")
+        except Exception:
+            pass
+
+    async def _capture_acceptance(self, task, run_id, checks, modules, stage):
+        try:
+            hook = getattr(self.driver, "capture_acceptance_proof", None)
+            if hook is None:
+                return
+            from toolbox.gui.data_layout import atomic_json, checked_path
+            from toolbox.report.artifacts import image_bytes
+            directory = proof_directory(run_directory(self.run_dir, run_id), task.item_id)
+            # 有界等待，证据采样不重试、不新增编辑页。
+            data = await asyncio.wait_for(hook(task.item_id, modules, directory, stage=stage), timeout=20)
+            if not isinstance(data, dict):
+                raise ValueError("验收摘要结构不合法")
+            data = dict(data, item_id=task.item_id, stage=stage)
+            atomic_json(directory / "after.json", _baseline_data(data))
+            for module in ("images_34", "images_11", "long_image"):
+                if module in modules and checks[module].files:
+                    source = checks[module].files[0]
+                    checked_path(task.material_dir, source)
+                    with atomic_target(directory / "source.png") as temporary:
+                        temporary.write_bytes(image_bytes(source, thumbnail=True))
+                    break
+            if data.get("warnings"):
+                await self._artifact_warning("proof_capture_warning", run_id, task.item_id)
+        except (Exception, asyncio.CancelledError):
+            await self._artifact_warning("proof_capture_warning", run_id, task.item_id)
 
     def _notification_summary(self, items, shop, plan, elapsed, reason):
         counts = {status: sum(row["status"] == status for row in items)

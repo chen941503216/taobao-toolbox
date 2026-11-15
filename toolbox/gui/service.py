@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import uuid
+import webbrowser
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -47,7 +48,7 @@ class ToolboxService:
 
     def __init__(self, data_path=None, *, driver_factory=GuiFakeDriver, engine_options=None,
                  ocr_parser=None, real_driver_factory=None, session_factory=BrowserSession,
-                 registry_path=None):
+                 registry_path=None, browser_opener=None):
         self.root_path = Path(data_path) if data_path is not None else data_dir()
         self.data_path = mode_data_path(self.root_path, "fake")
         self.db_path = self.data_path / "state.sqlite3"
@@ -58,6 +59,8 @@ class ToolboxService:
         self._real_driver_factory = real_driver_factory
         self._session_factory = session_factory
         self._registry_path = registry_path
+        self._browser_opener = browser_opener or webbrowser.open
+        self._diagnostic_jobs = 0
         self.driver_mode = "fake"
         self._session = None
         self._store = None
@@ -309,7 +312,7 @@ class ToolboxService:
     def _idle(self):
         if self._cleanup_error:
             raise RuntimeError("浏览器尚未安全关闭，请再次关闭程序：" + self._cleanup_error)
-        if self.is_running or self._mode_changing:
+        if self.is_running or self._mode_changing or self._diagnostic_jobs:
             raise RuntimeError("正在运行，请等待批次结束后再修改任务、方案数据或审核结果")
 
     def _task(self, item_id):
@@ -444,6 +447,36 @@ class ToolboxService:
             else:
                 subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
             return {"path": str(path)}
+        if command == "open_visual_report":
+            from toolbox.report.artifacts import run_directory
+            run_id = args.get("run_id")
+            if not run_id and not args.get("path"):
+                runs = self._store.list_runs()
+                if not runs:
+                    raise ValueError("还没有可视化验收画报")
+                run_id = runs[-1]["run_id"]
+            path = (Path(args["path"]).expanduser().absolute() if args.get("path") else
+                    run_directory(self.data_path / "runs", run_id) / "visual_report.html")
+            path = checked_path(self.data_path / "runs", path)
+            if path.suffix.lower() != ".html" or not path.is_file():
+                raise ValueError("只能打开当前空间 runs 内的 HTML 画报")
+            await asyncio.to_thread(self._browser_opener, path.as_uri())
+            return {"path": str(path)}
+        if command == "export_diagnostics":
+            self._idle()
+            # 固定当前空间，后台自己打开只读 SQLite 连接；绝不跨线程共享连接。
+            target_space, database = self.data_path, self.db_path
+            self._diagnostic_jobs += 1
+            def export():
+                from toolbox.report.diagnostics import export_diagnostic_bundle
+                with StateStore(database, readonly=True) as store:
+                    return export_diagnostic_bundle(store, target_space, args["path"],
+                        run_id=args.get("run_id"), max_recent_events=args.get("max_recent_events", 500))
+            try:
+                path = await asyncio.to_thread(export)
+                return {"path": str(path)}
+            finally:
+                self._diagnostic_jobs -= 1
         if command == "settings_save":
             if self._mode_changing:
                 raise RuntimeError("正在切换模式，请稍候")

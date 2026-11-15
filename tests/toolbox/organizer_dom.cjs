@@ -106,6 +106,9 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   setup.open = false; await setup.fire('toggle');
   assert.equal(byClass(ids.workspace,'summary').children.length,7);
   assert.equal(byClass(moduleBox('images_11'),'slots').children.length,5);
+  assert.ok(!find(moduleBox('images_11'),e => e.classList.contains('dropzone')));
+  assert.ok(byClass(moduleBox('long_image'),'single-body'));
+  assert.ok(byClass(moduleBox('size_chart'),'single-body'));
   assert.deepEqual(phoneNames(),['a.jpg','b.jpg','c.jpg']);
   assert.ok(moduleBox('detail').textContent.includes('启用 4 张 · 预检通过 3 张 · 跳过超长 1 张'));
   const mode = find(moduleBox('detail'),e => e.tagName === 'SELECT'); mode.value = 'skipped'; await mode.fire('change'); assert.ok(byClass(moduleBox('detail'),'phone').textContent.includes('超长不上传')); mode.value = 'accepted'; await mode.fire('change');
@@ -165,6 +168,8 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   // Invalid and case-colliding cache slots have no picker/drop handlers.
   for (const name of ['黑/白','RED','red','CON','点.']) { const slot = find(moduleBox('sku_images'),n => n.dataset.color === name); assert.ok(slot.classList.contains('readonly')); assert.ok(!slot.listeners.drop); assert.ok(!find(slot,n => n.type === 'file')); }
   const black = find(moduleBox('sku_images'),n => n.dataset.color === '黑色'); await drop(black,transfer([file('black.png')])); const skuUpload = requests.filter(r => r.url === '/api/upload').at(-1); assert.equal(skuUpload.body.module,'sku_images'); assert.equal(skuUpload.body.color_name,'黑色');
+  evaluate("current.modules.sku_images.files.push({name:'米白.jpg',relpath:'SKU/米白.jpg',url:'/image?path=x&v=1',width:80,height:80,format:'JPEG',bytes:120,ratio_ok:true,color_name:'米白'}); renderItem(true)");
+  assert.ok(find(byClass(moduleBox('sku_images'),'sku-scroll'),n => n.dataset.localSku === '米白.jpg'));
   // 409 cancels queued successors for A, refreshes A, and preserves sticky errors.
   let releaseConflict; orderGate = new Promise(resolve => { releaseConflict = resolve; }); failOrder = true;
   const initial = requests.filter(r => r.url === '/api/order').length;

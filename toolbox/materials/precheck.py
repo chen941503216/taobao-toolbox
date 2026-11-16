@@ -44,7 +44,7 @@ class MaterialSettings:
 
 _FOLDERS = {"images_11": ("主图1x1", "1:1主图"),
             "images_34": ("主图3x4", "3:4主图"),
-            "detail": ("详情图",), "sku_images": ("SKU图",)}
+            "detail": ("详情图", "详情", "详情页"), "sku_images": ("SKU图",)}
 _RATIOS = {"images_11": 1.0, "images_34": 3 / 4, "long_image": 2 / 3}
 
 

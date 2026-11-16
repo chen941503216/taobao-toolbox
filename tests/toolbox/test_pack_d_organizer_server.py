@@ -205,6 +205,7 @@ def upload_payload(server, **changes):
 
 
 @pytest.mark.parametrize('action', ['bind', 'convert', 'route', 'order', 'renumber', 'sku',
+                                    'sku_targets', 'place', 'auto_organize',
                                     'size-chart/extract', 'clear', 'upload'])
 @pytest.mark.parametrize('revision', [None, '', '  ', 123])
 def test_all_single_item_http_writes_require_nonempty_string_revision(server, action, revision):
@@ -317,3 +318,67 @@ def test_insert_missing_anchor_maps_to_409_and_cache_is_bounded(server):
     assert len(server._idempotency) == 64
     server.configure(server.workspace.root, server.space_path, 'same')
     assert not server._idempotency
+
+
+def test_http_sku_targets_copy_sku_place_auto_organize_and_batch_actions(server):
+    from toolbox.organizer.catalog import save_catalog
+    root = server.workspace.root
+    draft = root / '270176 枫糖裤'
+    (draft / '商品图').mkdir(parents=True)
+    Image.new('RGB', (120, 120), 'red').save(draft / '商品图/1.jpg')
+    Image.new('RGB', (90, 120), 'blue').save(draft / '商品图/1920-1.jpg')
+    Image.new('RGB', (80, 120), 'green').save(draft / '商品图/2160.jpg')
+    Image.new('RGB', (120, 120), 'yellow').save(root / '1234567890123/extra.jpg')
+    save_catalog(server.space_path, [{'item_id': '1000000000099', 'title': '羊毛枫糖裤270176', 'colors': ['旧色']}])
+
+    state = json.loads(request(server)[2])
+    scope = state['scope']
+    bound_row = next(r for r in state['items'] if r['folder_name'] == '1234567890123')
+    draft_row = next(r for r in state['items'] if r['folder_name'] == '270176 枫糖裤')
+
+    # /api/place on single item
+    status, _, body = request(server, 'POST', '/api/place', {
+        'scope': scope, 'folder_name': '1234567890123', 'expected_revision': bound_row['revision'],
+        'op_id': 'op-place-1', 'assignments': [{'relpath': 'extra.jpg', 'target_module': 'images_11'}],
+    })
+    assert status == 200
+    placed = json.loads(body)
+    assert placed['modules']['images_11']['ordered_files'] == ['a.jpg', 'extra.jpg']
+
+    # /api/sku_targets + /api/sku (copy_sources=True) + idempotency
+    status, _, body = request(server, 'POST', '/api/sku_targets', {
+        'scope': scope, 'folder_name': '1234567890123', 'expected_revision': placed['revision'],
+        'op_id': 'op-sku-t-1', 'colors': ['金色', '银色'],
+    })
+    assert status == 200
+    targeted = json.loads(body)
+    assert targeted['modules']['sku_images']['colors'] == ['金色', '银色']
+
+    sku_payload = {
+        'scope': scope, 'folder_name': '1234567890123', 'expected_revision': targeted['revision'],
+        'op_id': 'op-sku-copy-1', 'copy_sources': True,
+        'mappings': [{'color_name': '金色', 'source_relpath': '主图1x1/a.jpg'}],
+    }
+    status1, _, body1 = request(server, 'POST', '/api/sku', sku_payload)
+    assert status1 == 200 and (root / '1234567890123/主图1x1/a.jpg').is_file()
+    assert (root / '1234567890123/SKU图/金色.jpg').is_file()
+    status2, _, body2 = request(server, 'POST', '/api/sku', sku_payload)
+    assert status2 == 200 and json.loads(body1)['revision'] == json.loads(body2)['revision']
+
+    # /api/auto_organize on draft item
+    status, _, body = request(server, 'POST', '/api/auto_organize', {
+        'scope': scope, 'folder_name': '270176 枫糖裤', 'expected_revision': draft_row['revision'],
+        'op_id': 'op-auto-1',
+    })
+    assert status == 200
+    auto_row = json.loads(body)
+    assert auto_row['modules']['images_11']['status'] == 'ready'
+    assert auto_row['modules']['images_34']['status'] == 'ready'
+    assert auto_row['modules']['long_image']['status'] == 'ready'
+
+    # /api/batch_auto_organize & /api/batch_bind
+    status, _, body = request(server, 'POST', '/api/batch_auto_organize', {'scope': scope, 'op_id': 'op-b-org-1'})
+    assert status == 200 and json.loads(body)['organized_count'] == 0
+    status, _, body = request(server, 'POST', '/api/batch_bind', {'scope': scope, 'op_id': 'op-b-bind-1'})
+    assert status == 200 and json.loads(body)['bound_count'] == 1
+    assert (root / '1000000000099_270176 枫糖裤').is_dir()

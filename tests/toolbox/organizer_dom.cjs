@@ -64,6 +64,8 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
     if (url === '/api/clear_conflict') { backend.rollback_conflicts = []; return response({cleared:['款A']}); }
     if (!body) throw new Error('Unexpected GET ' + url);
     assert.equal(body.scope,'scope-a'); assert.equal(options.headers['X-Organizer-Token'],'csrf');
+    if (url === '/api/batch_auto_organize') return response({organized_count:1,total_count:2,organized_folders:['款B']});
+    if (url === '/api/batch_bind') return response({bound_count:1,skipped_count:0,bound:[{from:'草稿',to:'1234_草稿',item_id:'1234'}]});
     const row = currentBackend(body);
     if (url === '/api/upload_abort') { sessions.delete(body.batch_id); return response({aborted:true}); }
     assert.equal(typeof body.expected_revision,'string'); assert.ok(body.op_id);
@@ -80,7 +82,22 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
       if (body.color_name) { m.files = [info(body.color_name + '.jpg','sku_images',{color_name:body.color_name})]; }
       else if (body.mode === 'replace') { const old = m.files.find(n => n.name === body.target_file); old.url += '_new'; }
       else { const names = body.files.map(f => f.filename); m.files.push(...names.map(n => info(n))); const at = body.mode === 'insert' ? m.ordered_files.indexOf(body.before_file) : m.ordered_files.length; m.ordered_files.splice(at,0,...names); m.accepted_files = m.ordered_files.filter(n => !m.files.find(f => f.name === n).too_tall); }
-    } else if (url === '/api/size-chart/extract') { row.modules.size_chart.files = [info('尺码表.png')]; row.modules.size_chart.review_status = '已提取，待回桌面端「审核尺码」识别确认'; }
+    } else if (url === '/api/sku') {
+      const m = row.modules.sku_images;
+      body.mappings.forEach(mp => { m.files = m.files.filter(f => f.color_name !== mp.color_name); m.files.push(info(mp.color_name + '.jpg', 'sku_images', {color_name: mp.color_name})); });
+      m.status = 'ready';
+    } else if (url === '/api/sku_targets') {
+      const m = row.modules.sku_images;
+      m.colors = [...body.colors]; m.has_custom_targets = true;
+    } else if (url === '/api/place') {
+      body.assignments.forEach(a => {
+        const name = a.relpath.split('/').pop(), m = row.modules[a.target_module];
+        if (a.target_module === 'long_image') { m.files = [info('长图.jpg', 'long_image')]; m.status = 'ready'; }
+        else { m.files.push(info(name, a.target_module)); m.ordered_files.push(name); m.accepted_files.push(name); m.status = 'ready'; }
+        if (row.candidate_pool && Array.isArray(row.candidate_pool[a.target_module])) row.candidate_pool[a.target_module] = row.candidate_pool[a.target_module].filter(c => c.relpath !== a.relpath);
+      });
+    } else if (url === '/api/auto_organize') { /* mock keeps row */ }
+    else if (url === '/api/size-chart/extract') { row.modules.size_chart.files = [info('尺码表.png')]; row.modules.size_chart.review_status = '已提取，待回桌面端「审核尺码」识别确认'; }
     else if (url === '/api/renumber') { /* fixture keeps names */ }
     else throw new Error('Unexpected write ' + url);
     row.revision = 'rev-' + (++rev); return response(row);
@@ -215,6 +232,33 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   const resumed = evaluate("mutate(frozenTarget(current,'detail'),'renumber')");
   evaluate("queue[0].expectedRevision = current.revision; current.revision += '_newer_read'; pumping = false; pump()");
   await resumed; await idle(); assert.equal(requests.filter(r => r.url === '/api/renumber').at(-1).body.expected_revision,capturedRevision);
+  // Designer workflow: loose/png counts do not mark item invalid; candidate placement, human-entered SKU targets, pick-from-above, one-click chart & batch actions.
+  backend.items[1].loose_count = 5; backend.items[1].png_count = 3;
+  backend.items[0].candidate_pool = {images_34:[], images_11:[info('pool1.jpg','images_11',{relpath:'商品图/pool1.jpg',source_folder:'商品图'})], long_image:[], detail_groups:[], other:[]};
+  await ids.refresh.click();
+  ids.filter.value = 'invalid'; await ids.filter.fire('change'); assert.equal(ids.items.children.length,0);
+  ids.filter.value = 'ready'; await ids.filter.fire('change'); assert.equal(ids.items.children.length,2);
+  ids.filter.value = 'all'; await ids.filter.fire('change');
+  await ids.items.children[0].click();
+  await btn(moduleBox('images_11'),'入主图').click(); await idle();
+  const placeReq = requests.filter(r => r.url === '/api/place').at(-1);
+  assert.deepEqual(placeReq.body.assignments,[{relpath:'商品图/pool1.jpg',target_module:'images_11'}]);
+  const skuBar = byClass(moduleBox('sku_images'),'sku-add-bar'), skuInput = find(skuBar, n => n.tagName === 'INPUT');
+  skuInput.value = '金色、银色'; await btn(skuBar,'添加 SKU 名称').click(); await idle();
+  const targetsReq = requests.filter(r => r.url === '/api/sku_targets').at(-1);
+  assert.ok(targetsReq.body.colors.includes('金色') && targetsReq.body.colors.includes('银色'));
+  assert.ok(find(moduleBox('sku_images'),n => n.dataset.color === '金色').classList.contains('picking'));
+  await btn(card('pool1.jpg','images_11'),'配【金色】').click(); await idle();
+  const skuCopyReq = requests.filter(r => r.url === '/api/sku').at(-1);
+  assert.equal(skuCopyReq.body.copy_sources,true);
+  assert.deepEqual(skuCopyReq.body.mappings,[{color_name:'金色',source_relpath:'主图1x1/pool1.jpg'}]);
+  assert.ok(find(moduleBox('sku_images'),n => n.dataset.color === '银色').classList.contains('picking'));
+  await btn(card('a.jpg'),'设尺码').click(); await idle();
+  const quickChartReq = requests.filter(r => r.url === '/api/size-chart/extract').at(-1);
+  assert.equal(quickChartReq.body.source_relpath,'详情图/a.jpg');
+  assert.equal(quickChartReq.body.crop_box,undefined);
+  await ids['batch-organize'].click(); await tick(); assert.ok(requests.some(r => r.url === '/api/batch_auto_organize'));
+  await ids['batch-bind'].click(); await tick(); assert.ok(requests.some(r => r.url === '/api/batch_bind'));
   // Unsafe text is always text; static contracts are checked independently of event fixture.
   for (const sink of ['innerHTML','outerHTML','insertAdjacentHTML','document.write','eval(']) assert.ok(!source.includes(sink),sink);
   assert.ok(!/renderReview|review_save|api\('recognize'/.test(source)); assert.ok(!/https:\/\/|\son\w+\s*=/i.test(html));

@@ -37,6 +37,8 @@ KEYWORDS = ('尺码', '尺寸', '号型', '身高', '体重', '胸围', '腰围'
             '衣长', '袖长', '裙长', '裤长', '摆围', '均码')
 CLEARABLE_MODULES = ('images_34', 'images_11', 'detail', 'sku_images', 'long_image', 'size_chart')
 STAGE_OWNER = 'taobao-toolbox-organizer'
+SKU_TARGETS_FILE = '.sku_targets.json'
+NAMED_LONG_RE = re.compile(r'^(?:2160(?:[-_\s].*)?|.*(?:长图|竖图).*)$', re.IGNORECASE)
 
 
 class UploadAnchorConflict(RuntimeError):
@@ -288,6 +290,98 @@ class MaterialWorkspace:
             result['error'] = str(exc)
         return result
 
+    def _read_sku_targets(self, item):
+        path = self._path(item / SKU_TARGETS_FILE)
+        if not path.exists():
+            return False, []
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if (not isinstance(data, dict) or type(data.get('schema_version')) is not int
+                or data['schema_version'] != 1 or not isinstance(data.get('colors'), list)):
+            raise ValueError('SKU 名称清单格式不合格')
+        seen, colors = set(), []
+        for value in data['colors']:
+            color = self._color_name(value)
+            if color.casefold() in seen:
+                raise ValueError('SKU 名称重复（含大小写冲突）：' + color)
+            seen.add(color.casefold())
+            colors.append(color)
+        return True, colors
+
+    def _matches_ratio(self, width, height, target):
+        if not width or not height or width <= 0 or height <= 0:
+            return False
+        return abs(width / height - target) / target <= self.settings.ratio_tolerance
+
+    def _scan_candidate_pool(self, item):
+        pool = {'images_34': [], 'images_11': [], 'long_image': [], 'detail_groups': [], 'other': []}
+        managed_dirs = {item / n for names in _FOLDERS.values() for n in names
+                        if (item / n).exists() or (item / n).is_symlink()}
+        managed_root = set(LONG_NAMES + CHART_NAMES)
+        groups = {}
+
+        def visit_dir(directory, rel_dir, depth):
+            for entry in sorted(directory.iterdir(), key=natural_key):
+                if entry.is_symlink():
+                    self._path(entry)
+                if system_file(entry):
+                    continue
+                if entry.is_dir():
+                    if directory == item and entry in managed_dirs:
+                        continue
+                    self._path(entry, directory=True)
+                    if depth < 2:
+                        next_rel = entry.name if not rel_dir else rel_dir + '/' + entry.name
+                        visit_dir(entry, next_rel, depth + 1)
+                    continue
+                if entry.is_file():
+                    self._path(entry)
+                    if directory == item and entry.name in managed_root:
+                        continue
+                    if entry.suffix.lower() in IMAGE_EXTENSIONS:
+                        groups.setdefault(rel_dir, []).append(entry)
+
+        visit_dir(item, '', 0)
+        for rel_dir, paths in groups.items():
+            infos = []
+            for p in paths:
+                info = self._info(item, p)
+                info['source_folder'] = rel_dir
+                infos.append(info)
+            valid = [i for i in infos if not i.get('error') and i.get('width') and i.get('height')]
+            if rel_dir and len(valid) >= 4 and len(valid) == len(infos):
+                widths = {i['width'] for i in valid}
+                heights = {i['height'] for i in valid}
+                if len(widths) == 1 and next(iter(widths)) > 0 and len(heights) >= 2:
+                    non_standard = sum(1 for i in valid if not any(
+                        self._matches_ratio(i['width'], i['height'], t) for t in _RATIOS.values()))
+                    if non_standard / len(valid) > 0.30:
+                        pool['detail_groups'].append({
+                            'folder': rel_dir, 'width': next(iter(widths)),
+                            'count': len(infos), 'files': infos,
+                        })
+                        continue
+            for info in infos:
+                w, h = info.get('width'), info.get('height')
+                stem = Path(info['name']).stem
+                named_long = bool(NAMED_LONG_RE.match(stem))
+                is_23 = self._matches_ratio(w, h, _RATIOS['long_image'])
+                is_11 = self._matches_ratio(w, h, _RATIOS['images_11'])
+                is_34 = self._matches_ratio(w, h, _RATIOS['images_34'])
+                if named_long or is_23:
+                    info['named_long'] = named_long
+                    info['ratio_ok'] = is_23
+                    pool['long_image'].append(info)
+                elif is_11:
+                    info['ratio_ok'] = True
+                    pool['images_11'].append(info)
+                elif is_34:
+                    info['ratio_ok'] = True
+                    pool['images_34'].append(info)
+                else:
+                    info['ratio_ok'] = False
+                    pool['other'].append(info)
+        return pool
+
     def inspect_item(self, folder_name, catalog_entries=()):
         item = self._item(folder_name)
         item_id, note = self._binding(item)
@@ -307,13 +401,18 @@ class MaterialWorkspace:
                     if folder.exists():
                         disk = sorted((p for p in folder.iterdir() if not system_file(p)), key=natural_key)
                         value['files'] = [self._info(item, p, module) for p in disk if p.is_file()]
-                        if module in ORDERED_MODULES:
+                    if module in ORDERED_MODULES:
+                        if folder.exists():
                             value.update(inspect_module_order(folder))
-                        else:
-                            value['colors'] = colors
-                            for info in value['files']:
-                                info.update(color_name=Path(info['name']).stem,
-                                            color_matches=Path(info['name']).stem in colors)
+                    else:
+                        has_custom_sku, custom_colors = self._read_sku_targets(item)
+                        effective_colors = custom_colors if has_custom_sku else colors
+                        value['colors'] = effective_colors
+                        value['has_custom_targets'] = has_custom_sku
+                        value['catalog_colors'] = colors
+                        for info in value['files']:
+                            info.update(color_name=Path(info['name']).stem,
+                                        color_matches=Path(info['name']).stem in effective_colors)
                 elif module in ('long_image', 'size_chart'):
                     names = LONG_NAMES if module == 'long_image' else CHART_NAMES
                     value['files'] = [self._info(item, item / n, module) for n in names if (item / n).is_file()]
@@ -332,27 +431,32 @@ class MaterialWorkspace:
                  if p.is_file() and not system_file(p) and p.suffix.lower() in IMAGE_EXTENSIONS
                  and p.name not in LONG_NAMES + CHART_NAMES]
         pngs = [p for p in self._images(item) if p.suffix.lower() == '.png' and p.name != '尺码表.png']
+        candidate_pool = self._scan_candidate_pool(item)
         return {'folder_name': item.name, 'bound': bool(item_id), 'item_id': item_id, 'note': note,
                 'catalog_match': match, 'candidates': search_catalog(catalog_entries, note, limit=3),
                 'modules': modules, 'loose_files': loose, 'loose_count': len(loose), 'png_count': len(pngs),
+                'candidate_pool': candidate_pool,
                 'untracked_count': sum(len(v['untracked_files']) for v in modules.values()),
                 'revision': self._revision(item)}
 
     def _revision(self, item):
         records = []
-        folders = {n for names in _FOLDERS.values() for n in names}
         for path in sorted(item.rglob('*')):
             relative = path.relative_to(item)
             if any(system_file(Path(p)) for p in relative.parts[:-1]):
                 continue
-            if len(relative.parts) > 2 or len(relative.parts) == 2 and relative.parts[0] not in folders:
+            if len(relative.parts) > 3:
                 continue
-            if system_file(path) and path.name != '.order.json':
+            if path.is_symlink():
+                self._path(path)
+            if system_file(path) and path.name not in ('.order.json', SKU_TARGETS_FILE):
                 continue
             if path.is_file():
                 self._path(path)
                 records.append((relative.as_posix(), file_signature(path),
-                                path.read_bytes().hex() if path.name in ('.order.json', '尺码表.json') else None))
+                                path.read_bytes().hex() if path.name in ('.order.json', '尺码表.json', SKU_TARGETS_FILE) else None))
+            elif path.is_dir():
+                self._path(path, directory=True)
         return hashlib.sha256(json.dumps([item.name, records], ensure_ascii=False).encode('utf-8')).hexdigest()
 
     def list_items(self, catalog_entries=()):
@@ -367,7 +471,8 @@ class MaterialWorkspace:
             except (OSError, ValueError) as exc:
                 items.append({'folder_name': folder.name, 'bound': False, 'item_id': '', 'note': '',
                               'error': str(exc), 'modules': {m: {'status': 'invalid', 'reasons': [str(exc)]} for m in MODULE_ORDER},
-                              'candidates': [], 'loose_count': 0, 'png_count': 0, 'untracked_count': 0})
+                              'candidates': [], 'loose_count': 0, 'png_count': 0, 'untracked_count': 0,
+                              'candidate_pool': {'images_34': [], 'images_11': [], 'long_image': [], 'detail_groups': [], 'other': []}})
         return items
 
     def scan_bound_tasks(self):
@@ -584,38 +689,338 @@ class MaterialWorkspace:
         return name
 
     @_revision_guard
-    def apply_sku_mapping(self, folder_name, mappings, *, expected_revision=None):
+    def save_sku_targets(self, folder_name, colors, *, rename_from=None, remove_deleted_files=False,
+                         removed_colors=None, expected_revision=None):
+        item = self._item(folder_name)
+        if not isinstance(colors, list):
+            raise ValueError('SKU 名称列表必须是数组')
+        seen, validated = set(), []
+        for raw in colors:
+            color = self._color_name(raw)
+            if color.casefold() in seen:
+                raise ValueError('SKU 名称重复（含大小写冲突）：' + color)
+            seen.add(color.casefold())
+            validated.append(color)
+        sku_targets_path = self._path(item / SKU_TARGETS_FILE)
+        old_custom_exists, old_custom_colors = False, []
+        if sku_targets_path.exists():
+            try:
+                old_custom_exists, old_custom_colors = self._read_sku_targets(item)
+            except ValueError:
+                old_custom_exists, old_custom_colors = True, []
+        sku_folder = self._module_folder(item, 'sku_images')
+        affected_backups, prepared_renames, renamed_old_cf = set(), [], set()
+        if rename_from is not None:
+            if not isinstance(rename_from, dict):
+                raise ValueError('SKU 改名映射格式不正确')
+            rename_targets_cf = set()
+            for old_raw, new_raw in rename_from.items():
+                old_c = self._color_name(old_raw)
+                new_c = self._color_name(new_raw)
+                if new_c.casefold() not in seen:
+                    raise ValueError('改名后的 SKU 名称必须在目标列表中：' + new_c)
+                if old_c.casefold() in renamed_old_cf or new_c.casefold() in rename_targets_cf:
+                    raise ValueError('SKU 改名存在重复来源或目标：' + new_c)
+                renamed_old_cf.add(old_c.casefold())
+                rename_targets_cf.add(new_c.casefold())
+                if sku_folder.exists():
+                    matches = [p for p in sku_folder.iterdir() if not system_file(p) and p.is_file()
+                               and p.suffix.lower() in IMAGE_EXTENSIONS and p.stem.casefold() == old_c.casefold()]
+                    if len(matches) > 1:
+                        raise ValueError('旧 SKU 颜色存在多个同名文件，请先清理：' + old_c)
+                    if len(matches) == 1:
+                        src = self._path(matches[0])
+                        with Image.open(src) as image:
+                            image.load()
+                            kind = image.format
+                            orientation = image.getexif().get(274)
+                        if kind not in ('JPEG', 'PNG', 'WEBP'):
+                            raise ValueError('SKU 原图格式不支持：' + src.name)
+                        content = src.read_bytes() if kind == 'JPEG' and orientation in (None, 1) else self._jpeg(src)
+                        target = self._path(sku_folder / (new_c + '.jpg'))
+                        prepared_renames.append((target, content))
+                        affected_backups.add(src)
+                        for p in sku_folder.iterdir():
+                            if (not system_file(p) and p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+                                    and p.stem.casefold() == new_c.casefold()):
+                                affected_backups.add(self._path(p))
+        if remove_deleted_files and sku_folder.exists():
+            removed_cf = set()
+            if old_custom_exists:
+                removed_cf.update(c.casefold() for c in old_custom_colors if c.casefold() not in seen)
+            if removed_colors is not None:
+                if not isinstance(removed_colors, (list, tuple)):
+                    raise ValueError('removed_colors 必须是列表')
+                removed_cf.update(self._color_name(c).casefold() for c in removed_colors if self._color_name(c).casefold() not in seen)
+            removed_cf -= renamed_old_cf
+            for p in sku_folder.iterdir():
+                if (not system_file(p) and p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+                        and p.stem.casefold() in removed_cf):
+                    affected_backups.add(self._path(p))
+        with self._transaction(item) as tx:
+            for path in sorted(affected_backups):
+                tx.backup(path)
+            if prepared_renames:
+                self._path(sku_folder, directory=True).mkdir(exist_ok=True)
+                for target, content in prepared_renames:
+                    tx.write(target, content)
+            tx.write_json(sku_targets_path, {'schema_version': 1, 'colors': validated})
+        return self.inspect_item(item.name)
+
+    @_revision_guard
+    def apply_sku_mapping(self, folder_name, mappings, *, copy_sources=False, expected_revision=None):
         item = self._item(folder_name)
         folder = self._module_folder(item, 'sku_images')
-        plans, seen, sources = [], set(), set()
+        plans, seen, sources, ordered_colors = [], set(), set(), []
+        allowed_kinds = ('PNG', 'JPEG', 'WEBP') if copy_sources else ('PNG', 'JPEG')
         for mapping in mappings:
             color = self._color_name(mapping['color_name'])
             source = self._source(item, mapping['source_relpath'])
-            if source.parent not in (item, folder) or source.name in LONG_NAMES + CHART_NAMES:
-                raise ValueError('SKU 来源只允许 SKU图 或散落图')
-            if color.casefold() in seen or source in sources:
-                raise ValueError('本次映射存在重复颜色或重复源文件')
+            if copy_sources:
+                if source.name in CHART_NAMES:
+                    raise ValueError('尺码表截图不能直接作为 SKU 来源')
+                if color.casefold() in seen:
+                    raise ValueError('本次映射存在重复颜色')
+            else:
+                if source.parent not in (item, folder) or source.name in LONG_NAMES + CHART_NAMES:
+                    raise ValueError('SKU 来源只允许 SKU图 或散落图')
+                if color.casefold() in seen or source in sources:
+                    raise ValueError('本次映射存在重复颜色或重复源文件')
             seen.add(color.casefold())
+            ordered_colors.append(color)
             sources.add(source)
             target = self._path(folder / (color + '.jpg'))
             with Image.open(source) as image:
                 image.load()
                 kind = image.format
-            if kind not in ('PNG', 'JPEG'):
-                raise ValueError('SKU 来源只支持真实 JPG/PNG')
-            content = source.read_bytes() if kind == 'JPEG' else self._jpeg(source)
+                orientation = image.getexif().get(274)
+            if kind not in allowed_kinds:
+                raise ValueError('SKU 来源只支持真实 JPG/PNG/WebP' if copy_sources else 'SKU 来源只支持真实 JPG/PNG')
+            content = source.read_bytes() if kind == 'JPEG' and orientation in (None, 1) else self._jpeg(source)
             plans.append((source, target, content))
+        sku_targets_path = self._path(item / SKU_TARGETS_FILE)
+        has_custom, custom_colors = self._read_sku_targets(item) if sku_targets_path.exists() else (False, [])
+        custom_updated = None
+        if has_custom:
+            custom_seen = {c.casefold() for c in custom_colors}
+            added = [c for c in ordered_colors if c.casefold() not in custom_seen and not custom_seen.add(c.casefold())]
+            if added:
+                custom_updated = list(custom_colors) + added
         self._path(folder, directory=True).mkdir(exist_ok=True)
         with self._transaction(item) as tx:
             # 先读取全部源、再备份全部受影响文件，支持 A/B 互换且不自覆盖。
-            affected = set(sources) | {target for _, target, _ in plans if target.exists()}
+            affected = {target for _, target, _ in plans if target.exists()}
+            if not copy_sources:
+                affected.update(sources)
             affected.update(p for p in folder.iterdir() if not system_file(p)
                             and p.suffix.lower() in IMAGE_EXTENSIONS and p.stem.casefold() in seen)
             for path in sorted(affected):
                 tx.backup(path)
             for _, target, content in plans:
                 tx.write(target, content)
+            if custom_updated is not None:
+                tx.write_json(sku_targets_path, {'schema_version': 1, 'colors': custom_updated})
         return self.inspect_item(item.name)
+
+    def _plan_place_candidates(self, item, assignments):
+        if not isinstance(assignments, list):
+            raise ValueError('归位清单必须是列表')
+        managed_dirs = {item / n for names in _FOLDERS.values() for n in names
+                        if (item / n).exists() or (item / n).is_symlink()}
+        plans, seen_sources, appends, used_by_folder = [], set(), {}, {}
+        long_planned = False
+        for assignment in assignments:
+            relpath = assignment['relpath']
+            module = assignment['target_module']
+            if module not in ('images_11', 'images_34', 'long_image', 'detail'):
+                raise ValueError('不支持的归位模块：' + str(module))
+            source = self._source(item, relpath)
+            if source in seen_sources:
+                raise ValueError('不能重复归位同一张图片：' + relpath)
+            if any(d in source.parents for d in managed_dirs) or (source.parent == item and source.name in LONG_NAMES + CHART_NAMES):
+                raise ValueError('只能归位未入槽的候选图片：' + relpath)
+            seen_sources.add(source)
+            with Image.open(source) as image:
+                image.load()
+                kind = image.format
+                orientation = image.getexif().get(274)
+            if kind not in ('JPEG', 'PNG', 'WEBP'):
+                raise ValueError('归位只支持真实 JPG/PNG/WebP 图片：' + source.name)
+            direct_move = (kind == 'JPEG' and orientation in (None, 1) and source.suffix.lower() in ('.jpg', '.jpeg'))
+            content = None if direct_move else (source.read_bytes() if kind == 'JPEG' and orientation in (None, 1) else self._jpeg(source))
+            if module == 'long_image':
+                if long_planned or any((item / n).exists() for n in LONG_NAMES):
+                    raise ValueError('已有长图，请先清空或用单图替换')
+                long_planned = True
+                target = self._path(item / '长图.jpg')
+                if target.exists():
+                    raise ValueError('已有长图，请先清空或用单图替换')
+            else:
+                folder = self._module_folder(item, module)
+                if folder.exists() and (folder / '.order.json').exists() and folder not in used_by_folder:
+                    state = inspect_module_order(folder)
+                    if state['warnings']:
+                        raise ValueError('请先确认新增文件并修复排序清单：' + '；'.join(state['warnings']))
+                used = used_by_folder.setdefault(
+                    folder, {p.name.casefold() for p in folder.iterdir()} if folder.exists() else set())
+                base_name = assignment.get('target_name') or source.name
+                validate_filename(base_name)
+                ext = source.suffix.lower() if direct_move else '.jpg'
+                target = self._unique(folder / (Path(base_name).stem + ext), used)
+                self._path(target)
+                appends.setdefault(folder, []).append(target.name)
+            plans.append((source, target, content))
+        return plans, appends
+
+    def _commit_place_plans(self, item, plans, appends):
+        with self._transaction(item) as tx:
+            for source, target, content in plans:
+                self._path(target.parent, directory=True).mkdir(exist_ok=True)
+                if content is None:
+                    tx.move(source, target)
+                else:
+                    tx.backup(source)
+                    tx.write(target, content)
+            for folder, names in appends.items():
+                self._rewrite_order(tx, folder, append=names)
+
+    @_revision_guard
+    def place_candidates(self, folder_name, assignments, *, expected_revision=None):
+        item = self._item(folder_name)
+        plans, appends = self._plan_place_candidates(item, assignments)
+        if plans:
+            self._commit_place_plans(item, plans, appends)
+        return self.inspect_item(item.name)
+
+    @_revision_guard
+    def auto_organize_item(self, folder_name, *, expected_revision=None):
+        item = self._item(folder_name)
+        view = self.inspect_item(item.name)
+        modules, pool = view['modules'], view['candidate_pool']
+        assignments, chosen_subs = [], set()
+        if modules['detail']['status'] == 'no_material' and not modules['detail']['files'] and not modules['detail'].get('has_manifest'):
+            if len(pool['detail_groups']) == 1:
+                for info in pool['detail_groups'][0]['files']:
+                    assignments.append({'relpath': info['relpath'], 'target_module': 'detail'})
+        for mod in ('images_11', 'images_34'):
+            mod_val = modules[mod]
+            if mod_val['status'] != 'no_material' or mod_val['files'] or mod_val.get('has_manifest'):
+                continue
+            valid = [c for c in pool[mod] if c.get('ratio_ok') and not c.get('error')]
+            if 1 <= len(valid) <= 5:
+                for c in valid:
+                    assignments.append({'relpath': c['relpath'], 'target_module': mod})
+                    if c.get('source_folder'):
+                        chosen_subs.add(c['source_folder'])
+            elif len(valid) > 5:
+                by_sub = {}
+                for c in valid:
+                    sub = c.get('source_folder', '')
+                    if sub:
+                        by_sub.setdefault(sub, []).append(c)
+                sub_groups = [(sub, items) for sub, items in by_sub.items() if 1 <= len(items) <= 5]
+                if len(sub_groups) == 1:
+                    sub, items = sub_groups[0]
+                    chosen_subs.add(sub)
+                    for c in items:
+                        assignments.append({'relpath': c['relpath'], 'target_module': mod})
+        long_val = modules['long_image']
+        if long_val['status'] == 'no_material' and not long_val['files']:
+            valid_long = [c for c in pool['long_image'] if c.get('ratio_ok') and not c.get('error')]
+            named_long = [c for c in valid_long if c.get('named_long')]
+            chosen_long = None
+            if len(named_long) == 1:
+                chosen_long = named_long[0]
+            elif not named_long and len(valid_long) == 1:
+                chosen_long = valid_long[0]
+            elif chosen_subs:
+                sub_valid = [c for c in valid_long if c.get('source_folder') in chosen_subs]
+                sub_named = [c for c in sub_valid if c.get('named_long')]
+                if len(sub_named) == 1:
+                    chosen_long = sub_named[0]
+                elif not sub_named and len(sub_valid) == 1:
+                    chosen_long = sub_valid[0]
+            if chosen_long is not None:
+                assignments.append({'relpath': chosen_long['relpath'], 'target_module': 'long_image'})
+        if not assignments:
+            return view
+        plans, appends = self._plan_place_candidates(item, assignments)
+        self._commit_place_plans(item, plans, appends)
+        return self.inspect_item(item.name)
+
+    def batch_auto_organize(self):
+        with self._lock:
+            rows = self.list_items()
+            organized, valid_count = [], 0
+            for row in rows:
+                if row.get('error'):
+                    continue
+                valid_count += 1
+                before = self.mutation_serial
+                self.auto_organize_item(row['folder_name'])
+                if self.mutation_serial != before:
+                    organized.append(row['folder_name'])
+            return {'organized_count': len(organized), 'total_count': valid_count, 'organized_folders': organized}
+
+    @staticmethod
+    def _unique_catalog_match(folder_name, catalog_entries):
+        cleaned = folder_name.strip()
+        if not cleaned or not catalog_entries:
+            return None
+        tokens = [t for t in re.split(r'[\s_\-]+', cleaned) if t]
+        alnum_tokens = [t for t in re.findall(r'[A-Za-z0-9]+', cleaned) if len(t) >= 4 and any(ch.isdigit() for ch in t)]
+        candidates_code = list(dict.fromkeys([t for t in tokens if len(t) >= 4 and any(ch.isdigit() for ch in t)] + alnum_tokens))
+        exact_hits = set()
+        for entry in catalog_entries:
+            outer = str(entry.get('outer_id') or '').strip()
+            if not outer:
+                continue
+            outer_cf = outer.casefold()
+            if outer_cf == cleaned.casefold() or any(outer_cf == code.casefold() for code in candidates_code):
+                exact_hits.add(entry['item_id'])
+        if len(exact_hits) == 1:
+            return next(iter(exact_hits))
+        if len(exact_hits) > 1:
+            return None
+        long_codes = [c for c in candidates_code if len(c) >= 5]
+        if not long_codes:
+            return None
+        boundary_hits = set()
+        for code in long_codes:
+            pattern = re.compile(r'(?<![A-Za-z0-9])' + re.escape(code) + r'(?![A-Za-z0-9])', re.IGNORECASE)
+            for entry in catalog_entries:
+                outer = str(entry.get('outer_id') or '')
+                title = str(entry.get('title') or '')
+                if pattern.search(outer) or pattern.search(title):
+                    boundary_hits.add(entry['item_id'])
+        return next(iter(boundary_hits)) if len(boundary_hits) == 1 else None
+
+    def batch_bind_catalog(self, catalog_entries):
+        with self._lock:
+            bound_ids = {self._binding(p)[0] for p in self.root.iterdir()
+                         if p.is_dir() and not system_file(p) and not p.is_symlink()} - {''}
+            rows = self.list_items(catalog_entries)
+            matches, skipped = [], 0
+            for row in rows:
+                if row.get('error') or row['bound']:
+                    continue
+                item_id = self._unique_catalog_match(row['folder_name'], catalog_entries)
+                if item_id and item_id not in bound_ids:
+                    matches.append((row['folder_name'], item_id))
+                else:
+                    skipped += 1
+            counts = {}
+            for _, item_id in matches:
+                counts[item_id] = counts.get(item_id, 0) + 1
+            done = []
+            for folder_name, item_id in matches:
+                if counts[item_id] != 1:
+                    skipped += 1
+                    continue
+                result = self.bind_item_id(folder_name, item_id)
+                done.append({'from': folder_name, 'to': result['folder_name'], 'item_id': item_id})
+                bound_ids.add(item_id)
+            return {'bound_count': len(done), 'skipped_count': skipped, 'bound': done}
 
     def scan_size_chart_candidates(self, folder_name, *, ocr_runner=None):
         item = self._item(folder_name)
@@ -623,7 +1028,16 @@ class MaterialWorkspace:
             from sizechart.ocr_engine import run_ocr
             ocr_runner = run_ocr
         detail = self._module_folder(item, 'detail')
-        paths = [p for p in self._images(item) if p.parent == detail or (p.parent == item and p.name not in LONG_NAMES + CHART_NAMES)]
+        detail_files = []
+        if detail.exists():
+            for p in sorted(detail.iterdir(), key=natural_key):
+                if system_file(p):
+                    continue
+                self._path(p)
+                if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS:
+                    detail_files.append(p)
+        paths = detail_files if detail_files else [
+            p for p in self._images(item) if p.parent == item and p.name not in LONG_NAMES + CHART_NAMES]
         candidates = []
         for path in paths:
             info = self._info(item, path)

@@ -26,8 +26,8 @@ from toolbox.materials.order_manifest import OrganizerRollbackError
 ASSETS = Path(__file__).parent / 'static'
 CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'"
 MAX_BODY = 24 * 1024 * 1024
-SINGLE_ITEM_WRITE_ACTIONS = {'bind', 'convert', 'route', 'order', 'renumber', 'sku', 'extract', 'clear', 'upload'}
-WRITE_ACTIONS = SINGLE_ITEM_WRITE_ACTIONS | {'upload_abort', 'clear_conflict', 'catalog_import', 'catalog_sync', 'sync_tasks'}
+SINGLE_ITEM_WRITE_ACTIONS = {'bind', 'convert', 'route', 'order', 'renumber', 'sku', 'sku_targets', 'place', 'auto_organize', 'extract', 'clear', 'upload'}
+WRITE_ACTIONS = SINGLE_ITEM_WRITE_ACTIONS | {'batch_auto_organize', 'batch_bind', 'upload_abort', 'clear_conflict', 'catalog_import', 'catalog_sync', 'sync_tasks'}
 
 
 def _equal(left, right):
@@ -400,7 +400,23 @@ class OrganizerServer:
                 elif action == 'renumber':
                     result = ws.renumber_files(folder, data['module'])
                 elif action == 'sku':
-                    result = ws.apply_sku_mapping(folder, data['mappings'])
+                    result = ws.apply_sku_mapping(folder, data['mappings'], copy_sources=bool(data.get('copy_sources', False)))
+                elif action == 'sku_targets':
+                    result = ws.save_sku_targets(folder, data['colors'], rename_from=data.get('rename_from'),
+                                                 remove_deleted_files=bool(data.get('remove_deleted_files', False)),
+                                                 removed_colors=data.get('removed_colors'))
+                elif action == 'place':
+                    result = ws.place_candidates(folder, data['assignments'])
+                elif action == 'auto_organize':
+                    result = ws.auto_organize_item(folder)
+                elif action == 'batch_auto_organize':
+                    if self._upload_sessions or self._rollback_conflicts:
+                        raise OrganizerConflict('存在分批导入或回滚冲突，请等待完成或确认解除')
+                    result = ws.batch_auto_organize()
+                elif action == 'batch_bind':
+                    if self._upload_sessions or self._rollback_conflicts:
+                        raise OrganizerConflict('存在分批导入或回滚冲突，请等待完成或确认解除')
+                    result = ws.batch_bind_catalog(entries)
                 elif action == 'extract':
                     result = ws.extract_size_chart(folder, data['source_relpath'], crop_box=data.get('crop_box'))
                 elif action == 'clear':
@@ -417,7 +433,8 @@ class OrganizerServer:
                 self._remember(key, action, digest, result)
                 return result
             except OrganizerRollbackError as exc:
-                self._rollback_conflicts[folder] = {'folder_name': folder, 'conflicts': exc.conflicts, 'message': str(exc)}
+                conflict_key = folder or '__batch__'
+                self._rollback_conflicts[conflict_key] = {'folder_name': conflict_key, 'conflicts': exc.conflicts, 'message': str(exc)}
                 raise OrganizerConflict(str(exc)) from exc
             except UploadAnchorConflict as exc:
                 raise OrganizerConflict(str(exc)) from exc

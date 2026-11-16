@@ -129,12 +129,13 @@ main{min-width:0;overflow:auto;padding:8px 12px;scroll-behavior:smooth}
 .sku-slot.readonly{border-color:#da8d79;background:#fff2ec}
 .sku-pick-btn{width:100%;margin-top:3px;padding:2px 4px!important;font-size:10.5px!important}
 .candidate-drawer{margin-top:6px;padding:5px 8px;border:1px dashed #b7ccc0;border-radius:5px;background:#f7fbf8}
+.candidate-drawer .reserve .card{content-visibility:auto;contain-intrinsic-size:auto 168px}
 .candidate-drawer>summary{font-weight:500;color:#245241}
 .detail-group-head{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin:4px 0}
 .blocker{padding:6px 8px;margin-top:5px;border:1px solid #d36d58;background:#ffebe4;color:#9f3021;border-radius:5px;font-size:11.5px}
 .detail-split{display:grid;grid-template-columns:minmax(260px,1fr) 391px;gap:10px;align-items:start;margin-top:6px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:6px}
-.slice-unit{min-width:0}
+.slice-unit{min-width:0;content-visibility:auto;contain-intrinsic-size:auto 168px}
 .batch-bar{position:sticky;top:38px;z-index:4;background:#e1eee4;border:1px solid #a0bda9;border-radius:5px;padding:5px 8px;margin:4px 0 6px;display:flex;gap:5px;align-items:center;flex-wrap:wrap}
 .phone-frame{position:sticky;top:40px;padding:8px;background:#dfe8e1;border-radius:10px;width:391px}
 .phone-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px}

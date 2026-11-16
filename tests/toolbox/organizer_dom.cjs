@@ -57,7 +57,7 @@ const windows = new Element('window');
 const context = vm.createContext({document:{getElementById:id => ids[id] || find(ids.workspace,e => e.id === id), createElement:tag => new Element(tag),querySelector:selector => Object.values(ids).find(n => matches(n,selector)) || null},window:windows,confirm:text => { confirms.push(text); return true; },console,Uint8Array,btoa:raw => Buffer.from(raw,'binary').toString('base64'),
   fetch:async (url,options = {}) => {
     const body = options.body && JSON.parse(options.body); requests.push({url,options,body});
-    if (url === '/api/state') return response(backend);
+    if (url === '/api/state' || url === '/api/state?fast=1') return response(backend);
     if (url.startsWith('/api/item?')) { const name = new URL('http://local' + url).searchParams.get('folder_name'); return response(backend.items.find(r => r.folder_name === name)); }
     if (url.includes('catalog_search')) return response([]);
     if (url === '/api/size-chart/candidates') return response([info('b.jpg','detail',{hit_words:['尺码']})]);
@@ -134,9 +134,12 @@ function transfer(files) { return {types:['Files'],files,items:[],getData(){retu
 function file(name, size = 300) { return {name,size,type:'image/jpeg',_base64:'YWJj'}; }
 async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{dataTransfer,clientX:0,...extras}); await idle(); }
 (async () => {
-  await tick(); assert.equal(ids.space.textContent,attack); assert.equal(ids['catalog-count'].textContent,'商品索引 12 条'); assert.ok(ids.items.textContent.includes(attack));
+  await tick(); assert.equal(requests[0].url,'/api/state?fast=1');
+  assert.equal(ids.space.textContent,attack); assert.equal(ids['catalog-count'].textContent,'商品索引 12 条'); assert.ok(ids.items.textContent.includes(attack));
   assert.equal(evaluate('current.folder_name'),'款A');
-  await ids.items.children[0].click();
+  const side0 = ids.items.children[0], side1 = ids.items.children[1];
+  await side1.click(); assert.equal(ids.items.children[1],side1,'sidebar node preserved across switch'); assert.ok(side1.classList.contains('active')); assert.ok(!side0.classList.contains('active'));
+  await side0.click(); assert.equal(ids.items.children[0],side0,'sidebar node preserved on switch back');
   assert.equal(byClass(ids.workspace,'setup').open,false);
   // Bound items retain local catalog search when the setup tools are expanded.
   assert.equal(evaluate('current.bound'),true);
@@ -150,6 +153,8 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.ok(byClass(moduleBox('long_image'),'single-body'));
   assert.ok(byClass(moduleBox('size_chart'),'single-body'));
   assert.ok(card('main.jpg','images_11').querySelector('img').src.endsWith('&w=320'));
+  assert.equal(card('main.jpg','images_11').querySelector('img').decoding,'async');
+  assert.equal(card('main.jpg','images_11').querySelector('img').loading,'eager');
   assert.ok(byClass(moduleBox('detail'),'phone').children[0].src.endsWith('&w=750'));
   assert.deepEqual(phoneNames(),['a.jpg','b.jpg','c.jpg']);
   assert.ok(moduleBox('detail').textContent.includes('启用 4 张 · 预检通过 3 张 · 跳过超长 1 张'));
@@ -276,7 +281,14 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   const targetsReq = requests.filter(r => r.url === '/api/sku_targets').at(-1);
   assert.ok(targetsReq.body.colors.includes('金色') && targetsReq.body.colors.includes('银色'));
   assert.ok(find(moduleBox('sku_images'),n => n.dataset.color === '金色').classList.contains('picking'));
+  const detailBoxSku = moduleBox('detail'), img11BoxSku = moduleBox('images_11');
+  await btn(moduleBox('sku_images'),'结束选图').click();
+  assert.equal(moduleBox('detail'),detailBoxSku,'toggling sku pick keeps detail DOM intact');
+  assert.equal(moduleBox('images_11'),img11BoxSku,'toggling sku pick keeps images_11 DOM intact');
+  await btn(moduleBox('sku_images'),'从上方图配 SKU').click();
+  assert.equal(moduleBox('detail'),detailBoxSku);
   await btn(card('pool1.jpg','images_11'),'配【金色】').click(); await idle();
+  assert.equal(moduleBox('detail'),detailBoxSku,'assigning SKU keeps detail module DOM intact');
   const skuCopyReq = requests.filter(r => r.url === '/api/sku').at(-1);
   assert.equal(skuCopyReq.body.copy_sources,true);
   assert.deepEqual(skuCopyReq.body.mappings,[{color_name:'金色',source_relpath:'主图1x1/pool1.jpg'}]);
@@ -312,6 +324,11 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.ok(!find(moduleBox('sku_images'),n => n.classList.contains('sku-map-grid')));
   const refDrawer = walk(ids.workspace).find(n => n.tagName === 'DETAILS' && /参考原片/.test(n.textContent));
   assert.ok(refDrawer && refDrawer.open === false);
+  assert.equal(refDrawer.querySelectorAll('img').length,0,'collapsed reference drawer lazy-mounts zero imgs');
+  refDrawer.open = true; await refDrawer.fire('toggle');
+  assert.equal(refDrawer.querySelectorAll('img').length,1,'expanding reference drawer mounts its imgs');
+  refDrawer.open = false; await refDrawer.fire('toggle');
+  const detailSwapKeep = moduleBox('detail'), skuSwapKeep = moduleBox('sku_images');
   const cand6 = find(moduleBox('images_11'), n => n.dataset.relpath === '原片/cand6.jpg');
   assert.ok(cand6);
   let poolPayload = '';
@@ -320,13 +337,18 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   await card('m2.jpg','images_11').fire('dragover',{dataTransfer:poolDt,clientX:0});
   assert.ok(card('m2.jpg','images_11').classList.contains('drop-replace'));
   await drop(card('m2.jpg','images_11'),poolDt);
+  assert.equal(moduleBox('detail'),detailSwapKeep,'replacing 5/5 main card keeps detail DOM intact');
+  assert.equal(moduleBox('sku_images'),skuSwapKeep,'replacing 5/5 main card keeps sku DOM intact');
   assert.deepEqual(requests.filter(r => r.url === '/api/place').at(-1).body.assignments,[{relpath:'原片/cand6.jpg',target_module:'images_11',replace_file:'m2.jpg'}]);
   const cand7 = find(moduleBox('images_11'), n => n.dataset.relpath === '原片/cand7.jpg');
   const repSelect = find(cand7, n => n.tagName === 'SELECT');
   assert.ok(repSelect);
   repSelect.value = '0'; await repSelect.fire('change'); await idle();
+  assert.equal(moduleBox('detail'),detailSwapKeep,'select replace keeps detail DOM intact');
   assert.deepEqual(requests.filter(r => r.url === '/api/place').at(-1).body.assignments,[{relpath:'原片/cand7.jpg',target_module:'images_11',replace_file:'m1.jpg'}]);
   await btn(moduleBox('long_image'),'替换长图').click(); await idle();
+  assert.equal(moduleBox('detail'),detailSwapKeep,'replacing long image keeps detail DOM intact');
+  assert.equal(requests.filter(r => r.url === '/api/place').at(-1).body.fast,true);
   assert.deepEqual(requests.filter(r => r.url === '/api/place').at(-1).body.assignments,[{relpath:'高清/long_alt.jpg',target_module:'long_image',replace:true}]);
   // Unsafe text is always text; static contracts are checked independently of event fixture.
   for (const sink of ['innerHTML','outerHTML','insertAdjacentHTML','document.write','eval(']) assert.ok(!source.includes(sink),sink);

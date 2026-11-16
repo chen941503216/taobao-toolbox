@@ -708,3 +708,139 @@ def test_open_organizer_auto_populates_respects_clear_and_supports_single_item_r
             assert len(tasks) == 1 and tasks[0].item_id == ITEM_ID and tasks[0].material_dir == single_root.resolve()
     finally:
         service.close().result(timeout=10)
+
+
+def test_fast_mode_keepalive_disk_thumb_cache_and_inode_rename_hit(tmp_path, monkeypatch):
+    import http.client
+    from toolbox.organizer.server import OrganizerServer
+
+    root = tmp_path / "materials"
+    space = tmp_path / "space"
+    space.mkdir()
+    item = root / f"{ITEM_ID}_极速测试"
+    for i in range(1, 5):
+        _pic(item / f"主图1x1/m{i}.jpg", (900, 900))
+    moved_src = _pic(item / "原片/cand.jpg", (900, 900), color=(40, 120, 200))
+    _pic(item / "长图.jpg", (900, 1350))
+    _pic(item / "详情/d1.jpg", (750, 600))
+    (_pic(item / ".originals/deep/sub/backup.jpg", (900, 900)))
+
+    orig_verify = Image.Image.verify
+    orig_load = Image.Image.load
+    orig_open = Image.open
+    verify_calls = 0
+    load_calls = 0
+    open_calls = 0
+
+    def spy_verify(self, *args, **kwargs):
+        nonlocal verify_calls
+        verify_calls += 1
+        return orig_verify(self, *args, **kwargs)
+
+    def spy_load(self, *args, **kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        return orig_load(self, *args, **kwargs)
+
+    def spy_open(*args, **kwargs):
+        nonlocal open_calls
+        open_calls += 1
+        return orig_open(*args, **kwargs)
+
+    srv1 = OrganizerServer(root, space, space_name="测试空间")
+    try:
+        # 1) _revision 剪枝隐藏 .originals/ 深层文件
+        rev_before = srv1.workspace.item_revision(item.name)
+        _pic(item / ".originals/deep/sub/extra.jpg", (900, 900))
+        assert srv1.workspace.item_revision(item.name) == rev_before
+
+        # 2) HTTP/1.1 keep-alive + fast=1 不做全像素 verify/load 且不污染 FingerprintCache
+        headers = {"Host": f"127.0.0.1:{srv1.port}", "X-Organizer-Token": srv1.token}
+        conn = http.client.HTTPConnection("127.0.0.1", srv1.port, timeout=5)
+        try:
+            monkeypatch.setattr(Image.Image, "verify", spy_verify)
+            monkeypatch.setattr(Image.Image, "load", spy_load)
+            conn.request("GET", "/api/state?fast=1", headers=headers)
+            resp1 = conn.getresponse()
+            body1 = resp1.read()
+            assert resp1.status == 200
+            assert resp1.getheader("Connection", "").lower() == "keep-alive"
+            sock_id = conn.sock.getsockname()
+            state1 = json.loads(body1)
+            assert state1["items"][0]["modules"]["images_11"]["status"] == "ready"
+            assert verify_calls == 0 and load_calls == 0
+            assert srv1.workspace.prechecker.hash_cache._entries == {}
+            assert srv1.workspace.prechecker.hash_cache._image_checks == {}
+
+            # 等后台预热完成，再复用同一个 TCP keep-alive socket 读取缩略图
+            if srv1._prewarm_thread is not None:
+                srv1._prewarm_thread.join(timeout=5)
+            thumb_files = list((space / "thumb_cache").glob("*.thumb"))
+            assert len(thumb_files) >= 5
+
+            open_before = open_calls
+            monkeypatch.setattr(Image, "open", spy_open)
+            img_url = state1["items"][0]["modules"]["images_11"]["files"][0]["url"]
+            conn.request("GET", img_url + "&w=320", headers=headers)
+            resp2 = conn.getresponse()
+            raw2 = resp2.read()
+            assert resp2.status == 200 and raw2.startswith(b"\xff\xd8")
+            assert conn.sock.getsockname() == sock_id  # 同一个 keep-alive 连接
+            assert open_calls == open_before
+
+            # 3) 通过 /api/place 移动候选图到 主图1x1/，inode 缓存直接命中，0 次重解码
+            cand_url = next(c["url"] for c in state1["items"][0]["candidate_pool"]["images_11"]
+                            if c["relpath"] == "原片/cand.jpg")
+            conn.request("GET", cand_url + "&w=320", headers=headers)
+            cand_resp = conn.getresponse()
+            assert cand_resp.status == 200 and cand_resp.read().startswith(b"\xff\xd8")
+            assert moved_src.exists()
+            assert not srv1._prewarm_stop.is_set()
+            placed = srv1.perform("place", {
+                "scope": srv1.scope, "folder_name": item.name, "op_id": "op-inode-1", "fast": True,
+                "assignments": [{"relpath": "原片/cand.jpg", "target_module": "images_11"}],
+            })
+            assert srv1._prewarm_stop.is_set()
+            moved_url = next(f["url"] for f in placed["modules"]["images_11"]["files"] if f["name"] == "cand.jpg")
+            open_mid = open_calls
+            conn.request("GET", moved_url + "&w=320", headers=headers)
+            resp3 = conn.getresponse()
+            assert resp3.status == 200 and resp3.read().startswith(b"\xff\xd8")
+            assert open_calls == open_mid
+            # 4) Windows 兼容：st_ino==0 (exFAT/SMB) 按路径区分缓存键
+            zero_stat = SimpleNamespace(st_dev=0, st_ino=0, st_size=12345, st_mtime_ns=999999)
+            k_a = srv1._thumb_key(item / "主图1x1/m1.jpg", zero_stat, 320)
+            k_b = srv1._thumb_key(item / "主图1x1/m2.jpg", zero_stat, 320)
+            assert k_a != k_b and k_a[0] == "path" and k_b[0] == "path"
+            assert srv1._thumb_cache_path(k_a) != srv1._thumb_cache_path(k_b)
+        finally:
+            conn.close()
+
+        # 4) 保持一个空闲 HTTP/1.1 keep-alive 连接时 close() 也必须在超时内安全结束
+        idle_conn = http.client.HTTPConnection("127.0.0.1", srv1.port, timeout=5)
+        idle_conn.request("GET", "/api/state?fast=1", headers=headers)
+        assert idle_conn.getresponse().read()
+        try:
+            srv1.close()
+        finally:
+            idle_conn.close()
+        assert not srv1.thread.is_alive()
+    finally:
+        srv1.close()
+
+    # 5) 进程重启（全新 OrganizerServer + 清空内存缓存）仍命中持久化磁盘 thumb_cache，不调 Image.open
+    srv2 = OrganizerServer(root, space, space_name="测试空间")
+    try:
+        assert srv2._thumb_cache == {} and srv2._verified_images == {}
+        st2 = srv2.perform("state", {"fast": True}, readonly=True)
+        url2 = st2["items"][0]["modules"]["images_11"]["files"][0]["url"]
+        monkeypatch.setattr(Image, "open", spy_open)
+        open_restart = open_calls
+        raw_restart, mime_restart = srv2.read_image(
+            f"{item.name}/主图1x1/" + st2["items"][0]["modules"]["images_11"]["files"][0]["name"],
+            max_width=320,
+        )
+        assert mime_restart == "image/jpeg" and raw_restart.startswith(b"\xff\xd8")
+        assert open_calls == open_restart
+    finally:
+        srv2.close()

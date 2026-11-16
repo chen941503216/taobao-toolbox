@@ -25,12 +25,13 @@ from PIL import Image, ImageOps
 
 from toolbox.core.validation import validate_item_id
 from toolbox.gui.data_layout import checked_path, atomic_json
-from toolbox.materials.naming import FingerprintCache
+from toolbox.materials.naming import FingerprintCache, _IMAGE_CODES
 from toolbox.materials.order_manifest import (ORDERED_MODULES, inspect_module_order, natural_key,
     renumber_ordered_files, system_file, validate_filename, _schema, _disk,
     OrganizerRollbackError, file_signature)
-from toolbox.materials.precheck import (MaterialPrechecker, MaterialSettings, _FOLDERS, _RATIOS, legacy_images)
-from toolbox.models import MODULE_ORDER, Task, ScanResult
+from toolbox.materials.precheck import (MaterialPrechecker, MaterialSettings, _FOLDERS, _RATIOS,
+    _choose, _review_data, legacy_images, legacy_video)
+from toolbox.models import MODULE_ORDER, Precheck, Task, ScanResult
 from .catalog import search_catalog
 
 
@@ -75,9 +76,11 @@ def _header_orientation(image, path):
     # Pillow 的 PNG getexif() 在没有预读到 eXIf 时会调用 load()。按块头
     # seek 跳过 IDAT 像素流，兼容 eXIf 在 IDAT 之后，也不做完整性校验。
     if image.format == 'PNG' and 'exif' not in image.info:
-        with path.open('rb') as stream:
+        is_bytes = isinstance(path, (bytes, bytearray))
+        raw_stream = io.BytesIO(path) if is_bytes else path.open('rb')
+        size = len(path) if is_bytes else path.stat().st_size
+        with raw_stream as stream:
             stream.seek(8)
-            size = path.stat().st_size
             while stream.tell() + 12 <= size:
                 length, kind = struct.unpack('>I4s', stream.read(8))
                 if stream.tell() + length + 4 > size:
@@ -213,7 +216,9 @@ class MaterialWorkspace:
         self.prechecker = MaterialPrechecker(self.settings)
         self._cache_lock = threading.RLock()
         self._image_info_cache = {}
+        self._fast_image_cache = {}
         self._item_view_cache = OrderedDict()
+        self._fast_local = threading.local()
         self._lock = threading.RLock()
         self.mutation_serial = 0
         self._single_item_mode = False
@@ -553,9 +558,148 @@ class MaterialWorkspace:
         item = self._item(folder_name)
         return self._revision(item)
 
-    def _inspect_disk(self, item, item_id, note, revision):
+    def _is_fast(self):
+        return bool(getattr(self._fast_local, 'enabled', False))
+
+    @contextmanager
+    def fast_mode(self, enabled=True):
+        prev = self._is_fast()
+        self._fast_local.enabled = bool(enabled)
+        try:
+            yield
+        finally:
+            self._fast_local.enabled = prev
+
+    def _fast_header_image(self, path):
+        if not path.is_file():
+            raise ValueError('{} 不是可读的图片文件'.format(path.name))
+        resolved = path.resolve()
+        before = path.stat()
+        key = (str(resolved), before.st_size, before.st_mtime_ns, before.st_ctime_ns,
+               before.st_dev, before.st_ino, self.settings.max_image_bytes)
+        with self._cache_lock:
+            cached = self._fast_image_cache.get(key)
+        if cached is not None:
+            return cached
+        with path.open('rb') as stream:
+            kind = legacy_images.sniff_image(stream.read(12))
+        disguised = legacy_images.disguised_image(path)
+        if disguised or kind not in ('jpeg', 'png'):
+            raise ValueError('{} 的真实格式为 {}，只接受 JPG/PNG'.format(path.name, disguised or kind or '未知'))
+        if path.suffix.lower() not in ('.jpg', '.jpeg', '.png'):
+            raise ValueError('{} 扩展名不是 .jpg/.jpeg/.png'.format(path.name))
+        if before.st_size > self.settings.max_image_bytes:
+            raise ValueError('{} 超过图片大小上限 {} 字节'.format(path.name, self.settings.max_image_bytes))
+        size = legacy_images.image_size(path)
+        if not size or min(size) <= 0:
+            raise ValueError('{} 读不出有效图片尺寸'.format(path.name))
+        value = (size[0], size[1], legacy_images.detail_too_tall(path))
+        after = path.stat()
+        if (after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_dev, after.st_ino) == key[1:6]:
+            with self._cache_lock:
+                if len(self._fast_image_cache) >= 4096:
+                    self._fast_image_cache.pop(next(iter(self._fast_image_cache)))
+                self._fast_image_cache[key] = value
+        return value
+
+    def _fast_check_module(self, task, module):
+        try:
+            validate_item_id(task.item_id, self.settings.min_item_id_digits)
+        except ValueError as exc:
+            return Precheck(module, 'invalid', reasons=[str(exc)])
+        if not task.material_dir.is_dir():
+            return Precheck(module, 'invalid', reasons=['素材目录不存在或不是目录：{}'.format(task.material_dir)])
+        if module == 'video':
+            result = Precheck('video', 'no_material', reasons=['无素材，跳过'])
+            path = task.material_dir / '视频.mp4'
+            if not path.exists():
+                return result
+            try:
+                meta = legacy_video.parse_mp4(path)
+                problems = legacy_video.video_problems(meta)
+                if problems:
+                    raise ValueError('；'.join(problems))
+                result.status, result.reasons, result.files = 'ready', [], [path]
+                result.payload = {'metadata': meta}
+            except (OSError, ValueError, struct.error, IndexError) as exc:
+                result.status, result.reasons = 'invalid', ['视频不合格：{}'.format(exc)]
+            return result
+        if module == 'size_chart':
+            result = Precheck('size_chart', 'no_material', reasons=['无素材，跳过'])
+            review = task.material_dir / '尺码表.json'
+            try:
+                images = _choose(task.material_dir, ('尺码表.png', '尺码表.jpg'), False)
+                files = images + ([review] if review.exists() else [])
+                if not files:
+                    return result
+                if not review.is_file():
+                    raise ValueError('只有尺码截图，没有审核结果，请先人工审核')
+                if not images:
+                    raise ValueError('缺少审核时使用的尺码截图，请恢复截图并重新审核')
+                self._fast_header_image(images[0])
+                data = json.loads(review.read_text(encoding='utf-8'))
+                _review_data(data)
+                if not isinstance(data.get('screenshot_sha256'), str) or not data.get('screenshot_sha256'):
+                    raise ValueError('尺码截图在审核后已变化或指纹缺失，请重新审核')
+                result.status, result.reasons, result.files = 'ready', [], files
+                result.payload = {'headers': data['headers'], 'rows': data['rows'],
+                                  'reviewed_at': data['reviewed_at'], 'screenshot_sha256': data['screenshot_sha256']}
+            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+                result.status, result.reasons = 'invalid', ['尺码表不合格：{}'.format(exc)]
+            return result
+        result = Precheck(module, 'no_material', reasons=['无素材，跳过'])
+        root = task.material_dir
+        try:
+            files = (_choose(root, ('长图.jpg', '长图.png', '长图.jpeg', '竖图.jpg'), False)
+                     if module == 'long_image' else _choose(root, _FOLDERS[module], True, module))
+            if not files:
+                if module in ('images_11', 'images_34', 'detail') and any(
+                        (root / name / '.order.json').exists() for name in _FOLDERS[module]):
+                    result.reasons = ['全部图片已在 .order.json 中禁用，跳过']
+                return result
+            accepted, notes, colors = [], [], set()
+            for path in files:
+                width, height, too_tall = self._fast_header_image(path)
+                if module in _RATIOS and abs(width / height - _RATIOS[module]) / _RATIOS[module] > self.settings.ratio_tolerance:
+                    raise ValueError('{} 宽高比不合格（{}×{}，目标 {}，容差 {:.1%}）'.format(
+                        path.name, width, height, {'images_11': '1:1', 'images_34': '3:4', 'long_image': '2:3'}[module],
+                        self.settings.ratio_tolerance))
+                if module == 'detail' and too_tall:
+                    notes.append('{} 高/宽 > 2，跳过超长图并备注'.format(path.name))
+                    continue
+                if module == 'sku_images':
+                    color = path.stem
+                    if color.casefold() in colors:
+                        raise ValueError('SKU 颜色文件名重复：{}'.format(color))
+                    colors.add(color.casefold())
+                accepted.append(path)
+            if module in ('images_11', 'images_34') and not 1 <= len(files) <= 5:
+                raise ValueError('主图必须有 1 至 5 张，当前 {} 张'.format(len(files)))
+            result.files = accepted
+            result.reasons = notes
+            if not accepted:
+                result.reasons.append('全部详情图均为超长图，无可用素材，跳过且不删除原图')
+                return result
+            for i, path in enumerate(accepted, 1):
+                stem_len = len('{}_{}_{:02d}_'.format(task.item_id, _IMAGE_CODES[module], i)) + 8
+                if stem_len > self.settings.max_image_name_length:
+                    raise ValueError('{} 图片空间名主干 {} 字符，超过设置上限 {}；不能截断宝贝ID或指纹'.format(
+                        path.name, stem_len, self.settings.max_image_name_length))
+            result.status = 'ready'
+            if module == 'sku_images':
+                result.payload = {'colors': [path.stem for path in accepted]}
+            return result
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+            result.status, result.reasons, result.files = 'invalid', [str(exc)], []
+            return result
+
+    def _fast_precheck(self, task):
+        return {module: self._fast_check_module(task, module) for module in MODULE_ORDER}
+
+    def _inspect_disk(self, item, item_id, note, revision, fast=False):
         # 草稿同样检查素材，临时合法 ID 只用于离线检查，不写入磁盘或任务库。
-        checks = self.prechecker(Task(item_id or '9' * self.settings.min_item_id_digits, item, note))
+        task = Task(item_id or '9' * self.settings.min_item_id_digits, item, note)
+        checks = self._fast_precheck(task) if fast else self.prechecker(task)
         modules = {}
         for module in MODULE_ORDER:
             check = checks[module]
@@ -603,11 +747,12 @@ class MaterialWorkspace:
                 'untracked_count': sum(len(v['untracked_files']) for v in modules.values()),
                 'revision': revision}
 
-    def inspect_item(self, folder_name, catalog_entries=()):
+    def inspect_item(self, folder_name, catalog_entries=(), *, fast=None):
         item = self._item(folder_name)
         item_id, note = self._binding(item)
         revision = self._revision(item)
-        cache_key = (item.name, revision)
+        use_fast = self._is_fast() if fast is None else bool(fast)
+        cache_key = (item.name, revision, use_fast)
         with self._cache_lock:
             cached = self._item_view_cache.get(cache_key)
             if cached is not None:
@@ -616,9 +761,9 @@ class MaterialWorkspace:
             else:
                 view = None
         if view is None:
-            view = self._inspect_disk(item, item_id, note, revision)
+            view = self._inspect_disk(item, item_id, note, revision, fast=use_fast)
             with self._cache_lock:
-                if len(self._item_view_cache) >= 256:
+                while len(self._item_view_cache) >= 512:
                     self._item_view_cache.popitem(last=False)
                 self._item_view_cache[cache_key] = copy.deepcopy(view)
         match = next((e for e in catalog_entries if e['item_id'] == item_id), None)
@@ -637,27 +782,34 @@ class MaterialWorkspace:
 
     def _revision(self, item):
         records = []
-        for path in sorted(item.rglob('*')):
-            relative = path.relative_to(item)
-            if any(system_file(Path(p)) for p in relative.parts[:-1]):
-                continue
-            if len(relative.parts) > 3:
-                continue
-            if '..' in relative.parts or path.is_symlink():
-                self._path(path)
-            if system_file(path) and path.name not in ('.order.json', SKU_TARGETS_FILE, ORGANIZER_STATE_FILE):
-                continue
-            if path.is_file():
-                if path.stat().st_nlink > 1:
+
+        def walk(cur, depth):
+            try:
+                entries = sorted(cur.iterdir())
+            except FileNotFoundError:
+                return
+            for path in entries:
+                relative = path.relative_to(item)
+                if '..' in relative.parts or path.is_symlink():
                     self._path(path)
-                records.append((relative.as_posix(), file_signature(path),
-                                path.read_bytes().hex() if path.name in ('.order.json', '尺码表.json', SKU_TARGETS_FILE, ORGANIZER_STATE_FILE) else None))
-            elif path.is_dir():
-                if path.is_symlink():
-                    self._path(path, directory=True)
+                if system_file(path) and path.name not in ('.order.json', SKU_TARGETS_FILE, ORGANIZER_STATE_FILE):
+                    continue
+                if path.is_file():
+                    if path.stat().st_nlink > 1:
+                        self._path(path)
+                    records.append((relative.as_posix(), file_signature(path),
+                                    path.read_bytes().hex() if path.name in ('.order.json', '尺码表.json', SKU_TARGETS_FILE, ORGANIZER_STATE_FILE) else None))
+                elif path.is_dir():
+                    if path.is_symlink():
+                        self._path(path, directory=True)
+                    elif depth < 3:
+                        walk(path, depth + 1)
+
+        walk(item, 1)
         return hashlib.sha256(json.dumps([item.name, records], ensure_ascii=False).encode('utf-8')).hexdigest()
 
-    def list_items(self, catalog_entries=()):
+    def list_items(self, catalog_entries=(), *, fast=None):
+        use_fast = self._is_fast() if fast is None else bool(fast)
         if self.single_item_mode:
             folders = [self.root] if not system_file(self.root) else []
         else:
@@ -671,7 +823,7 @@ class MaterialWorkspace:
 
         def inspect_one(folder):
             try:
-                return self.inspect_item(folder.name, catalog_entries)
+                return self.inspect_item(folder.name, catalog_entries, fast=use_fast)
             except (OSError, ValueError) as exc:
                 return {'folder_name': folder.name, 'bound': False, 'item_id': '', 'note': '',
                         'error': str(exc), 'modules': {m: {'status': 'invalid', 'reasons': [str(exc)]} for m in MODULE_ORDER},

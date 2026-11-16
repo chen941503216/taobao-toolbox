@@ -628,7 +628,8 @@ class ToolboxService:
                 if (self._organizer_write_guard() is None
                         and not self._organizer.has_active_uploads()
                         and not self._organizer.has_rollback_conflicts()):
-                    workspace.batch_auto_organize()
+                    with workspace.fast_mode(True):
+                        workspace.batch_auto_organize()
                 self._save_settings({"material_root": str(workspace.root)})
                 self._precheck = None
             self._organizer_jobs += 1

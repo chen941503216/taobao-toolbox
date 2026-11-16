@@ -588,7 +588,38 @@ function renderSKU(row, parent) {
   }
   skuInput.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); run(addSkuNames); } });
   const addBar = el('div', undefined, 'sku-add-bar');
-  append(addBar, skuInput, button('添加 SKU 名称', addSkuNames, 'primary'));
+  append(addBar, skuInput, button('添加 SKU 名称', addSkuNames, 'primary'), button('从后台读 SKU', async () => {
+    if (!row.bound || !row.item_id) throw new Error('请先在上方绑定本款宝贝 ID，再从后台读取 SKU');
+    message(`正在从后台只读读取【${row.item_id}】的 SKU 名称，请稍候（不会改动线上商品）…`);
+    const folder = row.folder_name;
+    const res = await globalWrite('sync_live_skus', {folder_name: folder});
+    const latestRow = getRow(folder);
+    if (latestRow) {
+      current = latestRow;
+      const nextColor = nextMissingSkuColor(latestRow);
+      if (nextColor) {
+        view(latestRow).activeSkuColor = nextColor;
+        renderItem(true);
+      }
+    }
+    if (res.warnings && res.warnings.length) message(res.warnings.join('；'), true);
+    else if (res.stopped_error) message(res.stopped_error, true);
+    else {
+      const colorsRead = (res.synced && res.synced[0] && res.synced[0].colors) || [];
+      const active = view(current || row).activeSkuColor;
+      if (active) message(`已从后台同步 ${colorsRead.length} 个 SKU（${colorsRead.join('、')}），请点击上方图片配入【${active}】`);
+      else message(`已从后台同步 ${colorsRead.length} 个 SKU 名称（${colorsRead.join('、')}）。`);
+    }
+  }));
+  if (value.has_custom_targets && Array.isArray(value.catalog_colors) && value.catalog_colors.length) {
+    addBar.appendChild(button('恢复索引/后台颜色', () => enqueueWrite({
+      target, action: 'sku_targets', buildBody: () => ({colors: [], reset_to_catalog: true}),
+      onSuccess: result => {
+        v.activeSkuColor = nextMissingSkuColor(result);
+        return v.activeSkuColor ? `已恢复后台/索引颜色清单，请点击上方图片配入【${v.activeSkuColor}】` : '已恢复后台/索引颜色清单。';
+      },
+    })));
+  }
   if (v.activeSkuColor) {
     append(addBar, el('span', `正在为【${v.activeSkuColor}】选图：点击上方 1:1 / 3:4 图片或拖入色槽`, 'badge picking-badge'),
       button('结束选图', () => { v.activeSkuColor = null; renderItem(true); }));
@@ -652,7 +683,7 @@ function renderSKU(row, parent) {
     append(meta,el('strong',info.color_name || info.name),el('p',colors.length ? '未匹配目标色' : `${info.width || '?'}×${info.height || '?'} · 本地 SKU`,colors.length ? 'warning' : 'hint'));
     append(slot,thumb,meta); slots.appendChild(slot);
   });
-  if (!colors.length && !value.files.length) append(box,el('p','先在上方输入本款 SKU 名称（如：金色、银色），或导入商品索引，再从上方主图点选配图。','hint'));
+  if (!colors.length && !value.files.length) append(box,el('p','可点「从后台读 SKU」、导入欢乐逛/千牛商品表，或在上方手动输入本款 SKU 名称，再从上方主图点选配图。','hint'));
   else if (colors.length && unmatched.length) append(box,el('p',`未匹配目标 SKU 名称：${unmatched.map(info => info.name).join('、')}`,'warning'));
   else if (!colors.length && unmatched.length) append(box,el('p','尚未录入目标 SKU 名称，以上为本地已有 SKU 图；可在下方校正颜色名。','hint'));
   const mappings = [], mapSources = [...value.files,...(row.loose_files || []).filter(info => ['JPEG','PNG'].includes(info.format))];
@@ -731,6 +762,16 @@ $('batch-organize').addEventListener('click',() => run(async () => {
 $('batch-bind').addEventListener('click',() => run(async () => {
   const r = await globalWrite('batch_bind');
   message(`批量匹配绑定完成：新绑定 ${r.bound_count} 款，跳过未唯一匹配 ${r.skipped_count} 款` + (r.bound && r.bound.length ? '\n' + r.bound.map(b => `${b.from} → ${b.to}`).join('\n') : ''));
+}));
+$('sync-live-skus').addEventListener('click',() => run(async () => {
+  message('正在从后台只读同步已绑商品的 SKU 名称（按安全节奏逐款读取，不会修改线上商品）…');
+  const r = await globalWrite('sync_live_skus');
+  if (r.already_complete) { message(`全部 ${r.total_bound} 个已绑款均已有 SKU 颜色（已跳过）。`); return; }
+  const detail = (r.synced || []).map(x => `${x.item_id}（${(x.colors || []).length}色）`).join('、');
+  const parts = [`后台只读同步完成：本次获取 ${r.synced_count} 款，跳过已有颜色 ${r.skipped_count} 款` + (detail ? `：${detail}` : '')];
+  if (r.warnings && r.warnings.length) parts.push('提示：' + r.warnings.join('；'));
+  if (r.stopped_error) parts.push('中途停止：' + r.stopped_error + '（此前已获取的颜色已保留）');
+  message(parts.join('\n'), !!(r.stopped_error || (r.warnings && r.warnings.length)));
 }));
 $('catalog-sync').addEventListener('click',() => run(async () => { const r = await globalWrite('catalog_sync'); message(`本店索引已同步 ${r.imported} 个宝贝。\n${(r.warnings || []).join('\n')}`); }));
 $('sync-tasks').addEventListener('click',() => run(async () => { const r = await globalWrite('sync_tasks'); message(`已同步 ${r.imported} 个任务，请回桌面刷新并重新预检。\n${(r.errors || []).join('\n')}`); }));

@@ -66,6 +66,17 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
     assert.equal(body.scope,'scope-a'); assert.equal(options.headers['X-Organizer-Token'],'csrf');
     if (url === '/api/batch_auto_organize') return response({organized_count:1,total_count:2,organized_folders:['款B']});
     if (url === '/api/batch_bind') return response({bound_count:1,skipped_count:0,bound:[{from:'草稿',to:'1234_草稿',item_id:'1234'}]});
+    if (url === '/api/sync_live_skus') {
+      if (body.folder_name) {
+        const liveRow = currentBackend(body);
+        liveRow.catalog_match.colors = ['香槟金','星空灰'];
+        liveRow.modules.sku_images.colors = ['香槟金','星空灰'];
+        liveRow.modules.sku_images.catalog_colors = ['香槟金','星空灰'];
+        liveRow.modules.sku_images.has_custom_targets = false;
+        return response({mode:'single',shop_name:'测试店',synced_count:1,skipped_count:0,total_bound:1,synced:[{folder_name:liveRow.folder_name,item_id:liveRow.item_id,title:'live',colors:['香槟金','星空灰']}],warnings:[],stopped_error:'',already_complete:false});
+      }
+      return response({mode:'batch',shop_name:'测试店',synced_count:1,skipped_count:1,total_bound:2,synced:[{folder_name:'款B',item_id:'款B',title:'live',colors:['香槟金','星空灰']}],warnings:[],stopped_error:'',already_complete:false});
+    }
     const row = currentBackend(body);
     if (url === '/api/upload_abort') { sessions.delete(body.batch_id); return response({aborted:true}); }
     assert.equal(typeof body.expected_revision,'string'); assert.ok(body.op_id);
@@ -88,7 +99,8 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
       m.status = 'ready';
     } else if (url === '/api/sku_targets') {
       const m = row.modules.sku_images;
-      m.colors = [...body.colors]; m.has_custom_targets = true;
+      if (body.reset_to_catalog) { m.has_custom_targets = false; m.colors = [...((row.catalog_match || {}).colors || [])]; }
+      else { m.catalog_colors = m.catalog_colors || [...((row.catalog_match || {}).colors || [])]; m.colors = [...body.colors]; m.has_custom_targets = true; }
     } else if (url === '/api/place') {
       body.assignments.forEach(a => {
         const name = a.relpath.split('/').pop(), m = row.modules[a.target_module];
@@ -259,6 +271,11 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.equal(quickChartReq.body.crop_box,undefined);
   await ids['batch-organize'].click(); await tick(); assert.ok(requests.some(r => r.url === '/api/batch_auto_organize'));
   await ids['batch-bind'].click(); await tick(); assert.ok(requests.some(r => r.url === '/api/batch_bind'));
+  await ids['sync-live-skus'].click(); await tick(); await tick(); assert.ok(requests.some(r => r.url === '/api/sync_live_skus')); assert.match(ids.message.textContent,/后台只读同步完成/);
+  await btn(moduleBox('sku_images'),'恢复索引/后台颜色').click(); await idle(); assert.equal(requests.filter(r => r.url === '/api/sku_targets').at(-1).body.reset_to_catalog,true);
+  await ids.items.children[1].click(); await btn(moduleBox('sku_images'),'从后台读 SKU').click(); await tick(); await tick();
+  assert.equal(requests.filter(r => r.url === '/api/sync_live_skus').at(-1).body.folder_name,'款B');
+  assert.ok(find(moduleBox('sku_images'),n => n.dataset.color === '香槟金').classList.contains('picking'));
   // Unsafe text is always text; static contracts are checked independently of event fixture.
   for (const sink of ['innerHTML','outerHTML','insertAdjacentHTML','document.write','eval(']) assert.ok(!source.includes(sink),sink);
   assert.ok(!/renderReview|review_save|api\('recognize'/.test(source)); assert.ok(!/https:\/\/|\son\w+\s*=/i.test(html));

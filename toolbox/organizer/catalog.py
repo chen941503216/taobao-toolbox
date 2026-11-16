@@ -15,12 +15,22 @@ from toolbox.report.baseline import _baseline_data
 
 
 HEADERS = {
-    'item_id': ('宝贝id', '商品id', 'num_iid', 'item_id'),
+    'item_id': ('宝贝id', '商品id', 'num_iid', 'item_id', '淘宝商品id', '宝贝数字id'),
     'title': ('宝贝标题', '商品标题', '标题', '宝贝名称', '商品名称', 'title'),
-    'outer_id': ('商家编码', '外部编码', '货号', '款号', 'outer_id'),
-    'colors': ('颜色', '颜色分类', '销售属性', 'sku颜色', 'colors'),
+    'outer_id': ('商家编码', '商品编码', '外部编码', '货号', '款号', 'outer_id'),
+    'colors': ('颜色', '颜色分类', '主要颜色', 'sku颜色', 'colors', '销售属性', '销售属性名称', '销售属性值',
+               'sku属性', 'sku规格', '规格名称', '规格', '宝贝规格'),
     'main_image_url': ('主图', '首图', '主图链接', 'pic_url'),
 }
+
+_COLOR_PROP_KEYS = frozenset({
+    '主要颜色', '颜色分类', '颜色', '色号', '花色', '配色', '款式颜色', '颜色规格', '款式', '款式分类', '套装', '规格', '属性',
+})
+_NON_COLOR_PROP_KEYS = frozenset({
+    '尺码', '尺寸', '大小', '身高', '参考身高', '适合身高', '号型', '鞋码', '码数', '规格尺码', '净含量',
+    '容量', '重量', '度数', '套餐', '版本', '适用年龄', '腰围', '裤长',
+})
+_SIZE_PIDS = frozenset({'20509', '20518', '20549', '122216343'})
 
 
 def public_image_url(value):
@@ -40,14 +50,52 @@ def public_image_url(value):
 
 
 def split_colors(value):
-    values = value if isinstance(value, list) else re.split(r'[;；,、|\n\r]+', str(value or ''))
     result = []
-    for part in values:
-        if not isinstance(part, str):
-            continue
+    if isinstance(value, list):
+        for part in value:
+            if not isinstance(part, str):
+                continue
+            name = part.strip()
+            match = re.match(r'^(\d+):(\d+):(.*)$', name)
+            if match:
+                name = match.group(3).strip()
+            if name and name not in result:
+                result.append(name)
+        return result
+    text = str(value or '')
+    if not text.strip():
+        return []
+    if re.search(r'[:：]', text):
+        segments = [seg.strip() for seg in re.split(r'[;；|\n\r]+', text) if seg.strip()]
+        numeric_pids = set()
+        for seg in segments:
+            match = re.match(r'^(\d+):(\d+):(.*)$', seg)
+            if match:
+                numeric_pids.add(match.group(1))
+        has_color_pid = '1627207' in numeric_pids
+        for seg in segments:
+            match = re.match(r'^(\d+):(\d+):(.*)$', seg)
+            if match:
+                pid, val = match.group(1), match.group(3).strip()
+                if has_color_pid and pid != '1627207':
+                    continue
+                if not has_color_pid and pid in _SIZE_PIDS:
+                    continue
+                name = val
+            else:
+                prop_match = re.match(r'^([^:：]{1,12})[:：](.+)$', seg)
+                if prop_match:
+                    key, val = prop_match.group(1).strip(), prop_match.group(2).strip()
+                    if key in _NON_COLOR_PROP_KEYS:
+                        continue
+                    name = val if key in _COLOR_PROP_KEYS else seg
+                else:
+                    name = seg
+            if name and name not in result:
+                result.append(name)
+        return result
+    for part in re.split(r'[;；,、|\n\r]+', text):
         name = part.strip()
-        if re.match(r'^\d+:\d+:', name):
-            name = name.rsplit(':', 1)[-1].strip()
         if name and name not in result:
             result.append(name)
     return result
@@ -57,21 +105,34 @@ def _entries_from_rows(rows, min_item_id_digits):
     validate_min_item_id_digits(min_item_id_digits)
     rows = iter(rows)
     header = next(rows, ())
-    positions = {}
+    seen_headers = set()
+    field_columns = {}
     for i, value in enumerate(header):
         key = str(value or '').strip().casefold()
         for field, names in HEADERS.items():
             if key in names:
-                if field in positions:
+                if (field, key) in seen_headers or (field == 'item_id' and field in field_columns):
                     raise ValueError('商品表存在重复的 {} 列'.format(field))
-                positions[field] = i
-    if 'item_id' not in positions:
+                seen_headers.add((field, key))
+                field_columns.setdefault(field, []).append((names.index(key), i))
+    if 'item_id' not in field_columns:
         raise ValueError('商品表缺少宝贝ID / 商品ID 列')
-    entries, warnings = [], []
+    positions = {field: [idx for _, idx in sorted(cols)] for field, cols in field_columns.items()}
+    by_id, warnings = {}, []
+    now = datetime.now(timezone.utc).isoformat()
     for number, row in enumerate(rows, 2):
         if not any(v is not None and str(v).strip() for v in row):
             continue
-        data = {field: row[i] if i < len(row) else None for field, i in positions.items()}
+        data = {}
+        for field, indices in positions.items():
+            chosen = None
+            for idx in indices:
+                if idx < len(row):
+                    candidate = row[idx]
+                    if candidate is not None and str(candidate).strip():
+                        chosen = candidate
+                        break
+            data[field] = chosen
         item_id = data.get('item_id')
         try:
             if isinstance(item_id, (int, float)) and not isinstance(item_id, bool):
@@ -82,12 +143,24 @@ def _entries_from_rows(rows, min_item_id_digits):
         except ValueError as exc:
             warnings.append('第 {} 行：{}'.format(number, exc))
             continue
-        entries.append({'item_id': item_id, 'title': str(data.get('title') or ''),
-                        'outer_id': str(data.get('outer_id') or ''),
-                        'colors': split_colors(data.get('colors')),
-                        'main_image_url': public_image_url(data.get('main_image_url')),
-                        'updated_at': datetime.now(timezone.utc).isoformat()})
-    return {'entries': merge_entries([], entries), 'warnings': warnings}
+        entry = by_id.get(item_id)
+        if entry is None:
+            entry = {'item_id': item_id, 'title': '', 'outer_id': '',
+                     'colors': [], 'main_image_url': '', 'updated_at': now}
+            by_id[item_id] = entry
+        title = str(data.get('title') or '')
+        if not entry['title'] and title.strip():
+            entry['title'] = title
+        outer_id = str(data.get('outer_id') or '')
+        if not entry['outer_id'] and outer_id.strip():
+            entry['outer_id'] = outer_id
+        image_url = public_image_url(data.get('main_image_url'))
+        if not entry['main_image_url'] and image_url:
+            entry['main_image_url'] = image_url
+        for color in split_colors(data.get('colors')):
+            if color not in entry['colors']:
+                entry['colors'].append(color)
+    return {'entries': merge_entries([], list(by_id.values())), 'warnings': warnings}
 
 
 def import_catalog_table(path, *, min_item_id_digits=DEFAULT_MIN_ITEM_ID_DIGITS):

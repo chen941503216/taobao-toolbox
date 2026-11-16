@@ -370,7 +370,164 @@ class ToolboxService:
         return result
 
     def _organizer_http_request(self, action, data, readonly):
-        return self.submit("organizer_request", action=action, data=data, readonly=readonly).result(timeout=300)
+        timeout = 3600 if action == "sync_live_skus" else 300
+        return self.submit("organizer_request", action=action, data=data, readonly=readonly).result(timeout=timeout)
+
+    async def _sync_live_skus(self, data):
+        from datetime import datetime, timezone
+        from toolbox.organizer.catalog import load_catalog, update_catalog
+
+        organizer = self._organizer
+        target_space = self.data_path
+        folder_name = data.get("folder_name")
+
+        def prepare():
+            with organizer._lock:
+                entries = load_catalog(target_space)
+                if folder_name is not None:
+                    row = organizer.workspace.inspect_item(folder_name, entries)
+                    if not row.get("bound") or not row.get("item_id"):
+                        raise ValueError("请先为该款绑定宝贝 ID，再从后台读取 SKU")
+                    return "single", [(row["folder_name"], row["item_id"])], 1, 0
+                force = data.get("force") is True
+                rows = organizer.workspace.list_items(entries)
+                bound = [r for r in rows if not r.get("error") and r.get("bound") and r.get("item_id")]
+                if not bound:
+                    raise ValueError("当前目录还没有已绑宝贝 ID 的商品，请先绑定 ID 后再同步后台 SKU")
+                items = [
+                    (r["folder_name"], r["item_id"])
+                    for r in bound
+                    if force or not r.get("modules", {}).get("sku_images", {}).get("colors")
+                ]
+                return "batch", items, len(bound), len(bound) - len(items)
+
+        mode, todo, total_bound, skipped_count = await asyncio.to_thread(prepare)
+        if not todo:
+            return {
+                "mode": mode,
+                "shop_name": self._confirmed_shop,
+                "synced_count": 0,
+                "skipped_count": skipped_count,
+                "total_bound": total_bound,
+                "synced": [],
+                "warnings": [],
+                "stopped_error": "",
+                "already_complete": True,
+            }
+
+        self._engine.reset_controls()
+        driver = self._engine.driver
+        profile = self._profiles.get(self.active_shop_id)
+        bound_shop = profile["bound_shop_name"]
+        verified_shop = self._confirmed_shop or bound_shop or ""
+        self._session.settings = replace(self._session.settings, expected_shop_name=verified_shop or None)
+        self._session.recheck_login()
+
+        synced, warnings, stopped_error, catalog_changed = [], [], "", False
+        try:
+            for index, (item_folder, item_id) in enumerate(todo):
+                if self._closing.is_set() or self._engine._stopped.is_set():
+                    stopped_error = "已收到停止指令，中止后续后台读取"
+                    break
+                if index > 0:
+                    wait_seconds = self._engine.random_uniform(2.5, 4.5)
+                    self._browser_status("等待 {:.1f} 秒后继续只读读取下一款（{}/{}）".format(
+                        wait_seconds, index + 1, len(todo)))
+                    await self._engine.sleep(wait_seconds)
+                    if self._closing.is_set() or self._engine._stopped.is_set():
+                        stopped_error = "已收到停止指令，中止后续后台读取"
+                        break
+                self._browser_status("正在只读读取后台 SKU（{}/{}）：{}".format(index + 1, len(todo), item_id))
+                title, colors, shop, no_sku_entry_note, failure = "", [], "", "", None
+                try:
+                    await driver.open(item_id)
+                    await driver.check_page(readonly=True)
+                    shop = str(getattr(driver, "shop_name", "") or "").strip()
+                    if not shop:
+                        raise DriverError("account_mismatch", "未读取到店铺名，请确认千牛后台已登录后重试")
+                    if bound_shop and bound_shop != shop:
+                        raise DriverError("account_mismatch", "当前空间绑定店铺：{}；实际登录店铺：{}".format(
+                            bound_shop, shop))
+                    try:
+                        self._profiles.check_binding(self.active_shop_id, shop)
+                    except ValueError as exc:
+                        raise DriverError("account_mismatch", str(exc)) from None
+                    if verified_shop and verified_shop != shop:
+                        raise DriverError("account_mismatch", "读取期间登录店铺发生变化，立即停止")
+                    verified_shop = shop
+                    self._session.settings = replace(self._session.settings, expected_shop_name=shop)
+                    if hasattr(driver, "read_title"):
+                        title = str(await driver.read_title() or "").strip()
+                    try:
+                        snapshot = await driver.read_current("sku_images")
+                        raw_colors = snapshot.get("colors", []) if isinstance(snapshot, dict) else []
+                        seen_colors = set()
+                        for raw_color in raw_colors:
+                            if isinstance(raw_color, str):
+                                name = raw_color.strip()
+                                if name and name not in seen_colors:
+                                    seen_colors.add(name)
+                                    colors.append(name)
+                    except DriverError as exc:
+                        if getattr(exc, "kind", "") != "no_entry":
+                            raise
+                        no_sku_entry_note = "{}：{}".format(item_id, sanitize(str(exc)))
+                    await driver.check_page(readonly=True)
+                except Exception as exc:
+                    failure = exc
+                finally:
+                    try:
+                        await driver.close()
+                    except Exception as exc:
+                        if failure is None:
+                            failure = exc
+                        else:
+                            failure = DriverError(
+                                getattr(failure, "kind", "close_failed"),
+                                "{}；关闭标签页也失败：{}".format(failure, exc),
+                                getattr(failure, "screenshot_path", ""),
+                            )
+                if failure is not None:
+                    err_msg = "{}：{}".format(item_id, sanitize(str(failure)))
+                    if not synced and not warnings:
+                        raise ValueError(err_msg)
+                    stopped_error = err_msg
+                    break
+                if colors or title:
+                    def persist():
+                        with organizer._lock:
+                            update_catalog(target_space, [{
+                                "item_id": item_id,
+                                "title": title,
+                                "colors": colors,
+                                "updated_at": datetime.now(timezone.utc).isoformat(),
+                            }])
+                            if colors:
+                                organizer.workspace.clear_sku_targets_override(item_folder)
+                    await asyncio.to_thread(persist)
+                    catalog_changed = True
+                if no_sku_entry_note:
+                    warnings.append(no_sku_entry_note)
+                else:
+                    if not colors:
+                        warnings.append("{}：编辑页未返回任何 SKU 颜色".format(item_id))
+                    synced.append({"folder_name": item_folder, "item_id": item_id, "title": title, "colors": colors})
+        finally:
+            if catalog_changed:
+                self._organizer_mutated()
+
+        self._browser_status("后台只读 SKU 同步结束：成功 {} 款，跳过 {} 款".format(len(synced), skipped_count))
+        return {
+            "mode": mode,
+            "shop_name": verified_shop,
+            "synced_count": len(synced),
+            "skipped_count": skipped_count,
+            "total_bound": total_bound,
+            "synced": synced,
+            "warnings": warnings,
+            "stopped_error": stopped_error,
+            "already_complete": False,
+        }
 
     def _task(self, item_id):
         task = self._store.get_task(item_id)
@@ -500,6 +657,27 @@ class ToolboxService:
                             return organizer.perform(action, data, args.get("readonly", False))
                     except LockOccupied as exc:
                         raise OrganizerConflict(str(exc)) from None
+                if action == "sync_live_skus":
+                    if args.get("readonly", False):
+                        raise ValueError("写操作必须使用 POST")
+                    if "op_id" in data and (not isinstance(data["op_id"], str) or not data["op_id"].strip()):
+                        raise ValueError("op_id 必须是非空字符串")
+                    try:
+                        self._idle()
+                    except RuntimeError as exc:
+                        raise OrganizerConflict(str(exc)) from None
+                    if organizer.has_active_uploads() or organizer.has_rollback_conflicts():
+                        raise OrganizerConflict("存在分批导入或回滚冲突，请等待完成或确认解除")
+                    if self.driver_mode != "real":
+                        raise ValueError("当前为模拟空间，请先在桌面工具箱切换到「真实模式」并选择对应店铺空间后再读取后台 SKU")
+                    self._organizer_jobs += 1
+                    try:
+                        with SingleInstanceLock(self._engine.lock_path):
+                            return await self._sync_live_skus(data)
+                    except LockOccupied as exc:
+                        raise OrganizerConflict(str(exc)) from None
+                    finally:
+                        self._organizer_jobs -= 1
                 if action == "sync_tasks":
                     try:
                         self._idle()

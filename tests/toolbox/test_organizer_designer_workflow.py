@@ -1,14 +1,23 @@
 """美工交付包按尺寸特征归位、人工给名 SKU 点选匹配与就近尺码提取回归测试。"""
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from openpyxl import Workbook
 from PIL import Image
 
+from toolbox.engine.driver import DriverError
+from toolbox.gui.service import ToolboxService
 from toolbox.materials.precheck import precheck_module, precheck_task
 from toolbox.models import Task
+from toolbox.organizer.catalog import import_catalog_table, load_catalog, save_catalog, update_catalog
 from toolbox.organizer.workspace import MaterialWorkspace
+from .pack_d_http import memory_http  # noqa: F401
+from .test_pack_d_organizer_server import request
+from .test_phase6a_service import RealStub, Session, cmd, real
 
 
 ITEM_ID = "1098765432100"
@@ -238,3 +247,199 @@ def test_size_chart_scan_prefers_detail_only_and_batch_bind_unique_codes(tmp_pat
     assert bound["bound"] == [{"from": "270176 枫糖裤", "to": "1000000000001_270176 枫糖裤", "item_id": "1000000000001"}]
     assert (root / "2702 模糊款").is_dir()
     assert (root / "999888 重复款").is_dir()
+
+
+def test_hlg_qianniu_multirow_sku_export_aggregates_colors_and_strips_specs(tmp_path):
+    table = tmp_path / "hlg_sku_export.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["宝贝ID", "商品标题", "商品编码", "销售属性", "SKU规格"])
+    sheet.append(["1000000000101", "枫糖裤", "270176", "主要颜色:雅致黑;尺码:S", "雅致黑;S"])
+    sheet.append(["1000000000101", "", "", "主要颜色:雅致黑;尺码:M", "雅致黑;M"])
+    sheet.append(["1000000000101", "", "", "主要颜色:奶昔白;尺码:S", "奶昔白;S"])
+    sheet.append(["1000000000102", "两件套", "270188", "", "款式:杏色两件套;参考身高:160"])
+    sheet.append(["1000000000102", "", "", "1627207:28341:燕麦灰;20509:28314:L", ""])
+    book.save(table)
+
+    imported = import_catalog_table(table)
+    assert imported["warnings"] == []
+    by_id = {e["item_id"]: e for e in imported["entries"]}
+    assert set(by_id) == {"1000000000101", "1000000000102"}
+    assert by_id["1000000000101"]["outer_id"] == "270176"
+    assert by_id["1000000000101"]["title"] == "枫糖裤"
+    assert by_id["1000000000101"]["colors"] == ["雅致黑", "奶昔白"]
+    assert by_id["1000000000102"]["outer_id"] == "270188"
+    assert by_id["1000000000102"]["colors"] == ["杏色两件套", "燕麦灰"]
+
+    space = tmp_path / "space"
+    space.mkdir()
+    update_catalog(space, imported["entries"])
+
+    # 重复宝贝ID列仍然拒绝
+    dup = tmp_path / "dup.xlsx"
+    dup_book = Workbook()
+    dup_sheet = dup_book.active
+    dup_sheet.append(["宝贝ID", "商品ID", "颜色"])
+    dup_sheet.append(["1000000000101", "1000000000101", "黑色"])
+    dup_book.save(dup)
+    with pytest.raises(ValueError, match="重复的 item_id 列"):
+        import_catalog_table(dup)
+
+    # 清除 .sku_targets.json 覆盖并恢复索引颜色时，原文件进 .originals/，SKU图/*.jpg 保留不动
+    mat_root = tmp_path / "materials"
+    item_dir = mat_root / "1000000000101_枫糖裤"
+    sku_img = _pic(item_dir / "SKU图/雅致黑.jpg", (100, 100))
+    sku_bytes = sku_img.read_bytes()
+    ws = MaterialWorkspace(mat_root)
+    ws.save_sku_targets(item_dir.name, ["手填色"])
+    assert (item_dir / ".sku_targets.json").is_file()
+    reset = ws.inspect_item(
+        ws.save_sku_targets(item_dir.name, [], reset_to_catalog=True)["folder_name"],
+        load_catalog(space),
+    )
+    assert not (item_dir / ".sku_targets.json").exists()
+    assert any(".sku_targets.json" in p.name for p in (item_dir / ".originals").iterdir())
+    assert sku_img.read_bytes() == sku_bytes
+    assert reset["modules"]["sku_images"]["has_custom_targets"] is False
+    assert reset["modules"]["sku_images"]["colors"] == ["雅致黑", "奶昔白"]
+
+
+def test_live_sku_sync_readonly_gates_pacing_and_checkpoint_recovery(tmp_path, memory_http):
+    root = tmp_path / "materials"
+    unbound = root / "270000_未绑草稿"
+    item1 = root / "1000000000201_单品甲"
+    unbound.mkdir(parents=True)
+    _pic(item1 / "主图1x1/1.jpg", (120, 120))
+    existing_sku = _pic(item1 / "SKU图/金色.jpg", (120, 120), color=(210, 180, 40))
+    existing_bytes = existing_sku.read_bytes()
+
+    ws = MaterialWorkspace(root)
+    ws.save_sku_targets(item1.name, ["手填旧色"])
+
+    specs = {
+        "1000000000201": {"title": "后台标题甲", "colors": ["金色", "银色"]},
+        "1000000000202": {"title": "后台标题乙", "colors": ["米白", "奶杏"]},
+        "1000000000203": {"title": "后台标题丙", "error": DriverError("no_entry", "该类目无颜色行")},
+        "1000000000204": {"title": "后台标题丁", "error": DriverError("captcha", "触发滑块")},
+    }
+    drivers = []
+    waits = []
+
+    class SkuRealStub(RealStub):
+        async def open(self, item_id):
+            await super().open(item_id)
+
+        async def read_title(self):
+            self._require_page()
+            return specs[self.item_id]["title"]
+
+        async def read_current(self, module):
+            self._require_page()
+            self.calls.append({"action": "read_current", "item_id": self.item_id, "module": module})
+            info = specs[self.item_id]
+            if module == "sku_images" and "error" in info:
+                raise info["error"]
+            return {"entry": True, "colors": list(info["colors"]), "images": []}
+
+    def make_driver(session, output_dir=None, status_callback=None):
+        drv = SkuRealStub(session, output_dir=output_dir, status_callback=status_callback)
+        drivers.append(drv)
+        return drv
+
+    async def fake_sleep(seconds):
+        waits.append(seconds)
+        await asyncio.sleep(0)
+
+    registry = tmp_path / "registration.json"
+    registry.write_text('{"images_11":{"verified":true,"verified_at":"t","evidence":"stub"}}', encoding="utf-8")
+    service = ToolboxService(
+        tmp_path / "data",
+        session_factory=Session,
+        real_driver_factory=make_driver,
+        registry_path=registry,
+        engine_options={"lock_path": tmp_path / "machine.lock", "sleep": fake_sleep, "random_uniform": lambda a, b: a},
+        browser_opener=Mock(),
+    )
+    service.ready.result(timeout=10)
+    try:
+        cmd(service, "open_organizer", root=str(root))
+        server = service._organizer
+
+        # 1) 模拟模式拒绝读取后台 SKU；GET 只读路径也拒绝
+        status, _, body = request(server, "GET", "/api/sync_live_skus?folder_name=" + item1.name)
+        assert status == 400
+        status, _, body = request(server, "POST", "/api/sync_live_skus", {"scope": server.scope, "folder_name": item1.name})
+        assert status == 400 and "真实模式" in json.loads(body)["error"]
+
+        # 2) 切换真实模式：店铺名不符立即拒止并关页，不写入 catalog_cache.json
+        real(service)
+        service._profiles.bind("default", "另一店")
+        driver = drivers[-1]
+        assert driver.calls == []
+        status, _, body = request(server, "POST", "/api/sync_live_skus", {"scope": server.scope, "folder_name": item1.name})
+        assert status == 400 and "另一店" in json.loads(body)["error"]
+        assert driver.working is None and driver.count("close") == 1
+        assert load_catalog(service.data_path) == []
+
+        # 3) 切到新真实店铺空间：先验证未绑草稿拒绝、已有 outer_id 在刷新后保留、单款同步生效
+        cmd(service, "shop_create", display_name="甲店空间", shop_id="shop-a")
+        cmd(service, "shop_switch", shop_id="shop-a")
+        driver = drivers[-1]
+        save_catalog(service.data_path, [{"item_id": "1000000000201", "outer_id": "K201", "title": "旧标题"}])
+
+        status, _, body = request(server, "POST", "/api/sync_live_skus", {"scope": server.scope, "folder_name": unbound.name})
+        assert status == 400 and "绑定宝贝 ID" in json.loads(body)["error"]
+
+        status, _, body = request(server, "POST", "/api/sync_live_skus", {"scope": server.scope, "folder_name": item1.name})
+        assert status == 200, body.decode("utf-8")
+        res = json.loads(body)
+        assert res["mode"] == "single" and res["synced_count"] == 1 and res["shop_name"] == "甲店"
+        assert res["synced"][0]["colors"] == ["金色", "银色"]
+        assert driver.readonly_checks == [True, True]
+        assert driver.count("submit") == 0 and driver.count("add") == 0 and driver.count("delete") == 0
+        assert driver.working is None
+
+        cached = {e["item_id"]: e for e in load_catalog(service.data_path)}
+        assert cached["1000000000201"]["outer_id"] == "K201"
+        assert cached["1000000000201"]["title"] == "后台标题甲"
+        assert cached["1000000000201"]["colors"] == ["金色", "银色"]
+        assert not (item1 / ".sku_targets.json").exists()
+        assert any(".sku_targets.json" in p.name for p in (item1 / ".originals").iterdir())
+        assert existing_sku.read_bytes() == existing_bytes
+
+        # 4) 整批增量同步：跳过已有颜色的 item1；item2 成功；item3 no_entry 记警告继续；item4 滑块停下但保留前面成果
+        (root / "1000000000202_正常款乙").mkdir()
+        (root / "1000000000203_无颜色款丙").mkdir()
+        (root / "1000000000204_滑块款丁").mkdir()
+        waits.clear()
+
+        status, _, body = request(server, "POST", "/api/sync_live_skus", {"scope": server.scope})
+        assert status == 200, body.decode("utf-8")
+        batch = json.loads(body)
+        assert batch["mode"] == "batch"
+        assert batch["skipped_count"] == 1
+        assert batch["synced_count"] == 1
+        assert batch["synced"][0]["item_id"] == "1000000000202"
+        assert batch["synced"][0]["colors"] == ["米白", "奶杏"]
+        assert len(batch["warnings"]) == 1 and "1000000000203" in batch["warnings"][0]
+        assert "1000000000204" in batch["stopped_error"] and "触发滑块" in batch["stopped_error"]
+        assert waits == [2.5, 2.5]
+        assert driver.count("submit") == 0 and driver.working is None
+
+        cached = {e["item_id"]: e for e in load_catalog(service.data_path)}
+        assert cached["1000000000202"]["colors"] == ["米白", "奶杏"]
+        assert cached["1000000000203"]["title"] == "后台标题丙"
+        assert "1000000000204" not in cached
+
+        # 5) 全部已绑款都已有颜色时，不打开浏览器直接返回 already_complete
+        done_root = tmp_path / "done_materials"
+        (done_root / "1000000000201_单品甲").mkdir(parents=True)
+        cmd(service, "open_organizer", root=str(done_root))
+        calls_before = len(driver.calls)
+        status, _, body = request(server, "POST", "/api/sync_live_skus", {"scope": server.scope})
+        assert status == 200
+        done_res = json.loads(body)
+        assert done_res["already_complete"] is True and done_res["skipped_count"] == 1
+        assert len(driver.calls) == calls_before
+    finally:
+        service.close().result(timeout=10)

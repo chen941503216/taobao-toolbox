@@ -27,7 +27,7 @@ ASSETS = Path(__file__).parent / 'static'
 CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'"
 MAX_BODY = 24 * 1024 * 1024
 SINGLE_ITEM_WRITE_ACTIONS = {'bind', 'convert', 'route', 'order', 'renumber', 'sku', 'sku_targets', 'place', 'auto_organize', 'extract', 'clear', 'upload'}
-WRITE_ACTIONS = SINGLE_ITEM_WRITE_ACTIONS | {'batch_auto_organize', 'batch_bind', 'upload_abort', 'clear_conflict', 'catalog_import', 'catalog_sync', 'sync_tasks'}
+WRITE_ACTIONS = SINGLE_ITEM_WRITE_ACTIONS | {'batch_auto_organize', 'batch_bind', 'upload_abort', 'clear_conflict', 'catalog_import', 'catalog_sync', 'sync_tasks', 'sync_live_skus'}
 
 
 def _equal(left, right):
@@ -40,13 +40,14 @@ class OrganizerConflict(RuntimeError):
 
 class OrganizerServer:
     def __init__(self, material_root, space_path, *, space_name='模拟空间', write_guard=None,
-                 on_mutated=None, sync_tasks=None, request_handler=None):
+                 on_mutated=None, sync_tasks=None, sync_live_skus=None, request_handler=None):
         self._lock = threading.RLock()
         self.token = secrets.token_urlsafe(32)
         self.cookie = secrets.token_urlsafe(32)
         self.write_guard = write_guard or (lambda: None)
         self.on_mutated = on_mutated or (lambda: None)
         self.sync_tasks = sync_tasks
+        self.sync_live_skus = sync_live_skus
         self.request_handler = request_handler
         self._closed = False
         self.configure(material_root, space_path, space_name)
@@ -402,9 +403,10 @@ class OrganizerServer:
                 elif action == 'sku':
                     result = ws.apply_sku_mapping(folder, data['mappings'], copy_sources=bool(data.get('copy_sources', False)))
                 elif action == 'sku_targets':
-                    result = ws.save_sku_targets(folder, data['colors'], rename_from=data.get('rename_from'),
+                    result = ws.save_sku_targets(folder, data.get('colors', []), rename_from=data.get('rename_from'),
                                                  remove_deleted_files=bool(data.get('remove_deleted_files', False)),
-                                                 removed_colors=data.get('removed_colors'))
+                                                 removed_colors=data.get('removed_colors'),
+                                                 reset_to_catalog=bool(data.get('reset_to_catalog', False)))
                 elif action == 'place':
                     result = ws.place_candidates(folder, data['assignments'])
                 elif action == 'auto_organize':
@@ -417,6 +419,13 @@ class OrganizerServer:
                     if self._upload_sessions or self._rollback_conflicts:
                         raise OrganizerConflict('存在分批导入或回滚冲突，请等待完成或确认解除')
                     result = ws.batch_bind_catalog(entries)
+                elif action == 'sync_live_skus':
+                    if self._upload_sessions or self._rollback_conflicts:
+                        raise OrganizerConflict('存在分批导入或回滚冲突，请等待完成或确认解除')
+                    if self.sync_live_skus is None:
+                        raise ValueError('请从桌面工具箱（真实模式）打开整理台后再从后台读取 SKU')
+                    result = self.sync_live_skus(data)
+                    committed = True
                 elif action == 'extract':
                     result = ws.extract_size_chart(folder, data['source_relpath'], crop_box=data.get('crop_box'))
                 elif action == 'clear':

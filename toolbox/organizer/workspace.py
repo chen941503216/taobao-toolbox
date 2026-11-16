@@ -688,10 +688,22 @@ class MaterialWorkspace:
             raise ValueError('颜色名包含非法字符或 Windows 保留文件名')
         return name
 
+    def clear_sku_targets_override(self, folder_name):
+        item = self._item(folder_name)
+        sku_targets_path = self._path(item / SKU_TARGETS_FILE)
+        if not sku_targets_path.exists():
+            return False
+        with self._transaction(item) as tx:
+            tx.backup(sku_targets_path)
+        return True
+
     @_revision_guard
     def save_sku_targets(self, folder_name, colors, *, rename_from=None, remove_deleted_files=False,
-                         removed_colors=None, expected_revision=None):
+                         removed_colors=None, reset_to_catalog=False, expected_revision=None):
         item = self._item(folder_name)
+        if reset_to_catalog:
+            self.clear_sku_targets_override(folder_name)
+            return self.inspect_item(item.name)
         if not isinstance(colors, list):
             raise ValueError('SKU 名称列表必须是数组')
         seen, validated = set(), []

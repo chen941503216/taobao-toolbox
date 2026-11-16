@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import threading
 from pathlib import Path
 
 from toolbox.core.validation import validate_item_id
@@ -10,6 +11,7 @@ from toolbox.core.validation import validate_item_id
 class FingerprintCache:
     """一次引擎会话内复用未变化文件的内容哈希；不在磁盘持久化。"""
     def __init__(self):
+        self._lock = threading.RLock()
         self._entries = {}
         self._image_checks = {}
 
@@ -18,14 +20,16 @@ class FingerprintCache:
         path = Path(path).resolve()
         before = self._signature(path)
         key = (str(path), before, max_image_bytes)
-        if key in self._image_checks:
-            return self._image_checks[key]
+        with self._lock:
+            if key in self._image_checks:
+                return self._image_checks[key]
         value = validate()
         if self._signature(path) != before:
             raise ValueError("{} 在图片校验期间发生变化，请重新预检".format(path.name))
-        if len(self._image_checks) >= 4096:
-            self._image_checks.pop(next(iter(self._image_checks)))
-        self._image_checks[key] = value
+        with self._lock:
+            if len(self._image_checks) >= 4096:
+                self._image_checks.pop(next(iter(self._image_checks)))
+            self._image_checks[key] = value
         return value
 
     @staticmethod
@@ -36,15 +40,47 @@ class FingerprintCache:
     def fingerprint(self, path):
         path = Path(path).resolve()
         before = self._signature(path)
-        cached = self._entries.get(path)
-        if cached is not None and cached[0] == before:
-            return cached[1]
+        with self._lock:
+            cached = self._entries.get(path)
+            if cached is not None and cached[0] == before:
+                return cached[1]
         digest = content_fingerprint(path)
         if self._signature(path) != before:
-            self._entries.pop(path, None)
+            with self._lock:
+                self._entries.pop(path, None)
             raise ValueError("{} 在计算指纹期间发生变化，请重新预检".format(path.name))
-        self._entries[path] = (before, digest)
+        with self._lock:
+            if len(self._entries) >= 4096:
+                self._entries.pop(next(iter(self._entries)))
+            self._entries[path] = (before, digest)
         return digest
+
+    def seed_fingerprint(self, path, digest, sig=None):
+        resolved = Path(path).resolve()
+        current_sig = sig if sig is not None else self._signature(resolved)
+        with self._lock:
+            if len(self._entries) >= 4096:
+                self._entries.pop(next(iter(self._entries)))
+            self._entries[resolved] = (current_sig, digest)
+
+    def copy_file_state(self, old_resolved, old_sig, new_path):
+        new_resolved = Path(new_path).resolve()
+        new_sig = self._signature(new_resolved)
+        if (new_sig[0], new_sig[1]) != (old_sig[0], old_sig[1]):
+            return
+        old_key = str(old_resolved)
+        new_key = str(new_resolved)
+        with self._lock:
+            cached = self._entries.get(old_resolved)
+            if cached is not None and cached[0] == old_sig:
+                if len(self._entries) >= 4096:
+                    self._entries.pop(next(iter(self._entries)))
+                self._entries[new_resolved] = (new_sig, cached[1])
+            for (path_str, cached_sig, max_bytes), result in list(self._image_checks.items()):
+                if path_str == old_key and cached_sig == old_sig:
+                    if len(self._image_checks) >= 4096:
+                        self._image_checks.pop(next(iter(self._image_checks)))
+                    self._image_checks[(new_key, new_sig, max_bytes)] = result
 
 
 def content_fingerprint(path, cache=None):

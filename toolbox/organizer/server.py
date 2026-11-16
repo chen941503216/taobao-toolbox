@@ -3,6 +3,7 @@ import base64
 import hmac
 import hashlib
 import copy
+import io
 from collections import OrderedDict
 from time import monotonic
 import json
@@ -13,14 +14,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from toolbox.compat import sanitize
 from toolbox.gui.data_layout import checked_path
 from .catalog import (import_catalog_bytes, load_catalog, search_catalog, sync_catalog_from_space,
                       update_catalog)
-from .workspace import MaterialWorkspace, IMAGE_EXTENSIONS, UploadAnchorConflict
-from toolbox.materials.order_manifest import OrganizerRollbackError
+from .workspace import MaterialWorkspace, IMAGE_EXTENSIONS, UploadAnchorConflict, _header_orientation
+from toolbox.materials.order_manifest import OrganizerRollbackError, validate_filename
 
 
 ASSETS = Path(__file__).parent / 'static'
@@ -40,8 +41,12 @@ class OrganizerConflict(RuntimeError):
 
 class OrganizerServer:
     def __init__(self, material_root, space_path, *, space_name='模拟空间', write_guard=None,
-                 on_mutated=None, sync_tasks=None, sync_live_skus=None, request_handler=None):
+                 on_mutated=None, sync_tasks=None, sync_live_skus=None, request_handler=None,
+                 workspace=None):
         self._lock = threading.RLock()
+        self._image_lock = threading.Lock()
+        self._verified_images = OrderedDict()
+        self._thumb_cache = OrderedDict()
         self.token = secrets.token_urlsafe(32)
         self.cookie = secrets.token_urlsafe(32)
         self.write_guard = write_guard or (lambda: None)
@@ -50,7 +55,7 @@ class OrganizerServer:
         self.sync_live_skus = sync_live_skus
         self.request_handler = request_handler
         self._closed = False
-        self.configure(material_root, space_path, space_name)
+        self.configure(material_root, space_path, space_name, workspace=workspace)
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -60,13 +65,14 @@ class OrganizerServer:
                 # 首次 URL 含凭证，标准访问日志完全关闭。
                 pass
 
-            def _reply(self, status, body=b'', content_type='application/json; charset=utf-8', extra=()):
+            def _reply(self, status, body=b'', content_type='application/json; charset=utf-8',
+                       extra=(), cache_control='no-store'):
                 if not isinstance(body, bytes):
                     body = json.dumps(body, ensure_ascii=False).encode('utf-8')
                 self.send_response(status)
                 for name, value in [('Content-Type', content_type), ('Content-Length', str(len(body))),
                                     ('Content-Security-Policy', CSP), ('X-Content-Type-Options', 'nosniff'),
-                                    ('Cache-Control', 'no-store'), ('Referrer-Policy', 'no-referrer'),
+                                    ('Cache-Control', cache_control), ('Referrer-Policy', 'no-referrer'),
                                     ('X-Frame-Options', 'DENY')] + list(extra):
                     self.send_header(name, value)
                 self.end_headers()
@@ -153,11 +159,18 @@ class OrganizerServer:
                         self._reply(200, (ASSETS / name).read_bytes(), types[name])
                     elif path == '/image':
                         parameters = parse_qs(parts.query, keep_blank_values=True)
-                        if not ('path' in parameters and set(parameters) <= {'path', 'v'}) or any(len(v) != 1 for v in parameters.values()):
+                        if not ('path' in parameters and set(parameters) <= {'path', 'v', 'w'}) or any(len(v) != 1 for v in parameters.values()):
                             raise ValueError('图片路径不合法')
-                        with owner._lock:
-                            content, mime = owner.read_image(parameters['path'][0])
-                        self._reply(200, content, mime)
+                        max_width = None
+                        if 'w' in parameters:
+                            width_str = parameters['w'][0]
+                            if width_str not in ('160', '320', '750'):
+                                raise ValueError('缩略图尺寸不合法')
+                            max_width = int(width_str)
+                        content, mime = owner.read_image(parameters['path'][0], max_width=max_width, workspace=owner.workspace)
+                        version = parameters.get('v', [''])[0]
+                        cache_hdr = 'private, max-age=3600, immutable' if version else 'no-store'
+                        self._reply(200, content, mime, cache_control=cache_hdr)
                     elif path.startswith('/api/'):
                         data = {k: values[0] for k, values in parse_qs(parts.query).items() if len(values) == 1}
                         result = owner.request(path[5:], data, readonly=True)
@@ -191,14 +204,26 @@ class OrganizerServer:
     def bootstrap_url(self):
         return self.base_url + '/?token=' + self.token
 
-    def configure(self, material_root, space_path, space_name):
+    def configure(self, material_root, space_path, space_name, *, workspace=None):
         with self._lock:
             if getattr(self, '_rollback_conflicts', {}):
                 raise OrganizerConflict('存在回滚冲突待人工核对，请先确认解除')
             for batch_id, session in list(getattr(self, '_upload_sessions', {}).items()):
                 self.workspace.cleanup_upload_stage(session['folder_name'], batch_id)
                 del self._upload_sessions[batch_id]
-            workspace = MaterialWorkspace(material_root)
+            target_root = Path(material_root).expanduser().absolute()
+            if workspace is not None:
+                if '..' in target_root.parts or workspace.root != target_root:
+                    raise ValueError('素材工作区路径不匹配')
+                checked_path(workspace.root, workspace.root, directory=True)
+                workspace._cleanup_expired_stages()
+            elif (getattr(self, 'workspace', None) is not None and '..' not in target_root.parts
+                  and self.workspace.root == target_root):
+                workspace = self.workspace
+                checked_path(workspace.root, workspace.root, directory=True)
+                workspace._cleanup_expired_stages()
+            else:
+                workspace = MaterialWorkspace(material_root)
             space = Path(space_path).absolute()
             checked_path(space, space, directory=True)
             load_catalog(space)
@@ -248,7 +273,7 @@ class OrganizerServer:
                     target_file=data.get('target_file'), before_file=data.get('before_file'), color_name=data.get('color_name'))
             ws._stage_path(folder, batch_id)
             frozen = {name: data.get(name) for name in ('folder_name', 'module', 'batch_id', 'target_file', 'before_file', 'color_name')}
-            frozen.update(scope=self.scope, base_revision=data.get('expected_revision') or ws.inspect_item(folder)['revision'],
+            frozen.update(scope=self.scope, base_revision=data.get('expected_revision') or ws.item_revision(folder),
                           batch_total=batch_total, mode=data.get('mode', 'append'))
             if session is None:
                 ws.create_upload_stage(folder, batch_id, frozen)
@@ -264,7 +289,7 @@ class OrganizerServer:
                 return {'staged': True, 'batch_id': batch_id, 'received': sorted(session['received']),
                         'batch_total': batch_total, 'revision': session['base_revision']}
             session['committing'] = True
-            if ws.inspect_item(folder)['revision'] != session['base_revision']:
+            if ws.item_revision(folder) != session['base_revision']:
                 raise OrganizerConflict('导入期间素材版本已改变，请刷新后操作')
             serial = ws.mutation_serial
             try:
@@ -330,7 +355,7 @@ class OrganizerServer:
                     if session['folder_name'] == folder and not (action == 'upload' and session['batch_id'] == data.get('batch_id')):
                         raise OrganizerConflict('该款正在分批导入图片，请等待完成或取消')
                 expected = data.get('expected_revision')
-                if expected is not None and ws.inspect_item(folder)['revision'] != expected:
+                if expected is not None and ws.item_revision(folder) != expected:
                     # 后续批次版本失效同样中止暂存，正式素材不改动。
                     session = self._upload_sessions.get(data.get('batch_id')) if action == 'upload' else None
                     if session is not None and not session['committing']:
@@ -410,7 +435,7 @@ class OrganizerServer:
                 elif action == 'place':
                     result = ws.place_candidates(folder, data['assignments'])
                 elif action == 'auto_organize':
-                    result = ws.auto_organize_item(folder)
+                    result = ws.auto_organize_item(folder, force=True)
                 elif action == 'batch_auto_organize':
                     if self._upload_sessions or self._rollback_conflicts:
                         raise OrganizerConflict('存在分批导入或回滚冲突，请等待完成或确认解除')
@@ -458,20 +483,83 @@ class OrganizerServer:
         except RuntimeError as exc:
             return str(exc)
 
-    def read_image(self, relative):
+    def read_image(self, relative, *, max_width=None, workspace=None):
+        ws = workspace or self.workspace
         path = Path(relative)
         if path.is_absolute() or len(path.parts) < 2 or '..' in path.parts or '\\' in relative:
             raise ValueError('图片路径越界')
-        item = self.workspace._item(path.parts[0])
-        source = self.workspace._source(item, Path(*path.parts[1:]).as_posix())
+        validate_filename(path.parts[0])
+        if getattr(ws, 'single_item_mode', False):
+            if path.parts[0] != ws.root.name:
+                raise ValueError('款目录不存在')
+            item = ws._path(ws.root, directory=True, recursive=False)
+        else:
+            item = ws._path(ws.root / path.parts[0], directory=True, recursive=False)
+        if not item.is_dir():
+            raise ValueError('款目录不存在')
+        source = ws._source(item, Path(*path.parts[1:]).as_posix())
         if source.suffix.lower() not in IMAGE_EXTENSIONS:
             raise ValueError('只允许素材图片')
+        st = source.stat()
+        sig = (str(source), st.st_size, st.st_mtime_ns, st.st_ino)
+        with self._image_lock:
+            verified = self._verified_images.get(sig)
+            if verified is not None:
+                self._verified_images.move_to_end(sig)
+        if verified is None:
+            with Image.open(source) as image:
+                image.verify()
+                kind = image.format
+            if kind not in ('JPEG', 'PNG', 'WEBP'):
+                raise ValueError('只允许真实 JPG/PNG/WebP 素材图片')
+            mime = {'JPEG': 'image/jpeg', 'PNG': 'image/png', 'WEBP': 'image/webp'}[kind]
+            st2 = source.stat()
+            if (st2.st_size, st2.st_mtime_ns, st2.st_ino) == sig[1:]:
+                with self._image_lock:
+                    while len(self._verified_images) >= 4096:
+                        self._verified_images.popitem(last=False)
+                    self._verified_images[sig] = (kind, mime)
+        else:
+            kind, mime = verified
+        if max_width is None:
+            return source.read_bytes(), mime
+        thumb_key = (sig, max_width)
+        with self._image_lock:
+            cached = self._thumb_cache.get(thumb_key)
+            if cached is not None:
+                self._thumb_cache.move_to_end(thumb_key)
+                return cached
         with Image.open(source) as image:
-            image.verify()
-            kind = image.format
-        if kind not in ('JPEG', 'PNG', 'WEBP'):
-            raise ValueError('只允许真实 JPG/PNG/WebP 素材图片')
-        return source.read_bytes(), {'JPEG': 'image/jpeg', 'PNG': 'image/png', 'WEBP': 'image/webp'}[kind]
+            exif_ori = None
+            try:
+                exif_ori = _header_orientation(image, source)
+            except Exception:
+                pass
+            if (kind in ('JPEG', 'WEBP') and image.width <= max_width
+                    and image.height <= max_width * 3 and st.st_size <= 80 * 1024
+                    and exif_ori in (None, 1)):
+                thumb_bytes, thumb_mime = source.read_bytes(), mime
+            else:
+                if kind == 'JPEG':
+                    image.draft('RGB', (max_width * 2, max_width * 2))
+                image.load()
+                transposed = ImageOps.exif_transpose(image)
+                try:
+                    with MaterialWorkspace._composite_rgb(transposed) as rgb:
+                        rgb.thumbnail((max_width, max_width * 3), Image.Resampling.BILINEAR)
+                        out = io.BytesIO()
+                        rgb.save(out, format='JPEG', quality=82)
+                        thumb_bytes, thumb_mime = out.getvalue(), 'image/jpeg'
+                finally:
+                    if transposed is not image:
+                        transposed.close()
+        st3 = source.stat()
+        if (st3.st_size, st3.st_mtime_ns, st3.st_ino) == sig[1:]:
+            with self._image_lock:
+                while len(self._thumb_cache) >= 512:
+                    self._thumb_cache.popitem(last=False)
+                self._thumb_cache[thumb_key] = (thumb_bytes, thumb_mime)
+        return thumb_bytes, thumb_mime
 
     def close(self):
         if self._closed:

@@ -104,8 +104,18 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
     } else if (url === '/api/place') {
       body.assignments.forEach(a => {
         const name = a.relpath.split('/').pop(), m = row.modules[a.target_module];
-        if (a.target_module === 'long_image') { m.files = [info('长图.jpg', 'long_image')]; m.status = 'ready'; }
-        else { m.files.push(info(name, a.target_module)); m.ordered_files.push(name); m.accepted_files.push(name); m.status = 'ready'; }
+        if (a.target_module === 'long_image') {
+          if (a.replace && m.files.length) { row.candidate_pool.long_image = [...(row.candidate_pool.long_image || []), info(m.files[0].name, 'long_image', {relpath:'备选/' + m.files[0].name, source_folder:'备选'})]; }
+          m.files = [info('长图.jpg', 'long_image')]; m.status = 'ready';
+        } else if (a.replace_file) {
+          const idx = m.ordered_files.indexOf(a.replace_file); assert.ok(idx >= 0);
+          m.files = m.files.filter(f => f.name !== a.replace_file);
+          m.files.push(info(name, a.target_module));
+          m.ordered_files[idx] = name;
+          m.accepted_files = [...m.ordered_files];
+          row.candidate_pool[a.target_module] = [...(row.candidate_pool[a.target_module] || []), info(a.replace_file, a.target_module, {relpath:'备选/' + a.replace_file, source_folder:'备选'})];
+          m.status = 'ready';
+        } else { m.files.push(info(name, a.target_module)); m.ordered_files.push(name); m.accepted_files.push(name); m.status = 'ready'; }
         if (row.candidate_pool && Array.isArray(row.candidate_pool[a.target_module])) row.candidate_pool[a.target_module] = row.candidate_pool[a.target_module].filter(c => c.relpath !== a.relpath);
       });
     } else if (url === '/api/auto_organize') { /* mock keeps row */ }
@@ -125,6 +135,7 @@ function file(name, size = 300) { return {name,size,type:'image/jpeg',_base64:'Y
 async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{dataTransfer,clientX:0,...extras}); await idle(); }
 (async () => {
   await tick(); assert.equal(ids.space.textContent,attack); assert.equal(ids['catalog-count'].textContent,'商品索引 12 条'); assert.ok(ids.items.textContent.includes(attack));
+  assert.equal(evaluate('current.folder_name'),'款A');
   await ids.items.children[0].click();
   assert.equal(byClass(ids.workspace,'setup').open,false);
   // Bound items retain local catalog search when the setup tools are expanded.
@@ -138,6 +149,8 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.ok(!find(moduleBox('images_11'),e => e.classList.contains('dropzone')));
   assert.ok(byClass(moduleBox('long_image'),'single-body'));
   assert.ok(byClass(moduleBox('size_chart'),'single-body'));
+  assert.ok(card('main.jpg','images_11').querySelector('img').src.endsWith('&w=320'));
+  assert.ok(byClass(moduleBox('detail'),'phone').children[0].src.endsWith('&w=750'));
   assert.deepEqual(phoneNames(),['a.jpg','b.jpg','c.jpg']);
   assert.ok(moduleBox('detail').textContent.includes('启用 4 张 · 预检通过 3 张 · 跳过超长 1 张'));
   const mode = find(moduleBox('detail'),e => e.tagName === 'SELECT'); mode.value = 'skipped'; await mode.fire('change'); assert.ok(byClass(moduleBox('detail'),'phone').textContent.includes('超长不上传')); mode.value = 'accepted'; await mode.fire('change');
@@ -159,8 +172,11 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   // Auto enable/disable and selection bulk actions; no explicit save.
   await btn(card('c.jpg'),'禁用').click(); await idle(); assert.ok(backend.items[0].modules.detail.disabled_files.includes('c.jpg'));
   const reserve = byClass(moduleBox('detail'),'reserve'); await btn(find(reserve,n => n.dataset.filename === 'c.jpg'),'启用并排到末尾').click(); await idle();
+  const panel34 = moduleBox('images_34'), reusedImgA = card('a.jpg').querySelector('img');
   await card('a.jpg').fire('click'); await card('c.jpg').fire('click',{ctrlKey:true}); await btn(moduleBox('detail'),'移到最前').click(); await idle();
   assert.ok(backend.items[0].modules.detail.ordered_files[0] === 'a.jpg');
+  assert.equal(moduleBox('images_34'),panel34,'reorder updates in-place without rebuilding other panels');
+  assert.equal(card('a.jpg').querySelector('img'),reusedImgA,'shown card img reused across reorder');
   // System drag hover must not read protected drag files until drop.
   const hover = {types:['Files'],get files(){throw new Error('protected drag data accessed');}};
   await card('a.jpg').fire('dragover',{dataTransfer:hover}); assert.ok(card('a.jpg').classList.contains('drop-replace'));
@@ -222,9 +238,9 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   await windows.fire('mouseup',{clientX:110,clientY:120}); assert.equal(ids['crop-confirm'].disabled,false);
   await ids['crop-confirm'].click(); await idle(); const extract = requests.filter(r => r.url === '/api/size-chart/extract').at(-1); assert.deepEqual(extract.body.crop_box,[50,100,550,600]); assert.equal(extract.body.module,'size_chart');
   assert.equal(ids['crop-image'].src,undefined); assert.equal(ids['crop-image'].onload,null);
-  await btn(moduleBox('size_chart'),'框选提取').click(); assert.ok(ids['crop-image'].src); await ids['crop-cancel'].click(); assert.equal(ids['crop-image'].src,undefined);
+  await btn(moduleBox('size_chart'),'框选提取').click(); assert.ok(ids['crop-image'].src && !ids['crop-image'].src.includes('&w=')); await ids['crop-cancel'].click(); assert.equal(ids['crop-image'].src,undefined);
   // Closing the preview releases its image URL too, including repeated opens.
-  for (let i = 0; i < 2; i++) { await btn(card('a.jpg'),'放大').click(); assert.ok(ids['lightbox-image'].src); await ids['lightbox-close'].click(); assert.equal(ids['lightbox-image'].src,undefined); }
+  for (let i = 0; i < 2; i++) { await btn(card('a.jpg'),'放大').click(); assert.ok(ids['lightbox-image'].src && !ids['lightbox-image'].src.includes('&w=')); await ids['lightbox-close'].click(); assert.equal(ids['lightbox-image'].src,undefined); }
   // Focus, keyboard exclusions, counted filters, and conflict unlock are wired.
   await btn(ids.workspace,'收起上方看板').click(); assert.equal(find(ids.workspace,n => n.id === 'panorama').hidden,true); await btn(ids.workspace,'展开上方看板').click();
   await windows.fire('keydown',{key:'ArrowDown',target:ids.search}); assert.equal(evaluate('current.folder_name'),'款A'); ids['lightbox-dialog'].showModal(); await windows.fire('keydown',{key:'ArrowDown'}); assert.equal(evaluate('current.folder_name'),'款A'); ids['lightbox-dialog'].close(); await windows.fire('keydown',{key:'ArrowDown'}); assert.equal(evaluate('current.folder_name'),'款B');
@@ -276,6 +292,42 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   await ids.items.children[1].click(); await btn(moduleBox('sku_images'),'从后台读 SKU').click(); await tick(); await tick();
   assert.equal(requests.filter(r => r.url === '/api/sync_live_skus').at(-1).body.folder_name,'款B');
   assert.ok(find(moduleBox('sku_images'),n => n.dataset.color === '香槟金').classList.contains('picking'));
+  // Mixed-ratio loose_files never pollute setup/SKU, reference drawer stays collapsed, and 5/5 slot replacement & long swap work in one step.
+  backend.items[1].loose_files = [info('raw_9x16.jpg','other',{format:'JPEG',ratio_ok:false})];
+  backend.items[1].modules.images_11 = {
+    status:'ready',reasons:[],warnings:[],untracked_files:[],disabled_files:[],over_99_limit:false,
+    files:[info('m1.jpg','images_11'),info('m2.jpg','images_11'),info('m3.jpg','images_11'),info('m4.jpg','images_11'),info('m5.jpg','images_11')],
+    ordered_files:['m1.jpg','m2.jpg','m3.jpg','m4.jpg','m5.jpg'],accepted_files:['m1.jpg','m2.jpg','m3.jpg','m4.jpg','m5.jpg'],
+  };
+  backend.items[1].modules.long_image = {status:'ready',reasons:[],warnings:[],files:[info('长图.jpg','long_image')],ordered_files:[],disabled_files:[],untracked_files:[],accepted_files:['长图.jpg'],over_99_limit:false};
+  backend.items[1].candidate_pool = {
+    images_34:[],
+    images_11:[info('cand6.jpg','images_11',{relpath:'原片/cand6.jpg',source_folder:'原片'}),info('cand7.jpg','images_11',{relpath:'原片/cand7.jpg',source_folder:'原片'})],
+    long_image:[info('long_alt.jpg','long_image',{relpath:'高清/long_alt.jpg',source_folder:'高清'})],
+    detail_groups:[],
+    other:[info('raw_9x16.jpg','other',{relpath:'高清/raw_9x16.jpg',source_folder:'高清',ratio_ok:false})],
+  };
+  await ids.refresh.click();
+  assert.ok(!find(byClass(ids.workspace,'setup'),n => n.classList.contains('loose-row')));
+  assert.ok(!find(moduleBox('sku_images'),n => n.classList.contains('sku-map-grid')));
+  const refDrawer = walk(ids.workspace).find(n => n.tagName === 'DETAILS' && /参考原片/.test(n.textContent));
+  assert.ok(refDrawer && refDrawer.open === false);
+  const cand6 = find(moduleBox('images_11'), n => n.dataset.relpath === '原片/cand6.jpg');
+  assert.ok(cand6);
+  let poolPayload = '';
+  const poolDt = {types:['application/x-organizer-cards'],setData(t,v){poolPayload=v;},getData(){return poolPayload;}};
+  await cand6.fire('dragstart',{dataTransfer:poolDt});
+  await card('m2.jpg','images_11').fire('dragover',{dataTransfer:poolDt,clientX:0});
+  assert.ok(card('m2.jpg','images_11').classList.contains('drop-replace'));
+  await drop(card('m2.jpg','images_11'),poolDt);
+  assert.deepEqual(requests.filter(r => r.url === '/api/place').at(-1).body.assignments,[{relpath:'原片/cand6.jpg',target_module:'images_11',replace_file:'m2.jpg'}]);
+  const cand7 = find(moduleBox('images_11'), n => n.dataset.relpath === '原片/cand7.jpg');
+  const repSelect = find(cand7, n => n.tagName === 'SELECT');
+  assert.ok(repSelect);
+  repSelect.value = '0'; await repSelect.fire('change'); await idle();
+  assert.deepEqual(requests.filter(r => r.url === '/api/place').at(-1).body.assignments,[{relpath:'原片/cand7.jpg',target_module:'images_11',replace_file:'m1.jpg'}]);
+  await btn(moduleBox('long_image'),'替换长图').click(); await idle();
+  assert.deepEqual(requests.filter(r => r.url === '/api/place').at(-1).body.assignments,[{relpath:'高清/long_alt.jpg',target_module:'long_image',replace:true}]);
   // Unsafe text is always text; static contracts are checked independently of event fixture.
   for (const sink of ['innerHTML','outerHTML','insertAdjacentHTML','document.write','eval(']) assert.ok(!source.includes(sink),sink);
   assert.ok(!/renderReview|review_save|api\('recognize'/.test(source)); assert.ok(!/https:\/\/|\son\w+\s*=/i.test(html));

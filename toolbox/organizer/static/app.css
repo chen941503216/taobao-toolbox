@@ -84,6 +84,7 @@ main{min-width:0;overflow:auto;padding:8px 12px;scroll-behavior:smooth}
 .card-warn{font-size:10px;margin:2px 0 0;line-height:1.25}
 .card .bar{gap:2px;margin:3px 0 0;flex-wrap:nowrap}
 .card button{padding:1px 3px;font-size:10.5px;flex:1;min-width:0}
+.card .slot-replace-select{padding:1px 3px;font-size:10.5px;flex:1.35;min-width:0}
 .card.selected{outline:2px solid #2e8569;background:#eff7f2}
 .card.located{box-shadow:0 0 0 3px #e6b84b}
 .card.disabled{opacity:.65}

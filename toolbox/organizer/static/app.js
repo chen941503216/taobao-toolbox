@@ -7,7 +7,7 @@ const SHORT = ['3:4','1:1','长图','视频','详情','SKU','尺码表'];
 const INTERNAL = 'application/x-organizer-cards';
 const BATCH_BYTES = 15 * 1024 * 1024;
 let state = null, current = null, csrf = '', refreshSerial = 0, opSerial = 0;
-let pumping = false, refreshing = false, globalBusy = false, errorVisible = false, cropSession = null;
+let pumping = false, refreshing = false, globalBusy = false, errorVisible = false, cropSession = null, draggingModule = '';
 const dialogFocus = new Map();
 const queue = [], drafts = new Map(), histories = new Map(), selections = new Map(), views = new Map(), recovering = new Set();
 function el(tag, text, cls) { const n = document.createElement(tag); if (text !== undefined) n.textContent = text; if (cls) n.className = cls; return n; }
@@ -16,13 +16,22 @@ function input(value = '', placeholder = '') { const n = el('input'); n.value = 
 function message(text, error = false) { if (errorVisible && !error) return; errorVisible = error; $('message').textContent = text; $('message').className = error ? 'error' : ''; }
 async function run(action) { try { return await action(); } catch (error) { message(error.message, true); } }
 function button(text, action, cls) { const n = el('button', text, cls); n.type = 'button'; n.addEventListener('click', () => run(action)); return n; }
+function busyButton(text, action, cls) {
+  const n = el('button', text, cls); n.type = 'button';
+  n.addEventListener('click', () => run(async () => { n.disabled = true; try { return await action(); } finally { n.disabled = false; } }));
+  return n;
+}
 function bar(parent, ...children) { return append(parent, append(el('div', undefined, 'bar'), ...children)); }
 function panel(title, parent, module) {
   const box = el('section', undefined, 'panel'); if (module) { box.id = 'module-' + module; box.dataset.module = module; }
   const head = el('div', undefined, 'module-head'), titleGroup = append(el('div', undefined, 'title-group'), el('h2', title)), actions = el('div', undefined, 'bar head-actions');
   box._head = head; box._titleGroup = titleGroup; box._actions = actions; append(box, append(head, titleGroup, actions)); parent.appendChild(box); return box;
 }
-function image(info) { const n = el('img'); if (typeof info.url === 'string' && info.url.startsWith('/image?')) n.src = info.url; n.alt = info.name; n.loading = 'lazy'; return n; }
+function image(info, thumbWidth = 320) {
+  const n = el('img');
+  if (typeof info.url === 'string' && info.url.startsWith('/image?')) n.src = thumbWidth ? info.url + '&w=' + thumbWidth : info.url;
+  n.alt = info.name; n.loading = 'lazy'; return n;
+}
 function key(folder, module, scope = state.scope) { return JSON.stringify([scope, folder, module]); }
 function identity(scope, folder) { return JSON.stringify([scope, folder]); }
 function uniqueId() { opSerial += 1; return 'op_' + Date.now().toString(36) + '_' + opSerial + '_' + Math.random().toString(36).slice(2, 12); }
@@ -102,7 +111,14 @@ async function pump() {
       const customMessage = task.onSuccess ? task.onSuccess(result) : null;
       queue.shift();
       if (!hasPending(target)) for (const k of drafts.keys()) { const [scope, folder] = JSON.parse(k); if (scope === target.scope && folder === target.folder_name && !drafts.get(k).untracked.length) drafts.delete(k); }
-      if (sameTarget(target)) { renderItems(); if (current && (current.folder_name === target.folder_name || current.folder_name === (result || {}).folder_name)) renderItem(true); }
+      if (sameTarget(target)) {
+        renderItems();
+        if (current && (current.folder_name === target.folder_name || current.folder_name === (result || {}).folder_name)) {
+          const workspace = $('workspace'), modBox = task.action === 'order' && !hasPending(target) && current.folder_name === target.folder_name ? $('module-' + target.module) : null;
+          if (modBox && modBox._syncOrderResult && workspace._syncSummary && modBox._syncOrderResult(current)) workspace._syncSummary(current);
+          else renderItem(true);
+        }
+      }
       message(typeof customMessage === 'string' && customMessage ? customMessage : '已自动保存到本地。完成整理后同步任务并重新预检。'); task.resolve(result);
     } catch (error) {
       recovering.add(identity(target.scope, target.folder_name)); cancelWaiting(target); clearItemMemory(target);
@@ -124,7 +140,8 @@ async function globalWrite(action, body = {}) {
 }
 function applyState(result, selectName = current && current.folder_name) {
   drafts.clear(); histories.clear(); selections.clear(); if (!state || state.scope !== result.scope) views.clear();
-  state = result; csrf = result.csrf_token; current = result.items.find(r => r.folder_name === selectName && !r.error) || null;
+  state = result; csrf = result.csrf_token;
+  current = (selectName && result.items.find(r => r.folder_name === selectName && !r.error)) || result.items.find(r => !r.error) || null;
   renderHeader(); renderItems(); if (current) renderItem(true); else $('workspace').replaceChildren(el('div','从左侧选择一款，开始整理。','empty'));
 }
 async function refresh() {
@@ -196,7 +213,7 @@ function assignSkuFromAbove(row, color, relpath) {
 }
 function hasAutoOrganizable(row) {
   const mods = row.modules || {}, pool = itemPool(row);
-  if (mods.detail && mods.detail.status === 'no_material' && !(mods.detail.files || []).length && !mods.detail.has_manifest && (pool.detail_groups || []).length === 1) return true;
+  if (mods.detail && mods.detail.status === 'no_material' && !(mods.detail.files || []).length && !mods.detail.has_manifest && (pool.detail_groups || []).length >= 1) return true;
   for (const mod of ['images_11', 'images_34']) {
     if (mods[mod] && mods[mod].status === 'no_material' && !(mods[mod].files || []).length && !mods[mod].has_manifest && (pool[mod] || []).some(c => c.ratio_ok && !c.error)) return true;
   }
@@ -212,7 +229,18 @@ function renderItem(preserve = false) {
   const skuColors = effectiveSkuColors(row);
   if (v.activeSkuColor && (!skuColors.includes(v.activeSkuColor) || colorProblem(v.activeSkuColor, skuColors))) v.activeSkuColor = null;
   const strip = el('div', undefined, 'top-strip'), summary = el('div', undefined, 'summary');
-  MODULES.forEach((module, index) => { const value = row.modules[module]; const count = ['images_34','images_11','detail'].includes(module) ? value.ordered_files.length : value.files.length; const pill = button(`${SHORT[index]} · ${count}`, () => { if (module !== 'detail' && v.focus) { v.focus = false; renderItem(true); } scrollToNode($('module-' + module), 'start'); }, 'pill ' + value.status); pill.title = `${LABELS[module]}：${value.status} ${(value.reasons || []).join('；')}`; summary.appendChild(pill); });
+  const pills = MODULES.map((module, index) => {
+    const pill = button('', () => { if (module !== 'detail' && v.focus) { v.focus = false; renderItem(true); } scrollToNode($('module-' + module), 'start'); }, 'pill');
+    summary.appendChild(pill); return pill;
+  });
+  function syncSummary(nextRow) {
+    MODULES.forEach((module, index) => {
+      const value = nextRow.modules[module], count = ['images_34','images_11','detail'].includes(module) ? value.ordered_files.length : value.files.length;
+      const pill = pills[index]; pill.textContent = `${SHORT[index]} · ${count}`; pill.className = 'pill ' + value.status;
+      pill.title = `${LABELS[module]}：${value.status} ${(value.reasons || []).join('；')}`;
+    });
+  }
+  syncSummary(row); workspace._syncSummary = syncSummary;
   append(strip, summary);
   if (hasAutoOrganizable(row)) strip.appendChild(button('本款按比例归位', () => mutate(frozenTarget(row), 'auto_organize'), 'primary'));
   strip.appendChild(button(v.focus ? '展开上方看板' : '收起上方看板', () => { v.focus = !v.focus; renderItem(true); }, 'fold-toggle'));
@@ -226,7 +254,7 @@ function renderItem(preserve = false) {
   if (others.length) {
     const refBox = el('details', undefined, 'panel more'); refBox.open = !!v.poolOpen.other;
     refBox.addEventListener('toggle', () => { v.poolOpen.other = refBox.open; });
-    append(refBox, el('summary', `其他尺寸 / 参考原片 (${others.length} 张 · 不参与上传，仅作参考核对)`));
+    append(refBox, el('summary', `参考原片 (${others.length} 张 · 非主图/长图比例，仅作参考备查)`));
     const grid = el('div', undefined, 'reserve');
     others.forEach(info => {
       const card = mediaCard(info, true); card.querySelector('img').addEventListener('click', () => openLightbox(info));
@@ -249,19 +277,10 @@ function renderSetup(row, parent) {
   }
   const query = input(row.note,'搜索本店 ID / 款号 / 标题'), results = el('div', undefined, 'bar search-results');
   bar(box,query,button('搜索本店索引',async () => { const entries = await api('catalog_search?query=' + encodeURIComponent(query.value) + '&scope=' + encodeURIComponent(target.scope)); results.replaceChildren(); entries.forEach(entry => results.appendChild(button(`${entry.item_id} · ${entry.title}`, () => mutate(target,'bind',{item_id:entry.item_id})))); })); box.appendChild(results);
-  bar(box, button('本款按比例自动归位', () => mutate(target, 'auto_organize')), el('span', '仅填充当前无素材的空模块（不覆盖已整理槽位，原片留作参考）', 'hint'));
-  const legacyMore = el('details', undefined, 'more'); legacyMore.open = !!v.more._legacy; legacyMore.addEventListener('toggle', () => { v.more._legacy = legacyMore.open; });
-  append(legacyMore, el('summary', `手动归档散落图 / PNG 转 JPG（待转 PNG ${row.png_count} · 散落 ${row.loose_count}）`));
-  bar(legacyMore, el('span',`待转 PNG ${row.png_count} 张 · 散落 JPG / PNG / WebP ${row.loose_count} 张`,'hint'), button('PNG 转白底真 JPG', () => mutate(target,'convert')));
-  const assignments = [], listId = 'loose-colors'; legacyMore.appendChild(colorList(row, listId));
-  (row.loose_files || []).forEach(info => {
-    const line = el('div',undefined,'loose-row'), checked = input(); checked.type = 'checkbox'; checked.checked = true; checked.setAttribute('aria-label','本次归档 ' + info.name);
-    const select = el('select'); ['images_34','images_11','long_image','detail','sku_images'].forEach(module => { const option = el('option',LABELS[module]); option.value = module; select.appendChild(option); }); select.value = info.recommended_module || 'detail'; select.setAttribute('aria-label','归档目标 ' + info.name);
-    const color = input('','SKU 精确颜色名'); color.setAttribute('list',listId); color.hidden = select.value !== 'sku_images'; select.addEventListener('change',() => { color.hidden = select.value !== 'sku_images'; });
-    append(line,checked,image(info),el('span',`${info.name} · ${info.width}×${info.height}`,'filename'),select,color); legacyMore.appendChild(line); assignments.push({info,checked,select,color});
-  });
-  if (assignments.length) bar(legacyMore,button('归档勾选图片', () => mutate(target,'route',{assignments:assignments.map(({info,checked,select,color}) => ({file:info.name,target_module:select.value,color_name:color.value,skip:!checked.checked}))})),el('span','取消勾选即可跳过；方图也可能是 SKU，请逐张核对。','hint'));
-  box.appendChild(legacyMore);
+  bar(box, button('本款按比例自动归位', () => mutate(target, 'auto_organize')), el('span', '仅填充当前无素材的空槽（不覆盖已整理槽位，原片留作参考）', 'hint'));
+  if (row.png_count) {
+    bar(box, el('span', `检测到未转换 PNG ${row.png_count} 张`, 'hint'), button('PNG 转白底真 JPG', () => mutate(target, 'convert')));
+  }
 }
 function status(box, value, badgeText = '', badgeState = value.status) {
   const invalid = value.status === 'invalid';
@@ -298,7 +317,7 @@ function dropArea(node, target, options = {}, internalDrop = null, style = 'drop
     if (!allowed(event)) return; stopDrop(event); node.classList.remove(style);
     run(async () => {
       if (isExternal(event)) { const entries = Array.from(event.dataTransfer.items || []); if (entries.some(entry => entry.webkitGetAsEntry && (entry.webkitGetAsEntry() || {}).isDirectory)) throw new Error('请拖入图片文件，不支持文件夹。'); return upload(target,Array.from(event.dataTransfer.files || []),options); }
-      let payload; try { payload = JSON.parse(event.dataTransfer.getData(INTERNAL)); } catch (_) { return; }
+      let payload; try { payload = JSON.parse(event.dataTransfer.getData(INTERNAL)); } catch (_) { return; } finally { draggingModule = ''; }
       if (payload.scope !== target.scope || payload.folder_name !== target.folder_name) return;
       if (crossDrop && payload.module !== target.module) return crossDrop(payload, event);
       if (!internalDrop || payload.module !== target.module || !Array.isArray(payload.files)) return;
@@ -351,15 +370,51 @@ function reorder(files, selected, before) {
   const position = before === null ? others.length : others.indexOf(before); others.splice(position < 0 ? others.length : position,0,...moving); return others;
 }
 function renderOrdered(row, module, parent) {
-  const value = row.modules[module], detail = module === 'detail', target = frozenTarget(row,module), k = key(row.folder_name,module);
+  let currentRow = row, value = row.modules[module];
+  const detail = module === 'detail', target = frozenTarget(row,module), k = key(row.folder_name,module);
   const box = panel(detail ? '详情图分屏工作台' : LABELS[module], parent, module);
   const infos = new Map(value.files.map(info => [info.name,info]));
-  let local = drafts.get(k) || snapshot(value), selected = selections.get(k) || new Set(), anchor = null;
+  let local = drafts.get(k) || snapshot(value), selected = selections.get(k) || new Set(), anchor = null, lastPhoneSig = '';
   selected = new Set([...selected].filter(name => infos.has(name))); selections.set(k,selected);
   const choose = names => { selected.clear(); names.forEach(name => selected.add(name)); selections.set(k,selected); };
   const history = histories.get(k) || []; histories.set(k,history);
   const statusBadge = status(box, value);
-  if (detail && value.status === 'ready') append(box._titleGroup, el('span', `启用 ${value.ordered_files.length} 张 · 预检通过 ${value.accepted_files.length} 张 · 跳过超长 ${value.ordered_files.filter(n => (infos.get(n) || {}).too_tall).length} 张`, 'hint'));
+  const detailHint = detail ? el('span', '', 'hint') : null;
+  if (detailHint) box._titleGroup.appendChild(detailHint);
+  const blockerSlot = el('div', undefined, 'blocker-slot');
+  const existingBlocker = Array.from(box.children).find(n => n.classList && n.classList.contains('blocker'));
+  if (existingBlocker) {
+    box.replaceChildren(box._head, blockerSlot);
+    blockerSlot.appendChild(existingBlocker);
+  } else {
+    blockerSlot.hidden = true;
+    box.appendChild(blockerSlot);
+  }
+  function refreshHeaderStatus() {
+    if (detail) {
+      const invalid = value.status === 'invalid', notes = [...(value.reasons || []), ...(value.warnings || [])];
+      statusBadge.textContent = invalid ? '▲ 需处理' : value.status === 'ready' ? '● 已就绪' : '○ 无素材';
+      statusBadge.className = 'badge ' + value.status;
+      statusBadge.title = notes.join('；');
+      if (value.status === 'ready') {
+        detailHint.textContent = `启用 ${value.ordered_files.length} 张 · 预检通过 ${value.accepted_files.length} 张 · 跳过超长 ${value.ordered_files.filter(n => (infos.get(n) || {}).too_tall).length} 张`;
+        detailHint.hidden = false;
+      } else { detailHint.textContent = ''; detailHint.hidden = true; }
+    } else {
+      const over = local.ordered.length > 5 || value.status === 'invalid', notes = [...(value.reasons || []), ...(value.warnings || [])];
+      statusBadge.textContent = local.ordered.length > 5 ? `▲ ${local.ordered.length}/5 超出` : `${local.ordered.length ? '●' : '○'} ${local.ordered.length}/5 张`;
+      statusBadge.className = 'badge ' + (over ? 'invalid' : local.ordered.length ? 'ready' : 'no_material');
+      statusBadge.title = notes.join('；');
+    }
+    const showBlocker = value.status === 'invalid' || (value.warnings && value.warnings.length) || value.over_99_limit;
+    if (showBlocker) {
+      const wrap = el('div', undefined, 'blocker');
+      if (value.status === 'invalid') wrap.appendChild(el('p', '整模块阻断：' + ((value.reasons || []).join('；') || '请处理异常后重新检查')));
+      (value.warnings || []).forEach(text => wrap.appendChild(el('p', text)));
+      if (value.over_99_limit) wrap.appendChild(el('p', '超过 99 张上限，请禁用或移走多余图片。', 'warning'));
+      blockerSlot.replaceChildren(wrap); blockerSlot.hidden = false;
+    } else { blockerSlot.replaceChildren(); blockerSlot.hidden = true; }
+  }
   const undoButton = button('撤销', () => { if (!history.length) return; assertWritable(target); const previous = history.pop(); return save(previous,false); });
   append(box._actions, picker(box,target), undoButton, clearButton(row,module));
   const body = el('div',undefined,detail ? 'detail-split' : ''), left = el('div'), batchBar = el('div',undefined,'batch-bar'), enabled = el('div',undefined,detail ? 'grid' : 'slots'), reserve = el('div',undefined,'reserve');
@@ -368,12 +423,14 @@ function renderOrdered(row, module, parent) {
   const phone = el('div',undefined,'phone'); phone.dataset.scrollKey = 'phone';
   const poolCrossDrop = payload => {
     if (payload.module !== 'pool_' + module || !Array.isArray(payload.relpaths) || !payload.relpaths.length) return;
-    return mutate(target, 'place', {assignments: payload.relpaths.map(relpath => ({relpath, target_module: module}))});
+    if (local.ordered.length >= 5) throw new Error('主图已满 5 张，请直接拖到要替换的第 #1～#5 张卡片上');
+    const room = 5 - local.ordered.length;
+    return mutate(target, 'place', {assignments: payload.relpaths.slice(0, room).map(relpath => ({relpath, target_module: module}))});
   };
   if (detail) {
     const frame = el('div',undefined,'phone-frame'), phoneHead = el('div',undefined,'phone-head'), mode = el('select'); mode.setAttribute('aria-label','手机预览模式');
     [['accepted','纯无缝终态（仅实际上传）'],['skipped','跳过位置示意（含不上传标记）']].forEach(([id,text]) => { const option = el('option',text); option.value = id; mode.appendChild(option); }); mode.value = view(row).preview;
-    mode.addEventListener('change',() => { view(row).preview = mode.value; drawPhone(); }); append(phoneHead,el('span','375px 预览','hint'),mode); append(frame,phoneHead,phone); body.appendChild(frame);
+    mode.addEventListener('change',() => { view(currentRow).preview = mode.value; drawPhone(); }); append(phoneHead,el('span','375px 预览','hint'),mode); append(frame,phoneHead,phone); body.appendChild(frame);
     const zone = el('div','拖入图片追加到末尾','dropzone'); dropArea(zone,target,{mode:'append'},names => save({...local,ordered:reorder(local.ordered,new Set(names),null)})); left.appendChild(zone);
   } else {
     dropArea(enabled,target,{mode:'append'},names => save({...local,ordered:reorder(local.ordered,new Set(names),null)}), 'drop-replace', poolCrossDrop);
@@ -381,22 +438,45 @@ function renderOrdered(row, module, parent) {
   bar(more,button('按现有文件重建顺序',() => { if (confirm('按当前磁盘文件重新确认全部图片并启用，替换现有排序清单？请先核对文件；坏图与比例问题仍须处理。')) return save({ordered:[...infos.keys()],disabled:[],untracked:[]}); }),button('物理重编号',() => { if (hasPending(target)) throw new Error('请等待自动保存完成后重编号。'); if (confirm('按已保存顺序物理重命名？原图与清单保留备份，通常无需改名。')) return mutate(target,'renumber'); })); more.appendChild(reserve); box.appendChild(more);
   const unconfirmed = el('div'), unconfirmedGrid = el('div',undefined,'unconfirmed-box'); box.appendChild(unconfirmed);
   const pool = itemPool(row), activeSku = view(row).activeSkuColor;
+  const initialCanPlaceMain = !detail && (pool[module] || []).length > 0 && local.ordered.length < 5;
   if (!detail && (pool[module] || []).length) {
     const drawer = el('details', undefined, 'more candidate-drawer'), poolList = pool[module];
-    drawer.open = view(row).poolOpen[module] !== undefined ? view(row).poolOpen[module] : !local.ordered.length;
-    drawer.addEventListener('toggle', () => { view(row).poolOpen[module] = drawer.open; });
-    append(drawer, el('summary', `同款 ${module === 'images_11' ? '1:1' : '3:4'} 备选图池 (${poolList.length} 张 · 不参与上传，可点选入主图或配 SKU)`));
+    drawer.open = view(row).poolOpen[module] !== undefined ? view(row).poolOpen[module] : true;
+    drawer.addEventListener('toggle', () => { view(currentRow).poolOpen[module] = drawer.open; });
+    append(drawer, el('summary', `同款 ${module === 'images_11' ? '1:1' : '3:4'} 备选图池 (${poolList.length} 张 · 仅同比例，可拖到上方卡片替换或配 SKU)`));
     const grid = el('div', undefined, 'reserve');
     poolList.forEach(info => {
       const card = mediaCard(info); card.draggable = true; card.dataset.relpath = info.relpath;
       card.querySelector('img').addEventListener('click', () => openLightbox(info));
-      card.addEventListener('dragstart', event => { event.dataTransfer.setData(INTERNAL, JSON.stringify({scope:target.scope, folder_name:target.folder_name, module:'pool_' + module, relpaths:[info.relpath]})); event.dataTransfer.effectAllowed = 'copyMove'; });
+      card.addEventListener('dragstart', event => {
+        draggingModule = 'pool_' + module;
+        event.dataTransfer.setData(INTERNAL, JSON.stringify({scope:target.scope, folder_name:target.folder_name, module:'pool_' + module, relpaths:[info.relpath]}));
+        event.dataTransfer.effectAllowed = 'copyMove';
+      });
+      card.addEventListener('dragend', () => { draggingModule = ''; });
       append(card, el('p', `来源：${info.source_folder || '根目录'}`, 'hint card-meta'));
       const cardActions = [];
-      if (local.ordered.length < 5) cardActions.push(button('入主图', () => mutate(target, 'place', {assignments:[{relpath:info.relpath, target_module:module}]})));
+      if (local.ordered.length < 5) {
+        cardActions.push(busyButton('入主图', () => mutate(target, 'place', {assignments:[{relpath:info.relpath, target_module:module}]})));
+      } else {
+        const repSelect = el('select', undefined, 'slot-replace-select');
+        repSelect.setAttribute('aria-label', '替换主图槽位');
+        const placeholder = el('option', '替换槽位…'); placeholder.value = ''; repSelect.appendChild(placeholder);
+        ['替换 #1 首图', '替换 #2', '替换 #3', '替换 #4', '替换 #5'].forEach((label, idx) => {
+          const opt = el('option', label); opt.value = String(idx); repSelect.appendChild(opt);
+        });
+        repSelect.addEventListener('change', () => {
+          const idxStr = repSelect.value; repSelect.value = '';
+          if (idxStr === '') return;
+          const targetFile = ((currentRow.modules[module] || {}).ordered_files || [])[Number(idxStr)];
+          if (!targetFile) return;
+          run(() => mutate(target, 'place', {assignments:[{relpath:info.relpath, target_module:module, replace_file:targetFile}]}));
+        });
+        cardActions.push(repSelect);
+      }
       cardActions.push(button('放大', () => openLightbox(info)));
       bar(card, ...cardActions);
-      if (activeSku) append(card, button('配【' + activeSku + '】', () => assignSkuFromAbove(row, activeSku, info.relpath), 'sku-pick-btn primary'));
+      if (activeSku) append(card, busyButton('配【' + activeSku + '】', () => assignSkuFromAbove(currentRow, activeSku, info.relpath), 'sku-pick-btn primary'));
       grid.appendChild(card);
     });
     drawer.appendChild(grid); box.appendChild(drawer);
@@ -407,7 +487,7 @@ function renderOrdered(row, module, parent) {
     pool.detail_groups.forEach(group => {
       const head = el('div', undefined, 'detail-group-head');
       append(head, el('span', `目录「${group.folder}」· ${group.count} 张 · 宽 ${group.width}px`, 'hint'),
-        button('采用为详情图', () => mutate(target, 'place', {assignments: group.files.map(f => ({relpath: f.relpath, target_module: 'detail'}))}), 'primary'));
+        busyButton('采用为详情图', () => mutate(target, 'place', {assignments: group.files.map(f => ({relpath: f.relpath, target_module: 'detail'}))}), 'primary'));
       drawer.appendChild(head);
       const grid = el('div', undefined, 'reserve');
       group.files.slice(0, 6).forEach(info => { const card = mediaCard(info, true); card.querySelector('img').addEventListener('click', () => openLightbox(info)); grid.appendChild(card); });
@@ -429,28 +509,24 @@ function renderOrdered(row, module, parent) {
     phone.querySelectorAll('[data-filename]').forEach(n => { if (n.dataset.filename === name) { n.classList.add('located'); if (!fromPhone) scrollToNode(n); } });
   }
   function drawPhone() {
+    const phoneSig = JSON.stringify([view(currentRow).preview, local.ordered, value.accepted_files || [], Array.from(selected)]);
+    if (phoneSig === lastPhoneSig) return;
+    lastPhoneSig = phoneSig;
     phone.replaceChildren();
-    const accepted = new Set(value.accepted_files || []), names = view(row).preview === 'accepted' ? local.ordered.filter(n => accepted.has(n)) : local.ordered;
+    const accepted = new Set(value.accepted_files || []), names = view(currentRow).preview === 'accepted' ? local.ordered.filter(n => accepted.has(n)) : local.ordered;
     names.forEach(name => {
       const info = infos.get(name); if (!info) return;
       if (!accepted.has(name)) { const mark = el('div',`${name} · ${info.too_tall ? '超长不上传切片' : '模块未通过预检，不上传'}`,'skip-marker'); mark.dataset.filename = name; mark.addEventListener('click',() => locate(name,true)); phone.appendChild(mark); }
-      else { const n = image(info); n.dataset.filename = name; if (selected.has(name)) n.classList.add('located'); n.addEventListener('click',() => locate(name,true)); phone.appendChild(n); }
+      else { const n = image(info, 750); n.dataset.filename = name; if (selected.has(name)) n.classList.add('located'); n.addEventListener('click',() => locate(name,true)); phone.appendChild(n); }
     });
   }
-  function draw() {
-    const phoneScroll = phone.scrollTop;
-    enabled.replaceChildren(); reserve.replaceChildren(); unconfirmed.replaceChildren(); unconfirmedGrid.replaceChildren(); batchBar.replaceChildren(); batchBar.hidden = !detail || !selected.size; undoButton.disabled = !history.length;
-    moreSummary.textContent = local.disabled.length ? `更多操作 / 已禁用图片恢复区 (${local.disabled.length})` : '更多操作 / 已禁用图片恢复区';
-    if (!detail) {
-      const over = local.ordered.length > 5 || value.status === 'invalid';
-      statusBadge.textContent = local.ordered.length > 5 ? `▲ ${local.ordered.length}/5 超出` : `${local.ordered.length ? '●' : '○'} ${local.ordered.length}/5 张`;
-      statusBadge.className = 'badge ' + (over ? 'invalid' : local.ordered.length ? 'ready' : 'no_material');
-    }
-    if (detail && selected.size) append(batchBar,el('span',`已选 ${selected.size} 张`),button('移到最前',() => save({...local,ordered:[...local.ordered.filter(n => selected.has(n)),...local.ordered.filter(n => !selected.has(n))]})),button('移到末尾',() => save({...local,ordered:reorder(local.ordered,selected,null)})),button('批量禁用',() => { const moving = local.ordered.filter(n => selected.has(n)); choose([]); return save({...local,ordered:local.ordered.filter(n => !moving.includes(n)),disabled:[...local.disabled,...moving]}); }),button('取消选择',() => { choose([]); draw(); }));
-    const shown = detail ? local.ordered : local.ordered.slice(0,5);
-    shown.forEach((name,index) => {
-      const info = infos.get(name); if (!info) return;
-      const card = mediaCard(info); card.draggable = true; card.dataset.filename = name; if (selected.has(name)) card.classList.add('selected'); append(card,el('span',index === 0 ? '#1 首图' : '#' + (index + 1),'number'));
+  const slotCards = new Map();
+  function shownCard(name, index) {
+    let entry = slotCards.get(name);
+    if (!entry) {
+      const info = infos.get(name);
+      const card = mediaCard(info); card.draggable = true; card.dataset.filename = name;
+      const numNode = el('span', '', 'number'); card.appendChild(numNode);
       function selectCard(event) {
         if (event.shiftKey && anchor !== null && local.ordered.includes(anchor)) { const a = local.ordered.indexOf(anchor), b = local.ordered.indexOf(name); local.ordered.slice(Math.min(a,b),Math.max(a,b) + 1).forEach(n => selected.add(n)); }
         else if (event.ctrlKey || event.metaKey) { if (selected.has(name)) selected.delete(name); else selected.add(name); }
@@ -459,24 +535,55 @@ function renderOrdered(row, module, parent) {
       }
       card.addEventListener('click',event => { if (!['BUTTON','INPUT','IMG'].includes(event.target.tagName)) selectCard(event); });
       const thumbnail = card.querySelector('img'); thumbnail.addEventListener('click',event => { if (detail) { event.stopPropagation(); selectCard(event); } else openLightbox(info); });
-      card.addEventListener('dragstart',event => { if (!selected.has(name)) choose([name]); event.dataTransfer.setData(INTERNAL,JSON.stringify({...target,token:undefined,files:local.ordered.filter(n => selected.has(n)),relpaths:[info.relpath]})); event.dataTransfer.effectAllowed = 'move'; });
+      card.addEventListener('dragstart',event => { draggingModule = target.module; if (!selected.has(name)) choose([name]); event.dataTransfer.setData(INTERNAL,JSON.stringify({...target,token:undefined,files:local.ordered.filter(n => selected.has(n)),relpaths:[info.relpath]})); event.dataTransfer.effectAllowed = 'move'; });
+      card.addEventListener('dragend', () => { draggingModule = ''; });
       dropArea(card,target,{mode:'replace',target_file:name,single:true},(names,event) => {
         const rect = card.getBoundingClientRect(), after = event.clientX > rect.left + rect.width / 2;
         const before = after ? local.ordered[local.ordered.indexOf(name) + 1] || null : name;
         return save({...local,ordered:reorder(local.ordered,new Set(names),before)});
+      }, 'drop-replace', !detail ? payload => {
+        if (payload.module !== 'pool_' + module || !Array.isArray(payload.relpaths) || payload.relpaths.length !== 1) return;
+        return mutate(target, 'place', {assignments:[{relpath: payload.relpaths[0], target_module: module, replace_file: name}]});
+      } : null);
+      card.addEventListener('dragover',event => {
+        if (!isInternal(event)) return;
+        card.classList.remove('drop-replace','drop-before','drop-after');
+        if (!detail && draggingModule === 'pool_' + module) { card.classList.add('drop-replace'); return; }
+        const rect = card.getBoundingClientRect();
+        card.classList.add(event.clientX > rect.left + rect.width / 2 ? 'drop-after' : 'drop-before');
       });
-      card.addEventListener('dragover',event => { if (!isInternal(event)) return; const rect = card.getBoundingClientRect(); card.classList.remove('drop-replace','drop-before','drop-after'); card.classList.add(event.clientX > rect.left + rect.width / 2 ? 'drop-after' : 'drop-before'); });
-      ['dragleave','drop','dragend'].forEach(type => card.addEventListener(type,() => card.classList.remove('drop-before','drop-after')));
+      ['dragleave','drop','dragend'].forEach(type => card.addEventListener(type,() => card.classList.remove('drop-replace','drop-before','drop-after')));
       const actions = [button('首图',() => save({...local,ordered:[name,...local.ordered.filter(n => n !== name)]})),button('禁用',() => { selected.delete(name); return save({...local,ordered:local.ordered.filter(n => n !== name),disabled:[...local.disabled,name]}); }),button('放大',() => openLightbox(info))];
       if (detail) {
         const cropBtn = button('框选',() => openCrop(target,info)); cropBtn.title = '从该切片框选提取尺码图'; actions.push(cropBtn);
-        const setChartBtn = button('设尺码',() => mutate(frozenTarget(row,'size_chart'),'size-chart/extract',{source_relpath:info.relpath})); setChartBtn.title = '直接将此切片整张设为尺码表截图'; actions.push(setChartBtn);
+        const setChartBtn = button('设尺码',() => mutate(frozenTarget(currentRow,'size_chart'),'size-chart/extract',{source_relpath:info.relpath})); setChartBtn.title = '直接将此切片整张设为尺码表截图'; actions.push(setChartBtn);
       }
       bar(card,...actions);
-      if (!detail && activeSku) append(card, button('配【' + activeSku + '】', () => assignSkuFromAbove(row, activeSku, info.relpath), 'sku-pick-btn primary'));
+      if (!detail && activeSku) append(card, busyButton('配【' + activeSku + '】', () => assignSkuFromAbove(currentRow, activeSku, info.relpath), 'sku-pick-btn primary'));
+      let unit = card;
       if (detail) {
-        const unit = el('div',undefined,'slice-unit'), gap = el('div','＋ 插入','insert-zone'); gap.dataset.beforeFile = name; dropArea(gap,target,{mode:'insert',before_file:name},names => save({...local,ordered:reorder(local.ordered,new Set(names),name)}),'drop-before'); append(unit,gap,card); enabled.appendChild(unit);
-      } else enabled.appendChild(card);
+        unit = el('div',undefined,'slice-unit'); const gap = el('div','＋ 插入','insert-zone'); gap.dataset.beforeFile = name;
+        dropArea(gap,target,{mode:'insert',before_file:name},names => save({...local,ordered:reorder(local.ordered,new Set(names),name)}),'drop-before');
+        append(unit,gap,card);
+      }
+      entry = {card, numNode, unit};
+      slotCards.set(name, entry);
+    }
+    entry.numNode.textContent = index === 0 ? '#1 首图' : '#' + (index + 1);
+    if (selected.has(name)) entry.card.classList.add('selected'); else entry.card.classList.remove('selected');
+    entry.card.classList.remove('located');
+    return entry.unit;
+  }
+  function draw() {
+    const phoneScroll = phone.scrollTop;
+    enabled.replaceChildren(); reserve.replaceChildren(); unconfirmed.replaceChildren(); unconfirmedGrid.replaceChildren(); batchBar.replaceChildren(); batchBar.hidden = !detail || !selected.size; undoButton.disabled = !history.length;
+    moreSummary.textContent = local.disabled.length ? `更多操作 / 已禁用图片恢复区 (${local.disabled.length})` : '更多操作 / 已禁用图片恢复区';
+    refreshHeaderStatus();
+    if (detail && selected.size) append(batchBar,el('span',`已选 ${selected.size} 张`),button('移到最前',() => save({...local,ordered:[...local.ordered.filter(n => selected.has(n)),...local.ordered.filter(n => !selected.has(n))]})),button('移到末尾',() => save({...local,ordered:reorder(local.ordered,selected,null)})),button('批量禁用',() => { const moving = local.ordered.filter(n => selected.has(n)); choose([]); return save({...local,ordered:local.ordered.filter(n => !moving.includes(n)),disabled:[...local.disabled,...moving]}); }),button('取消选择',() => { choose([]); draw(); }));
+    const shown = detail ? local.ordered : local.ordered.slice(0,5);
+    shown.forEach((name,index) => {
+      if (!infos.has(name)) return;
+      enabled.appendChild(shownCard(name, index));
     });
     if (!detail) for (let i = shown.length; i < 5; i++) { const slot = el('div',undefined,'empty-slot'); append(slot,el('span','#' + (i + 1) + ' 空槽'),picker(slot,target,'补图')); dropArea(slot,target,{mode:'append'},null,'drop-replace',poolCrossDrop); enabled.appendChild(slot); }
     const extras = detail ? [] : local.ordered.slice(5);
@@ -491,6 +598,13 @@ function renderOrdered(row, module, parent) {
     if (local.untracked.length) bar(unconfirmed,button('确认全部新图并启用',() => save({...local,ordered:[...local.ordered,...local.untracked],untracked:[]})));
     if (detail) { drawPhone(); phone.scrollTop = phoneScroll; }
   }
+  box._syncOrderResult = nextRow => {
+    if (!detail && (itemPool(nextRow)[module] || []).length > 0 && ((nextRow.modules[module].ordered_files.length < 5) !== initialCanPlaceMain)) return false;
+    currentRow = nextRow; value = nextRow.modules[module];
+    refreshHeaderStatus();
+    if (detail) drawPhone();
+    return true;
+  };
   draw();
 }
 function mediaCard(info, skipRatioWarn = false) {
@@ -508,31 +622,41 @@ function renderSingle(row, module, parent) {
   const thumb = el('div',undefined,'single-thumb' + (file ? '' : ' empty-slot')), infoBox = el('div',undefined,'single-info');
   if (file) {
     const n = image(file); n.addEventListener('click',() => openLightbox(file)); thumb.appendChild(n);
-    append(infoBox,el('p',file.name,'card-name'),el('p',`${file.width || '?'} × ${file.height || '?'} · ${file.format || '?'} · ${Math.max(1,Math.round((file.bytes || 0) / 1024))} KB`,'card-meta'),el('p','点击缩略图放大 · 拖入单张图片直接替换','hint'));
+    append(infoBox,el('p',file.name,'card-name'),el('p',`${file.width || '?'} × ${file.height || '?'} · ${file.format || '?'} · ${Math.max(1,Math.round((file.bytes || 0) / 1024))} KB`,'card-meta'),el('p','点击缩略图放大 · 拖入单张图片或备选卡直接替换','hint'));
     if (!file.ratio_ok || file.error) append(infoBox,el('p',file.error || '尺寸比例不合格','warning card-warn'));
   } else {
     thumb.textContent = '空槽\n拖入';
     append(infoBox,el('p','当前无长图 · 跑批自动跳过','hint'),el('p','拖入单张竖长图或点右上「导入图片」','hint'));
   }
-  dropArea(body,target,{single:true}); append(body,thumb,infoBox); box.appendChild(body);
+  const longCrossDrop = payload => {
+    if (payload.module !== 'pool_long_image' || !Array.isArray(payload.relpaths) || payload.relpaths.length !== 1) return;
+    return mutate(target, 'place', {assignments:[{relpath: payload.relpaths[0], target_module:'long_image', replace:!!file}]});
+  };
+  dropArea(body,target,{single:true}, null, 'drop-replace', longCrossDrop); append(body,thumb,infoBox); box.appendChild(body);
   if (module === 'long_image') {
     const longPool = itemPool(row).long_image || [];
     if (longPool.length) {
       const v = view(row), drawer = el('details', undefined, 'more candidate-drawer');
-      drawer.open = v.poolOpen.long_image !== undefined ? v.poolOpen.long_image : !file;
+      drawer.open = v.poolOpen.long_image !== undefined ? v.poolOpen.long_image : true;
       drawer.addEventListener('toggle', () => { v.poolOpen.long_image = drawer.open; });
-      append(drawer, el('summary', `长图候选 (${longPool.length} 张 · 优先 2160 / 2:3)`));
+      append(drawer, el('summary', `长图备选图池 (${longPool.length} 张 · 仅 2:3 比例)`));
       const grid = el('div', undefined, 'reserve');
       longPool.forEach(info => {
-        const card = mediaCard(info); card.querySelector('img').addEventListener('click', () => openLightbox(info));
+        const card = mediaCard(info); card.draggable = true; card.dataset.relpath = info.relpath;
+        card.querySelector('img').addEventListener('click', () => openLightbox(info));
+        card.addEventListener('dragstart', event => {
+          draggingModule = 'pool_long_image';
+          event.dataTransfer.setData(INTERNAL, JSON.stringify({scope:target.scope, folder_name:target.folder_name, module:'pool_long_image', relpaths:[info.relpath]}));
+          event.dataTransfer.effectAllowed = 'copyMove';
+        });
+        card.addEventListener('dragend', () => { draggingModule = ''; });
         append(card, el('p', `${info.named_long ? '2160/长图命名 · ' : ''}来源：${info.source_folder || '根目录'}`, 'hint card-meta'));
-        const actions = [];
-        if (!file) actions.push(button('设为长图', () => mutate(target, 'place', {assignments:[{relpath:info.relpath, target_module:'long_image'}]})));
-        actions.push(button('放大', () => openLightbox(info)));
-        bar(card, ...actions);
+        bar(card,
+          busyButton(file ? '替换长图' : '设为长图', () => mutate(target, 'place', {assignments:[{relpath:info.relpath, target_module:'long_image', replace:!!file}]})),
+          button('放大', () => openLightbox(info)));
         grid.appendChild(card);
       });
-      if (file) drawer.appendChild(el('p', '已有正式长图，如需更换请先清空长图或拖入新图直接替换。', 'hint'));
+      if (file) drawer.appendChild(el('p', '点击「替换长图」或拖入上方即可替换，被换下的长图会保留在备选池中。', 'hint'));
       drawer.appendChild(grid); box.appendChild(drawer);
     }
   }
@@ -686,15 +810,17 @@ function renderSKU(row, parent) {
   if (!colors.length && !value.files.length) append(box,el('p','可点「从后台读 SKU」、导入欢乐逛/千牛商品表，或在上方手动输入本款 SKU 名称，再从上方主图点选配图。','hint'));
   else if (colors.length && unmatched.length) append(box,el('p',`未匹配目标 SKU 名称：${unmatched.map(info => info.name).join('、')}`,'warning'));
   else if (!colors.length && unmatched.length) append(box,el('p','尚未录入目标 SKU 名称，以上为本地已有 SKU 图；可在下方校正颜色名。','hint'));
-  const mappings = [], mapSources = [...value.files,...(row.loose_files || []).filter(info => ['JPEG','PNG'].includes(info.format))];
-  const more = el('details',undefined,'more'), mapGrid = el('div',undefined,'sku-map-grid');
-  append(more,el('summary',`已有图映射校正 / 散落图转 SKU (${mapSources.length})`),mapGrid);
-  mapSources.forEach(info => {
-    const card = mediaCard(info), field = input('','精确颜色名'); field.setAttribute('list','sku-colors');
-    append(card,field,el('p',`当前：${info.color_name || '散落图'}`,'hint')); mapGrid.appendChild(card); mappings.push({info,field});
-  });
-  if (mappings.length) bar(more,button('应用 SKU 映射校正',() => { const chosen = mappings.filter(v => v.field.value); chosen.forEach(({field}) => { const problem = colorProblem(field.value,colors); if (problem) throw new Error(problem); }); return mutate(target,'sku',{mappings:chosen.map(({info,field}) => ({source_relpath:info.relpath,color_name:field.value}))}); }));
-  box.appendChild(more);
+  const mappings = [], mapSources = [...value.files];
+  if (mapSources.length) {
+    const more = el('details',undefined,'more'), mapGrid = el('div',undefined,'sku-map-grid');
+    append(more,el('summary',`已有 SKU 图颜色名校正 (${mapSources.length})`),mapGrid);
+    mapSources.forEach(info => {
+      const card = mediaCard(info), field = input('','精确颜色名'); field.setAttribute('list','sku-colors');
+      append(card,field,el('p',`当前：${info.color_name || info.name}`,'hint')); mapGrid.appendChild(card); mappings.push({info,field});
+    });
+    bar(more,button('应用 SKU 映射校正',() => { const chosen = mappings.filter(v => v.field.value); chosen.forEach(({field}) => { const problem = colorProblem(field.value,colors); if (problem) throw new Error(problem); }); return mutate(target,'sku',{mappings:chosen.map(({info,field}) => ({source_relpath:info.relpath,color_name:field.value}))}); }));
+    box.appendChild(more);
+  }
 }
 function renderChart(row, parent) {
   const box = panel('尺码表 · 提取截图',parent,'size_chart'), value = row.modules.size_chart, target = frozenTarget(row,'size_chart'); status(box,value);
@@ -778,6 +904,7 @@ $('sync-tasks').addEventListener('click',() => run(async () => { const r = await
 $('clear-conflict').addEventListener('click',() => run(async () => { if (confirm('确认已逐项核对冲突路径、正式素材与 .originals/ 留底？解除锁定不会自动修复磁盘文件。')) { await globalWrite('clear_conflict'); errorVisible = false; message('已解除冲突锁定，请重新预检。'); } }));
 $('catalog-file').addEventListener('change',() => run(async () => { const file = $('catalog-file').files[0]; if (!file) return; if (file.size > 16 * 1024 * 1024) throw new Error('商品表不能超过 16MB'); const content = await readBase64(file); const r = await globalWrite('catalog_import',{filename:file.name,content_base64:content}); message(`已导入 ${r.imported} 条。\n${(r.warnings || []).join('\n')}`); $('catalog-file').value = ''; }));
 window.addEventListener('beforeunload',event => { if (queue.length) { event.preventDefault(); event.returnValue = ''; } });
+window.addEventListener('dragend', () => { draggingModule = ''; });
 window.addEventListener('dragover',event => { if (isExternal(event)) { event.preventDefault(); event.dataTransfer.dropEffect = 'none'; } });
-window.addEventListener('drop',event => { if (isExternal(event)) { event.preventDefault(); message('请将图片拖入具体模块槽位、卡片或追加区（主图视频与只读色槽不支持拖入）。',true); } });
+window.addEventListener('drop',event => { draggingModule = ''; if (isExternal(event)) { event.preventDefault(); message('请将图片拖入具体模块槽位、卡片或追加区（主图视频与只读色槽不支持拖入）。',true); } });
 run(refresh);

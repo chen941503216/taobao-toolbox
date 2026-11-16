@@ -93,10 +93,14 @@ def test_designer_package_detail_alias_and_batch_auto_organize(tmp_path):
 def test_over_five_same_dir_not_auto_crammed_and_same_width_custom_detail_group_detected(tmp_path):
     root = tmp_path / "materials"
     item = root / "270272 耳饰"
-    # 根目录 6 张 1:1 无法无歧义选 5 张
+    # 超过 5 张的 1:1 候选（含错命名为 2160 的 1:1 图及 9:16 竖图原片）
     for i in range(1, 4):
         _pic(item / f"金色{i}.jpg", (200, 200))
         _pic(item / f"银色{i}.jpg", (200, 200))
+    _pic(item / "2160_square.jpg", (300, 300))  # 虽含 2160，但实际为 1:1，绝不进长图备选
+    _pic(item / "竖图_raw.jpg", (230, 409))     # 虽含 竖图，但实际为 9:16，只能进 other 参考原片
+    _pic(item / "商品图/2160.jpg", (300, 450))
+    _pic(item / "高清/long_23.jpg", (200, 300))
     # 自定义目录名「切片」：同宽 150px、多高度、其中 1 张恰好 3:4
     for name, size in [
         ("slice_1.jpg", (150, 40)),
@@ -111,7 +115,11 @@ def test_over_five_same_dir_not_auto_crammed_and_same_width_custom_detail_group_
     assert len(view["candidate_pool"]["detail_groups"]) == 1
     assert view["candidate_pool"]["detail_groups"][0]["folder"] == "切片"
     assert view["candidate_pool"]["images_34"] == []  # 3:4 详情切片未被拆去主图
-    assert len(view["candidate_pool"]["images_11"]) == 6
+    # 严格按比例分池：2160_square.jpg 进 images_11，竖图_raw.jpg 进 other，long_image 只包含严格 2:3 图
+    assert {c["name"] for c in view["candidate_pool"]["long_image"]} == {"2160.jpg", "long_23.jpg"}
+    assert all(c["ratio_ok"] for c in view["candidate_pool"]["long_image"])
+    assert {c["name"] for c in view["candidate_pool"]["other"]} == {"竖图_raw.jpg"}
+    assert len(view["candidate_pool"]["images_11"]) == 7
 
     res = ws.auto_organize_item(item.name)
     # 同宽详情组自动归入 详情图/（且 PNG 自动转白底真 JPG）
@@ -119,16 +127,36 @@ def test_over_five_same_dir_not_auto_crammed_and_same_width_custom_detail_group_
     assert res["modules"]["detail"]["ordered_files"] == ["slice_1.jpg", "slice_2.jpg", "slice_3.jpg", "slice_4.jpg"]
     assert not (item / "切片/slice_4.png").exists()
     assert any(p.name.endswith("slice_4.png") for p in (item / ".originals").iterdir())
-    # 超 5 张同目录 1:1 不硬塞进主图1x1
-    assert res["modules"]["images_11"]["status"] == "no_material"
+    # 超过 5 张同比例 1:1 自动填满前 5 槽，剩余留在 1:1 备选池；长图优先选中 2160.jpg
+    assert res["modules"]["images_11"]["status"] == "ready"
+    assert len(res["modules"]["images_11"]["ordered_files"]) == 5
+    assert len(res["candidate_pool"]["images_11"]) == 2
+    assert res["modules"]["long_image"]["status"] == "ready"
+    assert (item / "长图.jpg").is_file()
+    assert [c["name"] for c in res["candidate_pool"]["long_image"]] == ["long_23.jpg"]
 
-    # 人工点选两张入主图1x1
-    placed = ws.place_candidates(item.name, [
-        {"relpath": "金色1.jpg", "target_module": "images_11"},
-        {"relpath": "银色1.jpg", "target_module": "images_11"},
-    ])
-    assert placed["modules"]["images_11"]["status"] == "ready"
-    assert placed["modules"]["images_11"]["ordered_files"] == ["金色1.jpg", "银色1.jpg"]
+    # 使用备选图替换第 3 槽主图：原第 3 张保留到 备选/ 并回到 1:1 备选池，位置 #3 不变
+    third_name = res["modules"]["images_11"]["ordered_files"][2]
+    swap_cand = res["candidate_pool"]["images_11"][0]["relpath"]
+    swapped = ws.place_candidates(item.name, [{
+        "relpath": swap_cand,
+        "target_module": "images_11",
+        "replace_file": third_name,
+    }])
+    assert swapped["modules"]["images_11"]["ordered_files"][2] == Path(swap_cand).name
+    assert (item / "备选" / third_name).is_file()
+    assert any(c["relpath"] == f"备选/{third_name}" for c in swapped["candidate_pool"]["images_11"])
+
+    # 一键替换长图：旧 长图.jpg 退回 备选/ 并留在长图备选池
+    swapped_long = ws.place_candidates(item.name, [{
+        "relpath": "高清/long_23.jpg",
+        "target_module": "long_image",
+        "replace": True,
+    }])
+    assert swapped_long["modules"]["long_image"]["status"] == "ready"
+    assert (item / "长图.jpg").is_file() and not (item / "高清/long_23.jpg").exists()
+    assert (item / "备选/长图.jpg").is_file()
+    assert [c["relpath"] for c in swapped_long["candidate_pool"]["long_image"]] == ["备选/长图.jpg"]
 
 
 def test_place_candidates_rejects_duplicate_and_managed_files_and_supports_webp(tmp_path):
@@ -441,5 +469,242 @@ def test_live_sku_sync_readonly_gates_pacing_and_checkpoint_recovery(tmp_path, m
         done_res = json.loads(body)
         assert done_res["already_complete"] is True and done_res["skipped_count"] == 1
         assert len(driver.calls) == calls_before
+    finally:
+        service.close().result(timeout=10)
+
+
+def test_thumbnail_endpoint_cache_headers_lock_freedom_and_exif_rgba(tmp_path, memory_http):
+    import io
+    from urllib.parse import quote
+    from toolbox.organizer.server import OrganizerServer
+
+    root = tmp_path / "materials"
+    space = tmp_path / "space"
+    space.mkdir()
+    folder = root / "1000000000301_测试大图"
+    (folder / "主图1x1").mkdir(parents=True)
+    # 旋转 EXIF JPG 与带透明通道的 RGBA PNG
+    exif = Image.Exif()
+    exif[274] = 6  # 旋转 90 度：原始 1000x800，视觉尺寸 800x1000
+    Image.new("RGB", (1000, 800), (20, 90, 160)).save(folder / "主图1x1/rot.jpg", format="JPEG", exif=exif)
+    Image.new("RGBA", (900, 900), (255, 0, 0, 0)).save(folder / "主图1x1/alpha.png", format="PNG")
+
+    srv = OrganizerServer(root, space)
+    try:
+        rot_q = quote(f"{folder.name}/主图1x1/rot.jpg", safe="")
+        alpha_q = quote(f"{folder.name}/主图1x1/alpha.png", safe="")
+
+        # 无 v 参数仍保留 no-store；带 v 参数返回 private immutable 缓存头
+        s_plain, h_plain, b_plain = request(srv, path=f"/image?path={rot_q}")
+        assert s_plain == 200 and h_plain["Cache-Control"] == "no-store"
+
+        s_thumb, h_thumb, b_thumb = request(srv, path=f"/image?path={rot_q}&v=1_1&w=320")
+        assert s_thumb == 200 and h_thumb["Cache-Control"] == "private, max-age=3600, immutable"
+        assert h_thumb["Content-Type"] == "image/jpeg"
+        with Image.open(io.BytesIO(b_thumb)) as im:
+            assert im.width <= 320 and im.height > im.width  # EXIF 已转正为竖图
+
+        # RGBA PNG 缩略图安全合成为白底 JPEG
+        s_png, h_png, b_png = request(srv, path=f"/image?path={alpha_q}&v=1_2&w=750")
+        assert s_png == 200 and h_png["Content-Type"] == "image/jpeg"
+        with Image.open(io.BytesIO(b_png)) as im:
+            assert im.width == 750 and im.getpixel((0, 0)) >= (250, 250, 250)
+
+        # 非法缩略尺寸与多余参数拒绝 400
+        assert request(srv, path=f"/image?path={rot_q}&w=999")[0] == 400
+        assert request(srv, path=f"/image?path={rot_q}&w=320&extra=1")[0] == 400
+
+        # 证明 /image 不被 server._lock 阻塞（无锁并行读取）
+        import threading
+        srv._lock.acquire()
+        results = []
+        try:
+            t = threading.Thread(target=lambda: results.append(request(srv, path=f"/image?path={rot_q}&v=1_1&w=320")[0]))
+            t.start()
+            t.join(timeout=2)
+            assert not t.is_alive() and results == [200]
+        finally:
+            srv._lock.release()
+    finally:
+        srv.close()
+
+
+def test_move_cache_inheritance_and_single_inspect_per_write(tmp_path, monkeypatch):
+    from toolbox.organizer.server import OrganizerServer
+    from toolbox.materials import precheck as precheck_mod
+
+    root = tmp_path / "materials"
+    space = tmp_path / "space"
+    space.mkdir()
+    folder = root / "1000000000302_缓存继承"
+    folder.mkdir(parents=True)
+    _pic(folder / "1.jpg", (400, 400))
+    _pic(folder / "2.jpg", (400, 400))
+
+    srv = OrganizerServer(root, space)
+    try:
+        # 相同素材根目录 configure / open 复用同一个 MaterialWorkspace 与缓存
+        ws_before = srv.workspace
+        srv.configure(root, space, "店铺2")
+        assert srv.workspace is ws_before
+
+        st = srv.perform("state", {}, readonly=True)
+        rev = st["items"][0]["revision"]
+
+        inspect_calls = []
+        orig_inspect = ws_before.inspect_item
+        def tracked_inspect(*args, **kwargs):
+            inspect_calls.append(args[0])
+            return orig_inspect(*args, **kwargs)
+        monkeypatch.setattr(ws_before, "inspect_item", tracked_inspect)
+
+        precheck_calls = []
+        orig_precheck = ws_before.prechecker
+        def tracked_precheck(task):
+            precheck_calls.append(task.material_dir.name)
+            return orig_precheck(task)
+        monkeypatch.setattr(ws_before, "prechecker", tracked_precheck)
+
+        # 单次 place_candidates：_revision_guard 走 item_revision，server.perform 命中 (folder, rev) 视图缓存，prechecker 只跑 1 次！
+        placed = srv.perform("place", {
+            "scope": srv.scope,
+            "folder_name": folder.name,
+            "expected_revision": rev,
+            "assignments": [{"relpath": "1.jpg", "target_module": "images_11"}],
+        })
+        assert len(precheck_calls) == 1
+        assert len(inspect_calls) >= 1
+
+        # 从 主图1x1 -> order 调序也只跑 1 次 prechecker；且被移动图片已继承 check_image 结果不重复全像素解码
+        precheck_calls.clear()
+        decoded_moves = []
+        orig_check_img = precheck_mod._check_image
+        def tracked_check(path, settings):
+            decoded_moves.append(path.name)
+            return orig_check_img(path, settings)
+        monkeypatch.setattr(precheck_mod, "_check_image", tracked_check)
+
+        # 再放入 2.jpg 后调序：2.jpg 首次入槽解码 1 次，之后调序因 hash_cache 命中不再重解码 1.jpg / 2.jpg
+        placed2 = srv.perform("place", {
+            "scope": srv.scope,
+            "folder_name": folder.name,
+            "expected_revision": placed["revision"],
+            "assignments": [{"relpath": "2.jpg", "target_module": "images_11"}],
+        })
+        assert decoded_moves == ["2.jpg"]
+        decoded_moves.clear()
+        reordered = srv.perform("order", {
+            "scope": srv.scope,
+            "folder_name": folder.name,
+            "module": "images_11",
+            "ordered_files": ["2.jpg", "1.jpg"],
+            "disabled_files": [],
+            "expected_revision": placed2["revision"],
+        })
+        assert reordered["modules"]["images_11"]["ordered_files"] == ["2.jpg", "1.jpg"]
+        assert decoded_moves == []
+    finally:
+        srv.close()
+
+
+def test_open_organizer_auto_populates_respects_clear_and_supports_single_item_root(tmp_path, memory_http):
+    from urllib.parse import quote
+    from .test_phase6a_service import service_factory
+
+    # 1) 汇总根目录打开即自动填充空槽；清空后保留记录不再回填，仅单款强制「按比例归位」时重填
+    batch_root = tmp_path / "10月23日开价新品"
+    item = batch_root / "270176 枫糖裤"
+    for i in range(1, 6):
+        _pic(item / f"商品图/d{i}.jpg", (300, 300), color=(200, 10, 10))
+        _pic(item / f"商品图/1920-{i}.jpg", (300, 400))
+    _pic(item / "商品图/2160.jpg", (200, 300))
+    for i in range(1, 6):
+        _pic(item / f"原片_{i}.jpg", (400, 400), color=(10, 10, 200))
+    for i, size in enumerate([(150, 40), (150, 90), (150, 120), (150, 60)], 1):
+        _pic(item / f"详情/dt_{i}.jpg", size)
+
+    # 2) 直接打开单品目录也能正确识别、优先选商品图/并支持绑定 ID 与任务同步
+    single_root = tmp_path / "270225 单品直开"
+    for i in range(1, 6):
+        _pic(single_root / f"商品图/s{i}.jpg", (300, 300), color=(20, 180, 20))
+    _pic(single_root / "原片_extra.jpg", (400, 400), color=(90, 90, 90))
+    _pic(single_root / "高清/raw.jpg", (230, 409))
+    for i, size in enumerate([(150, 50), (150, 80)], 1):
+        _pic(single_root / f"详情/x{i}.jpg", size)
+
+    from toolbox.gui.service import ToolboxService
+    service = ToolboxService(
+        tmp_path / "data",
+        session_factory=Session,
+        engine_options={"lock_path": tmp_path / "machine.lock"},
+        browser_opener=Mock(),
+    )
+    service.ready.result(timeout=10)
+    try:
+        cmd(service, "open_organizer", root=str(batch_root))
+        srv = service._organizer
+        st = json.loads(request(srv)[2])
+        row = st["items"][0]
+        assert row["modules"]["images_11"]["ordered_files"] == [f"d{i}.jpg" for i in range(1, 6)]
+        assert len(row["modules"]["images_34"]["ordered_files"]) == 5
+        assert row["modules"]["long_image"]["status"] == "ready"
+        assert row["modules"]["detail"]["status"] == "ready"
+        assert len(row["candidate_pool"]["images_11"]) == 5
+
+        # 主动清空 1:1 模块后，重新打开或整批归位都不会偷偷回填
+        st_clr, _, body_clr = request(srv, "POST", "/api/clear", {
+            "scope": srv.scope, "folder_name": item.name, "module": "images_11",
+            "expected_revision": row["revision"], "op_id": "op-clr-1",
+        })
+        assert st_clr == 200
+        cleared = json.loads(body_clr)
+        assert "images_11" in cleared["cleared_modules"]
+        assert cleared["modules"]["images_11"]["status"] == "no_material"
+
+        cmd(service, "open_organizer", root=str(batch_root))
+        st_reopen = json.loads(request(srv)[2])
+        assert st_reopen["items"][0]["modules"]["images_11"]["status"] == "no_material"
+
+        # 显式单款按比例归位 (force=True) 应重新填充并清除 cleared 标记
+        st_force, _, body_force = request(srv, "POST", "/api/auto_organize", {
+            "scope": srv.scope, "folder_name": item.name,
+            "expected_revision": st_reopen["items"][0]["revision"], "op_id": "op-force-1",
+        })
+        assert st_force == 200
+        forced = json.loads(body_force)
+        assert forced["modules"]["images_11"]["status"] == "ready"
+        assert forced["cleared_modules"] == []
+
+        # 打开单品直开目录：只产出 1 款，优先级商品图 > 根目录，仅允许同比例入池，/image 与绑定、同步任务全链路正常
+        cmd(service, "open_organizer", root=str(single_root))
+        assert srv.workspace.single_item_mode is True
+        single_state = json.loads(request(srv)[2])
+        assert len(single_state["items"]) == 1
+        srow = single_state["items"][0]
+        assert srow["folder_name"] == single_root.name
+        assert srow["modules"]["images_11"]["ordered_files"] == [f"s{i}.jpg" for i in range(1, 6)]
+        assert [c["relpath"] for c in srow["candidate_pool"]["images_11"]] == ["原片_extra.jpg"]
+        assert [c["relpath"] for c in srow["candidate_pool"]["other"]] == ["高清/raw.jpg"]
+        assert srow["modules"]["detail"]["ordered_files"] == ["x1.jpg", "x2.jpg"]
+
+        img_url = srow["modules"]["images_11"]["files"][0]["url"]
+        img_status, _, _ = request(srv, path=img_url + "&w=320")
+        assert img_status == 200
+
+        st_bind, _, body_bind = request(srv, "POST", "/api/bind", {
+            "scope": srv.scope, "folder_name": single_root.name, "item_id": ITEM_ID,
+            "note": "单品直开款", "expected_revision": srow["revision"], "op_id": "op-s-bind",
+        })
+        assert st_bind == 200
+        bound_single = json.loads(body_bind)
+        assert bound_single["bound"] is True and bound_single["item_id"] == ITEM_ID
+        assert bound_single["folder_name"] == single_root.name and single_root.is_dir()
+
+        sync_res = cmd(service, "organizer_sync_tasks")
+        assert sync_res["imported"] == 1
+        from toolbox.state import StateStore
+        with StateStore(service.db_path, readonly=True) as store:
+            tasks = store.list_tasks()
+            assert len(tasks) == 1 and tasks[0].item_id == ITEM_ID and tasks[0].material_dir == single_root.resolve()
     finally:
         service.close().result(timeout=10)

@@ -608,16 +608,27 @@ class ToolboxService:
             root = args.get("root") or self._read_settings()["material_root"]
             if not root:
                 raise ValueError("请先选择素材根目录")
-            workspace = MaterialWorkspace(root)
+            target_root = Path(root).expanduser().absolute()
+            if (self._organizer is not None and ".." not in target_root.parts
+                    and self._organizer.workspace.root == target_root):
+                checked_path(target_root, target_root, directory=True)
+                workspace = self._organizer.workspace
+                workspace._cleanup_expired_stages()
+            else:
+                workspace = MaterialWorkspace(root)
             with SingleInstanceLock(self._engine.lock_path):
                 sync_catalog_from_space(self.data_path)
                 if self._organizer is None:
                     self._organizer = OrganizerServer(workspace.root, self.data_path,
                         space_name=self._organizer_space_name(), write_guard=self._organizer_write_guard,
                         on_mutated=self._organizer_mutated, sync_tasks=self._organizer_sync_tasks,
-                        request_handler=self._organizer_http_request)
+                        request_handler=self._organizer_http_request, workspace=workspace)
                 else:
-                    self._organizer.configure(workspace.root, self.data_path, self._organizer_space_name())
+                    self._organizer.configure(workspace.root, self.data_path, self._organizer_space_name(), workspace=workspace)
+                if (self._organizer_write_guard() is None
+                        and not self._organizer.has_active_uploads()
+                        and not self._organizer.has_rollback_conflicts()):
+                    workspace.batch_auto_organize()
                 self._save_settings({"material_root": str(workspace.root)})
                 self._precheck = None
             self._organizer_jobs += 1

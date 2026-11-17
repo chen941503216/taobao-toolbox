@@ -102,6 +102,7 @@ def _events(event):
 
 def _confirm(evidence):
     print("宝贝 {} 已通过提交前核对：".format(evidence["item_id"]))
+    print("店铺智能优惠：" + ("开启（需本人已在千牛同意平台协议）" if evidence.get("smart_discount") == "enable" else "放弃机会"))
     for module in evidence["modules"]:
         print("  {}：核对通过；留底 {}".format(
             MODULE_LABELS[module["module"]], module.get("baseline_path", "")))

@@ -49,6 +49,9 @@ class Leaf:
     async def get_attribute(self, name):
         return self.value
 
+    async def all_text_contents(self):
+        return [str(self.value)] * self.n
+
 
 class Row:
     def __init__(self, color='白色', image=None, empty=1):
@@ -59,8 +62,12 @@ class Row:
             return Leaf(value=self.color)
         if selector == sku.COLOR_IMAGE:
             return Leaf(count=int(self.image is not None), value=self.image)
-        if selector == '.sell-color-option-image-empty':
+        if selector == sku.COLOR_EMPTY:
             return Leaf(count=self.empty)
+        if selector == sku.COLOR_UPLOAD:
+            return Leaf(count=1)
+        if selector in (sku.COLOR_ENTRY, sku.COLOR_BADGE):
+            return Leaf(count=0)
         raise AssertionError(selector)
 
 

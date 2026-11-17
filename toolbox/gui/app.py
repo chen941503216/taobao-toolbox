@@ -13,7 +13,7 @@ from toolbox.gui.presentation import (
     plan_to_form, task_row, validate_attention_action,
     import_result_text, pacing_warnings, PACING_FIELDS,
     EventLogFormatter, batch_result_text, recent_event_lines, run_status_text,
-    PRECHECK_FILTER_LABELS, precheck_groups,
+    PRECHECK_FILTER_LABELS, precheck_groups, SMART_DISCOUNT_LABELS,
 )
 from toolbox.gui.mode_policy import (
     REAL_MODE_CONFIRMATION, mode_identity, filter_real_plan, validate_mode_plan,
@@ -492,7 +492,9 @@ class ToolboxApp:
             self.module_checks[module] = control
         self.mode_var = tk.StringVar(value="逐品确认")
         self.no_entry_var = tk.StringVar(value="跳过并备注")
-        for label, var, values in (("运行模式", self.mode_var, list(MODES)), ("没有入口时", self.no_entry_var, ["跳过并备注", "中止这个链接"])):
+        self.smart_discount_var = tk.StringVar(value=SMART_DISCOUNT_LABELS["decline"])
+        for label, var, values in (("运行模式", self.mode_var, list(MODES)), ("没有入口时", self.no_entry_var, ["跳过并备注", "中止这个链接"]),
+                                   ("店铺智能优惠", self.smart_discount_var, list(SMART_DISCOUNT_LABELS.values()))):
             row = ttk.Frame(tab)
             row.pack(fill="x", pady=6)
             ttk.Label(row, text=label, width=18).pack(side="left")
@@ -535,6 +537,7 @@ class ToolboxApp:
             var.set(form["modules"][module])
         self.mode_var.set(next(k for k, v in MODES.items() if v == form["run_mode"]))
         self.no_entry_var.set("跳过并备注" if form["no_entry"] == "skip_note" else "中止这个链接")
+        self.smart_discount_var.set(SMART_DISCOUNT_LABELS[form["smart_discount"]])
         self.auto_var.set(False)
         self.plan_error.set("已取消尚未接入的模块：" + "、".join(MODULE_LABELS[m] for m in removed) if removed else "")
         self._invalidate()
@@ -542,6 +545,7 @@ class ToolboxApp:
     def _plan(self, for_run=False):
         form = {key: var.get() for key, var in self.form_vars.items()}
         form.update(modules={key: var.get() for key, var in self.module_vars.items()},
+                    smart_discount=next((key for key, label in SMART_DISCOUNT_LABELS.items() if label == self.smart_discount_var.get()), ""),
                     run_mode=MODES.get(self.mode_var.get(), ""),
                     no_entry={"跳过并备注": "skip_note", "中止这个链接": "abort_item"}.get(self.no_entry_var.get(), ""))
         try:
@@ -644,7 +648,7 @@ class ToolboxApp:
             self.precheck_result = result
             self._render_precheck()
             summary = result["summary"]
-            self.check_summary.set("共 {total} 个链接；可以跑 {runnable}；会跳过 {skipped}；不合格 {invalid}。素材改动后请重新预检，运行前引擎还会复查。".format(**summary))
+            self.check_summary.set("共 {total} 个链接；可以跑 {runnable}；会跳过 {skipped}；不合格 {invalid}。店铺智能优惠：{discount}。素材改动后请重新预检，运行前引擎还会复查。".format(discount=SMART_DISCOUNT_LABELS[context["plan"]["smart_discount"]], **summary))
             self.notebook.select(self.tabs["预检"])
             self.refresh()
         self._send("precheck", ready, **context)

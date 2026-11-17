@@ -99,6 +99,8 @@ class Page:
         return self.body
 
     async def evaluate(self, script, arg=None):
+        if 'toolbox-smart-discount-read' in script:
+            return []
         if script == legacy.CARD_IMAGE_SOURCES_JS:
             return {pair[0]: deepcopy(self.sources[module]) for module, pair in IMAGE_CARDS.items()
                     if self.sources[module] is not None}

@@ -974,7 +974,7 @@ async def risk_widget_visible(page) -> Optional[str]:
     return None
 
 
-async def selector_search(page, sel, word: str, wait: float = 2.5) -> None:
+async def selector_search(page, sel, word: str, wait: float = 2.5, *, search_box=None) -> None:
     """选择器内按图片名搜索（清空后输入 word 回车）。
     放慢、带随机停顿：2026-11-07 连续十几次快速搜索触发了图片搜索接口
     （picturecenter.console.file.query）的滑块验证。"""
@@ -983,7 +983,7 @@ async def selector_search(page, sel, word: str, wait: float = 2.5) -> None:
     if await sel.evaluate("() => { const w = document.querySelector('.J_MIDDLEWARE_FRAME_WIDGET, #baxia-dialog-content, #nc_wrapper');"
                           " return !!(w && w.getBoundingClientRect().height > 0); }"):
         raise AttentionRequired('captcha', '图片选择器上出现风控滑块：请在浏览器里人工处理后再继续，不要绕过')
-    box = await selector_search_box(sel)
+    box = search_box if search_box is not None else await selector_search_box(sel)
     await _sleep(random.uniform(1.0, 2.5))
     await box.click()
     await page.keyboard.press('ControlOrMeta+a')

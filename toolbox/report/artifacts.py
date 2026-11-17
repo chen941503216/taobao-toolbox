@@ -33,7 +33,8 @@ def atomic_target(path):
     temporary = Path(name)
     try:
         yield temporary
-        with temporary.open("rb") as stream:
+        # Windows 的 fsync/_commit 要求可写句柄；临时文件由本函数创建。
+        with temporary.open("r+b") as stream:
             os.fsync(stream.fileno())
         checked_path(path.parent, path)
         os.replace(str(temporary), str(path))

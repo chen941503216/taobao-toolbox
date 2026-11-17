@@ -52,6 +52,15 @@ class Page:
     async def wait_for_load_state(self, *args, **kwargs):
         pass
 
+    async def evaluate(self, script, arg=None):
+        if 'toolbox-smart-discount-read' in script:
+            return []  # 本组媒体事务夹具的商品没有智能优惠字段。
+        raise AssertionError('未定义的假页面脚本：' + script)
+
+    async def inner_text(self, selector):
+        assert selector == 'body'
+        return ''
+
     async def screenshot(self, path):
         self.calls.append(('screenshot', Path(path).name))
 

@@ -14,14 +14,20 @@ from .image_adapter import image_file_key, validate_image_names
 from .page_evidence import read_current_field, require_anchored_menu, validate_anchored_menu
 from task_runner.executors.taobao_list_real import (
     CARD_IMAGE_SOURCES_JS, guard_page, risk_widget_visible, selector_search,
+    SELECTOR_IMAGE_SEARCH,
 )
 
 
 COLOR_INPUT = 'input[placeholder="主色(必选)"]'
 FALLBACK_COLOR_INPUT = 'input:not([type]):not([placeholder*="备注"]),input[type="text"]:not([placeholder*="备注"])'
-COLOR_ROW = '.sell-color-item-wrap'
-COLOR_IMAGE = '.sell-color-option-image-upload img.image-item'
-COLOR_EMPTY = '.sell-color-option-image-empty'
+COLOR_ROW = '.sell-color-item-wrap:visible'
+COLOR_UPLOAD = '.sell-color-option-image-upload:visible'
+# 样式类不能证明图片身份；只在颜色行专用上传容器内读取活动图片，随后与模型核对。
+COLOR_IMAGE = '.sell-color-option-image-upload:visible img:visible'
+COLOR_EMPTY = '.sell-color-option-image-empty:visible'
+COLOR_ENTRY = '.sell-color-option-image-upload:visible .sell-color-option-image-entry:visible'
+COLOR_BADGE = '.sell-color-option-image-upload:visible .image-count-badge'
+COLOR_PANEL = '.sell-color-option-image-dropdown:visible'
 IMAGE_MENU = 'ul.sell-component-material-item-media-operator'
 COLOR_PROP = 'p-1627207'
 SALE_PROP_RE = re.compile(r'^p-[1-9][0-9]*$')
@@ -374,6 +380,9 @@ class SkuImageAdapter:
             if count > 1:
                 fail('页面颜色行输入框不唯一，停止换图')
             if count == 0:
+                # 尺码行也复用 wrapper；只有带图控件的行才参与通用文本输入回退。
+                if not await row.locator(COLOR_UPLOAD).count() and not await row.locator(COLOR_EMPTY).count():
+                    continue
                 candidates = row.locator(FALLBACK_COLOR_INPUT)
                 visible = [candidates.nth(i) for i in range(await candidates.count())
                            if await candidates.nth(i).is_visible()]
@@ -390,6 +399,18 @@ class SkuImageAdapter:
             image = row.locator(COLOR_IMAGE)
             empty = row.locator(COLOR_EMPTY)
             image_count, empty_count = await image.count(), await empty.count()
+            uploads = await row.locator(COLOR_UPLOAD).count()
+            entries = await row.locator(COLOR_ENTRY).count()
+            badges = await row.locator(COLOR_BADGE).all_text_contents()
+            evidence = '（可见图片 {}、空槽 {}、图片容器 {}、入口 {}、张数标记 {}）'.format(
+                image_count, empty_count, uploads, entries, [_diff_value(v.strip()) for v in badges])
+            if uploads > 1 or entries > 1:
+                fail('颜色 {} 的图片控件不唯一{}'.format(name, evidence), 'no_entry')
+            # 新 entry 是带张数信息的控件；缺标记或多图不能按一张缩略图推断。
+            # 活动容器内隐藏的徽标仍是数量证据，不能当成不存在。
+            if ((badges and (len(badges) != 1 or badges[0].strip() != '1' or image_count != 1))
+                    or (entries and image_count and not badges)):
+                fail('颜色 {} 的图片数量未确认是单图{}'.format(name, evidence), 'no_entry')
             if image_count == 0 and empty_count == 1 and await empty.is_visible():
                 src = None
             elif image_count == 1 and empty_count == 0 and await image.is_visible():
@@ -397,8 +418,9 @@ class SkuImageAdapter:
                 if not image_file_key(src):
                     fail('颜色 {} 的原图片身份无法确认'.format(name))
             else:
-                fail('颜色 {} 的图片或空槽入口未验证'.format(name), 'no_entry')
-            found[name] = {'row': row, 'image': image, 'empty': empty, 'url': src, 'key': image_file_key(src)}
+                fail('颜色 {} 的图片或空槽入口未验证{}'.format(name, evidence), 'no_entry')
+            found[name] = {'row': row, 'image': image, 'empty': empty, 'url': src, 'key': image_file_key(src),
+                           'image_route': 'panel' if entries else 'direct'}
         return found
 
     async def read(self):
@@ -486,7 +508,7 @@ class SkuImageAdapter:
         await self._check_other_media()
         return baseline
 
-    async def _new_selector(self, previous, *, batch=False):
+    async def _new_selector(self, previous, *, batch=False, panel=False):
         async def fresh_selector():
             fresh = [frame for frame in self.page.frames if not frame.is_detached()
                      and 'sucai-selector-ng/index' in frame.url
@@ -500,6 +522,10 @@ class SkuImageAdapter:
                 if batch:
                     known = (known and not frame.name and query.get('realTimeSelect') == ['true']
                              and query.get('realtime') == ['true'] and query.get('needClose') == ['false'])
+                elif panel:
+                    known = (known and frame.name == 'salePropsDropdownMain'
+                             and query.get('realTimeSelect') == ['false']
+                             and query.get('realtime') == ['true'] and query.get('needClose') == ['false'])
                 else:
                     known = known and frame.name == 'saleProps' and query.get('realTimeSelect') == ['false']
                 if not known:
@@ -509,7 +535,12 @@ class SkuImageAdapter:
         return await self._wait_until(fresh_selector, message='SKU 图片选择器未新建')
 
     async def _pick_image(self, frame, expected):
-        await selector_search(self.page, frame, expected['name'].rsplit('.', 1)[0])
+        if getattr(frame, 'name', '') == 'salePropsDropdownMain':
+            box = frame.locator(SELECTOR_IMAGE_SEARCH + ':visible')
+            await self._wait_until(lambda: self._button_ready(box), message='SKU 主图图片搜索框未就绪')
+            await selector_search(self.page, frame, expected['name'].rsplit('.', 1)[0], search_box=box)
+        else:
+            await selector_search(self.page, frame, expected['name'].rsplit('.', 1)[0])
         await self._check()
         cards = frame.locator('[class*="PicList_PicturesShow_main-show"]:visible')
         matches = []
@@ -647,17 +678,25 @@ class SkuImageAdapter:
         entry = before[color]
         if entry['key'] is None:
             return await self._add_empty_color(color, expected, before)
-        menu = await require_anchored_menu(self.page, entry['image'], IMAGE_MENU,
-                                           expected_src=entry['url'])
+        panel_mode = entry.get('image_route') == 'panel'
+        target, source, body_before = entry['image'], entry['url'], None
+        if panel_mode:
+            target, source, body_before = await self._open_main_panel(color, entry['key'])
+            if {k: v['url'] for k, v in (await self._visible_rows(self.scope)).items()} != {k: v['url'] for k, v in before.items()}:
+                fail('打开 SKU 图片面板时颜色图片发生变化')
+        menu = await require_anchored_menu(self.page, target, IMAGE_MENU, expected_src=source)
         previous = tuple(self.page.frames)
         await self._check()
-        menu = await validate_anchored_menu(self.page, entry['image'], IMAGE_MENU,
-                                            expected_src=entry['url'])
+        if panel_mode:
+            _, current_src, current_body = await self._read_main_panel(color, entry['key'])
+            if current_src != source or current_body != body_before:
+                fail('SKU 主图菜单点击前面板内容发生变化')
+        menu = await validate_anchored_menu(self.page, target, IMAGE_MENU, expected_src=source)
         action = menu.get_by_role('menuitem', name='替换', exact=True)
         if await action.count() != 1:
             fail('SKU 替换菜单项不唯一')
         await action.click()
-        frame = await self._new_selector(previous)
+        frame = await self._new_selector(previous, panel=True) if panel_mode else await self._new_selector(previous)
         await self._pick_image(frame, expected)
         pending = await self._visible_rows(self.scope)
         if {k: v['url'] for k, v in pending.items()} != {k: v['url'] for k, v in before.items()}:
@@ -677,6 +716,67 @@ class SkuImageAdapter:
             return True
         await self._wait_until(applied, message='SKU 替换后选择器未关闭或目标颜色未回填')
         await self._check_color_change(color, expected, before)
+        if panel_mode:
+            _, _, body_after = await self._open_main_panel(color, expected['key'])
+            if body_after != body_before:
+                fail('替换 SKU 主图时上身图发生变化')
+
+    async def _open_main_panel(self, color, expected_key):
+        """按当前颜色控件分流；展开已探查的二级面板，不按店铺或失败回退猜测。"""
+        await self._check()
+        rows = await self._visible_rows(self.scope)
+        if color not in rows or rows[color]['key'] != expected_key or rows[color].get('image_route') != 'panel':
+            fail('SKU 图片面板入口身份已变化')
+        trigger = rows[color]['row'].locator(COLOR_ENTRY)
+        await trigger.scroll_into_view_if_needed()
+        await trigger.hover()
+        panel = self.page.locator(COLOR_PANEL)
+        await self._wait_until(lambda: self._unique(panel), message='SKU 主图面板未打开')
+        return await self._read_main_panel(color, expected_key)
+
+    async def _read_main_panel(self, color, expected_key):
+        """同一颜色入口展开、面板贴边、主图键一致三重证明；上身图只留底。"""
+        await self._check()
+        rows = await self._visible_rows(self.scope)
+        if color not in rows or rows[color]['key'] != expected_key:
+            fail('SKU 面板所属颜色图片已变化')
+        trigger = rows[color]['row'].locator(COLOR_ENTRY)
+        panel = self.page.locator(COLOR_PANEL)
+        if await trigger.count() != 1 or await panel.count() != 1 or await trigger.get_attribute('aria-expanded') != 'true':
+            fail('SKU 图片面板与当前颜色入口不匹配')
+        a, b = await trigger.bounding_box(), await panel.bounding_box()
+        if (not a or not b or min(a['width'], a['height'], b['width'], b['height']) <= 0
+                or min(abs(a['x'] - b['x']), abs(a['x'] + a['width'] - b['x'] - b['width'])) > 12
+                or min(abs(a['y'] + a['height'] - b['y']), abs(b['y'] + b['height'] - a['y'])) > 12):
+            fail('SKU 图片面板不在当前颜色入口锚点')
+        sections = panel.locator(':scope > .dropdown-section')
+        main, body = None, None
+        for i in range(await sections.count()):
+            section = sections.nth(i)
+            title = section.locator(':scope > .dropdown-section-title')
+            if await title.count() != 1:
+                fail('SKU 图片面板分区标题不唯一')
+            text = (await title.inner_text()).strip()
+            if re.fullmatch(r'主图\s+1/1', text) and main is None:
+                main = section
+            elif re.fullmatch(r'上身图\s+[0-5]/5', text) and body is None:
+                body = section
+            else:
+                fail('SKU 图片面板分区未知或重复：' + text)
+        if main is None or body is None:
+            fail('SKU 图片面板缺少唯一主图或上身图分区')
+        slots = main.locator('.dropdown-section-images > .dropdown-image-item')
+        image = slots.locator('img:visible')
+        if await slots.count() != 1 or await image.count() != 1 or await slots.locator('.dropdown-image-item-empty:visible').count():
+            fail('SKU 面板主图槽不是唯一已有图')
+        source = await image.get_attribute('src')
+        if image_file_key(source) != expected_key:
+            fail('SKU 面板主图与当前颜色模型图片不一致')
+        body_state = await body.evaluate(r'''e => ({title:e.querySelector('.dropdown-section-title').textContent.trim(),
+            slots:[...e.querySelectorAll('.dropdown-section-images > .dropdown-image-item')].map(s=>({
+                images:[...s.querySelectorAll('img')].map(i=>i.getAttribute('src')),
+                empty:s.querySelectorAll('.dropdown-image-item-empty').length}))})''')
+        return image, source, body_state
 
     async def replace(self, material, expected_keys):
         await self.prepare(material, expected_keys)

@@ -85,6 +85,10 @@ class Locator:
             return self.page.dialog_visible
         return True
 
+    async def inner_text(self, **kwargs):
+        assert self.name == '[class*="UserArea_shopName"]'
+        return self.page.shop
+
     async def set_input_files(self, path):
         self.page.calls.append(('file', str(path)))
         self.page.snapshot = deepcopy(SNAPSHOT)
@@ -93,6 +97,7 @@ class Locator:
 class Page:
     def __init__(self, clock=None):
         self.url = URL
+        self.shop = '测试店'
         self.clock = clock or Clock()
         self.calls = []
         self.frames = []
@@ -119,6 +124,8 @@ class Page:
         return '商品编辑'
 
     async def evaluate(self, script, arg=None):
+        if 'toolbox-smart-discount-read' in script:
+            return []
         if 'sizechart-install-save-watch' in script:
             self.calls.append(('watch', arg))
             self.proof = dict(token=arg, clicked=False, success=False, error='', submitted=None, url=self.url)
@@ -414,9 +421,10 @@ class UploadLocator(Locator):
             return self.page.confirm_buttons[self.index]
         return await super().is_visible()
 
-    async def inner_text(self):
-        assert self.name == ALERTS
-        return self.page.messages()[self.index][0]
+    async def inner_text(self, **kwargs):
+        if self.name == ALERTS:
+            return self.page.messages()[self.index][0]
+        return await super().inner_text(**kwargs)
 
     async def wait_for(self, **kwargs):
         await super().wait_for(**kwargs)
@@ -683,12 +691,68 @@ def test_save_failure_and_new_mandatory_fields_are_distinct():
     assert value.page.calls.count(('click', '提交宝贝信息')) == 1
 
 
-def test_existing_mandatory_text_not_treated_as_new_save_rejection():
+def test_existing_mandatory_error_prevents_submit_click():
     value = prepared()
     value.page.save_success = False
     value.page.body = value.page.after_body = '品牌为必填项，不能为空'
+    with pytest.raises(DriverError) as error:
+        run(value.submit())
+    assert error.value.kind == 'mandatory_fields'
+    assert not value._submitted
+    assert not any(call[0] in ('click', 'watch') for call in value.page.calls)
+
+
+@pytest.mark.parametrize('body,expected', [
+    ('销售信息\n店铺智能优惠\n必填项未填', '店铺智能优惠：必填项未填'),
+    ('店铺智能优惠：必填项未填', '店铺智能优惠：必填项未填'),
+    ('商品属性\n品牌\n填写错误', '品牌：填写错误'),
+    ('品牌填写错误，请重新填写', '品牌填写错误，请重新填写'),
+    ('品牌为必填项', '品牌为必填项'),
+])
+def test_explicit_validation_messages_prevent_submit(body, expected):
+    value = prepared()
+    value.page.body = body
+    with pytest.raises(DriverError) as error:
+        run(value.submit())
+    assert error.value.kind == 'mandatory_fields'
+    assert expected in str(error.value)
+    assert not value._submitted
+    assert ('click', '提交宝贝信息') not in value.page.calls
+
+
+@pytest.mark.parametrize('body', [
+    '未填写或错误填写会影响商品发布',
+    '填写错误会影响商品展示，请仔细填写',
+    '此处为必填项，请按实际情况填写',
+    '店铺智能优惠\n必填\n开启智能优惠\n放弃机会',
+])
+def test_validation_help_text_does_not_block_submit(body):
+    value = prepared()
+    value.page.body = body
     run(value.submit())
-    assert run(value.confirm_saved()) == 'unknown'
+    assert ('click', '提交宝贝信息') in value.page.calls
+
+
+def test_confirmation_checks_all_current_errors_even_if_seen_before():
+    value = prepared()
+    run(value.submit())
+    value.page.body = '店铺智能优惠\n必填项未填'
+    value._before_errors = {'店铺智能优惠：必填项未填'}
+    with pytest.raises(DriverError) as error:
+        run(value.confirm_saved())
+    assert error.value.kind == 'mandatory_fields'
+    assert value.page.calls.count(('click', '提交宝贝信息')) == 1
+
+
+@pytest.mark.parametrize('message', ['必填项未填', '品牌：填写错误'])
+def test_explicit_error_in_current_save_proof_is_classified(message):
+    value = prepared()
+    value.page.save_error = message
+    run(value.submit())
+    with pytest.raises(DriverError) as error:
+        run(value.confirm_saved())
+    assert error.value.kind == 'mandatory_fields'
+    assert value.page.calls.count(('click', '提交宝贝信息')) == 1
 
 
 def test_new_mandatory_without_matching_click_proof_stays_unknown():

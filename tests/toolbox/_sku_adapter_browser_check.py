@@ -63,7 +63,7 @@ def model():
             for i,color in enumerate(('黑色','黑色','白色','白色'))]
 
 
-async def case(browser, root, route, *, cancel=False, wrong=False, keep_old=False, stale=False, other_media=None, delayed_nulls=False, empty=(), missing_batch=False, disabled_batch=False, write_pix=False):
+async def case(browser, root, route, *, cancel=False, wrong=False, keep_old=False, stale=False, other_media=None, delayed_nulls=False, empty=(), missing_batch=False, disabled_batch=False, write_pix=False, html_template=None, panel_fault=None):
     files=[]
     for color in ('白色','黑色'):
         path=root/(color+'.jpg');Image.new('RGB',(8,8)).save(path);files.append(path)
@@ -72,6 +72,7 @@ async def case(browser, root, route, *, cancel=False, wrong=False, keep_old=Fals
     mapping=sku.expected_mapping(ITEM,mat,keys)
     cfg=dict(model=model(),route=route,mapping=mapping,wrongColor=wrong,keepOldFrame=keep_old,otherMedia=other_media,delayedNulls=delayed_nulls)
     cfg['writePix']=write_pix
+    cfg['panelFault']=panel_fault
     for row in cfg['model']:
         if write_pix:
             row['props'][0]['pix']='1440x1440'
@@ -86,7 +87,7 @@ async def case(browser, root, route, *, cancel=False, wrong=False, keep_old=Fals
             color=parse_qs(urlsplit(url).query)['color'][0];entry=mapping[color]
             await request.fulfill(content_type='text/html',body=SELECTOR.replace('NAME',entry['name']).replace('KEY',entry['key']).replace("document.querySelector('div').onclick=()=>document.querySelector('button').style.display='block'", "document.querySelector('div').onclick=()=>parent.postMessage({type:'choose'},'*')" if parse_qs(urlsplit(url).query).get('realTimeSelect')==['true'] else "document.querySelector('div').onclick=()=>document.querySelector('button').style.display='block'"))
         elif 'edit.htm' in url:
-            await request.fulfill(content_type='text/html',body=HTML.replace('CONFIG',json.dumps(cfg,ensure_ascii=False)))
+            await request.fulfill(content_type='text/html',body=(html_template or HTML).replace('CONFIG',json.dumps(cfg,ensure_ascii=False)))
         else:
             await request.fulfill(status=204,body='')
     await context.route('**/*',serve)
@@ -109,7 +110,21 @@ async def case(browser, root, route, *, cancel=False, wrong=False, keep_old=Fals
         assert await sku.read_current_field(page,'sku')==baseline['model']
         await adapter.cancel()
         assert (await adapter.read())['model']==baseline['model']
-    elif wrong or stale or other_media or missing_batch or disabled_batch:
+    elif panel_fault:
+        failures = {'offset':'锚点','wrongMain':'模型图片不一致','duplicateMain':'分区未知或重复',
+                    'duplicatePanel':'多个目标浮层','wrongFrame':'选择器参数','bodyMutation':'上身图发生变化',
+                    'lateBody':'面板内容发生变化'}
+        try:
+            await adapter.replace(mat,keys)
+        except DriverError as exc:
+            assert failures[panel_fault] in str(exc), str(exc)
+        else:
+            raise AssertionError('unsafe panel accepted: '+panel_fault)
+        if panel_fault in ('offset','wrongMain','duplicateMain','duplicatePanel','lateBody'):
+            assert await page.evaluate('window.replacementClicks || 0') == 0
+        if panel_fault != 'bodyMutation' or route == 'drawer':
+            assert await sku.read_current_field(page,'sku') == baseline['model']
+    elif wrong or stale or other_media or missing_batch or disabled_batch or keep_old:
         try:
             await adapter.replace(mat,keys)
         except DriverError:
@@ -134,9 +149,11 @@ async def case(browser, root, route, *, cancel=False, wrong=False, keep_old=Fals
         assert sku.check_model(baseline['model'],result['model'],{c:v['key'] for c,v in mapping.items()},drawer=route=='drawer',expected_pix={c:v['pix'] for c,v in mapping.items()})
         assert all(not row['skuPicture'] and row['skuStock']==1000 and row['skuPrice']=='241.43' for row in result['model'])
     if keep_old:
-        assert await page.evaluate('Boolean(window.overlapObserved)'), 'old iframe overlap was not exercised'
+        # H1 已要求选择器脱离；仅隐藏但仍挂载的旧 frame 必须阻止继续下一颜色。
+        assert await page.locator('iframe').count() == 1
+        assert not await page.evaluate('Boolean(window.overlapObserved)')
     await context.close()
-    print('PASS',route,'missing-fill-stop' if missing_batch else 'disabled-confirm-stop' if disabled_batch else 'cancel' if cancel else 'wrong-color-stop' if wrong else 'stale-menu-stop' if stale else 'other-media-stop' if other_media else 'delayed-null-final-verify' if delayed_nulls else 'replace', 'old-frame-overlap' if keep_old else '',flush=True)
+    print('PASS',route,'missing-fill-stop' if missing_batch else 'disabled-confirm-stop' if disabled_batch else 'cancel' if cancel else 'wrong-color-stop' if wrong else 'stale-menu-stop' if stale else 'other-media-stop' if other_media else 'delayed-null-final-verify' if delayed_nulls else 'replace', 'retained-frame-stop' if keep_old else '',flush=True)
 
 
 async def main():

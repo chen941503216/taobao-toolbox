@@ -146,17 +146,21 @@ def test_conversion_disambiguates_existing_jpg_and_rolls_back_publish_failure(tm
     assert source.read_bytes()==before and not (item/'b.jpg').exists()
 
 
-def test_ratio_recommendations_alias_route_and_manifest_append(tmp_path):
+@pytest.mark.parametrize('directory', ['主图3x4', pytest.param('3:4主图',
+    marks=pytest.mark.skipif(os.name == 'nt', reason='Windows 文件夹名称不能包含冒号'))])
+def test_ratio_recommendations_alias_route_and_manifest_append(tmp_path, directory):
     ws,item=workspace(tmp_path,ITEM)
     for name,size in [('square.jpg',(40,40)),('portrait.jpg',(30,40)),('long.jpg',(20,30)),('detail.jpg',(40,30))]:image(item/name,size)
-    image(item/'3:4主图/old.jpg',(30,40))
-    write_order_manifest(item/'3:4主图',['old.jpg'])
+    image(item/directory/'old.jpg',(30,40))
+    write_order_manifest(item/directory,['old.jpg'])
     view=ws.inspect_item(item.name)
     assert {v['name']:v['recommended_module'] for v in view['loose_files']}=={'square.jpg':'images_11','portrait.jpg':'images_34','long.jpg':'long_image','detail.jpg':'detail'}
     ws.route_loose_files(item.name)
     assert (item/'主图1x1/square.jpg').exists() and (item/'长图.jpg').exists()
-    assert (item/'详情图/detail.jpg').exists() and not (item/'主图3x4').exists()
-    assert read_module_order(item/'3:4主图')['ordered_files']==['old.jpg','portrait.jpg']
+    assert (item/'详情图/detail.jpg').exists()
+    if directory != '主图3x4':
+        assert not (item/'主图3x4').exists()
+    assert read_module_order(item/directory)['ordered_files']==['old.jpg','portrait.jpg']
 
 
 def test_route_duplicate_long_and_format_disguise_refused_before_moving(tmp_path):

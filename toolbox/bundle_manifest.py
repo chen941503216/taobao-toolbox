@@ -197,8 +197,10 @@ def build_bundle(repo_root, bundle_dir, python_dir, *, site_packages=None, embed
             checked_path(archive_path.parent, archive_path)
             with zipfile.ZipFile(archive_path) as archive:
                 for entry in archive.infolist():
-                    rel = Path(entry.filename)
-                    if (rel.is_absolute() or '..' in rel.parts or '\\' in entry.filename or ':' in entry.filename
+                    # ZipInfo.filename 在 Windows 已规范化反斜杠，先校验 ZIP 原始名字。
+                    name = entry.orig_filename
+                    rel = Path(name)
+                    if (name.startswith('/') or rel.is_absolute() or '..' in rel.parts or '\\' in name or ':' in name
                             or forbidden(rel) or stat.S_ISLNK(entry.external_attr >> 16)):
                         raise ValueError('Embeddable ZIP 包含危险路径')
                     dest = checked_path(runtime, runtime / rel, directory=entry.is_dir())

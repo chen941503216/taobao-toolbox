@@ -5,7 +5,7 @@ import shutil
 from types import FunctionType
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 from uuid import uuid4
 
 from PIL import Image
@@ -98,6 +98,18 @@ def image_file_key(url):
     match = re.fullmatch(r'(O1CN[A-Za-z0-9_!\-]+\.(?:jpe?g|png|webp))(?:_.*)?',
                          filename, re.IGNORECASE)
     return match.group(1) if match else None
+
+
+def original_image_url(source):
+    """只还原已知 CDN 的原图，去除卡片缩略图变换；拒绝其他请求目标。"""
+    if not isinstance(source, str):
+        raise ValueError('图片原地址缺失')
+    parts = urlsplit('https:' + source if source.startswith('//') else source)
+    key = image_file_key(source)
+    if (parts.scheme != 'https' or parts.netloc != 'img.alicdn.com'
+            or not parts.path.startswith('/imgextra/') or not key):
+        raise ValueError('图片原地址不是已知 CDN 文件')
+    return urlunsplit(('https', parts.netloc, parts.path.rsplit('/', 1)[0] + '/' + key, '', ''))
 
 
 def _image_info(item_id, material):

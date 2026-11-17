@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 from types import SimpleNamespace
 from unittest.mock import Mock
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
 
 import pytest
 
@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_version_cli_and_diagnostic_manifest_agree(tmp_path, capsys):
     from toolbox.cli import main
-    assert VERSION == toolbox.__version__ == '0.7.0'
+    assert VERSION == toolbox.__version__ == '0.7.5'
     with pytest.raises(SystemExit) as done:
         main(['--version'])
     assert done.value.code == 0 and VERSION in capsys.readouterr().out
@@ -131,7 +131,7 @@ def test_platform_browser_candidates_cover_all_windows_roots_and_mac(environment
     assert len(paths) == 6
     for key in ('ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA'):
         assert sum(p.is_relative_to(tmp_path / key) for p in paths) == 2
-    assert any('Google Chrome.app/Contents/MacOS' in str(p) for p in env._browser_paths('darwin'))
+    assert any('Google Chrome.app/Contents/MacOS' in p.as_posix() for p in env._browser_paths('darwin'))
     assert any('Microsoft Edge.app' in str(p) for p in env._browser_paths('darwin'))
 
 
@@ -257,7 +257,10 @@ def test_embed_pth_repaired_and_zip_slip_rejected_without_leftovers(source_repo,
     target = bundle.build_bundle(source_repo, tmp_path / 'good', runtime, embed_zip=archive)
     assert {'import site', '../..', 'Lib/site-packages'} <= set((target / 'runtime/python/python311._pth').read_text().splitlines())
     for name in ('../escaped.txt', '/absolute', 'C:/escape', 'folder\\escape', 'settings.json'):
-        with ZipFile(archive, 'w') as z: z.writestr(name, 'PRIVATE')
+        # ZipInfo 在 Windows 构造时会规范化反斜杠；保留原始成员名模拟真实外部 ZIP。
+        entry = ZipInfo('placeholder')
+        entry.filename = name
+        with ZipFile(archive, 'w') as z: z.writestr(entry, 'PRIVATE')
         with pytest.raises(ValueError):
             bundle.build_bundle(source_repo, tmp_path / 'bad', runtime, embed_zip=archive)
         assert not (tmp_path / 'bad').exists() and not (tmp_path / 'escaped.txt').exists()

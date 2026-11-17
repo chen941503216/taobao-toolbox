@@ -1115,6 +1115,7 @@ class ToolboxService:
         request_id, future = uuid.uuid4().hex, self._loop.create_future()
         self._selfcheck_confirmation = (request_id, future)
         evidence = {"shop_name": shop, "shop": profile, "item_id": task.item_id, "modules": modules,
+                    "smart_discount": current["plan"].get("smart_discount", "decline"),
                     "total": len(runnable), "run_mode": current["plan"]["run_mode"], "driver": "real"}
         self.events.put({"type": "selfcheck_confirmation", "request_id": request_id, "evidence": evidence})
         try:

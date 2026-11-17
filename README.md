@@ -1,4 +1,10 @@
-# taobao-toolbox v0.7.0：淘宝链接优化工具
+# taobao-toolbox v0.7.5：淘宝链接优化工具
+
+> **2026-11-17 v0.7.5 新流程修复：** SKU 按每个颜色控件识别直达菜单或“主图/上身图”面板，新增面板内主图替换及准确搜索框等待。二姨 TTS 指定商品不提交替换、关闭重开核对已通过，未做真实保存。见 [新旧流程验证](docs/archive/toolbox/修复-SKU新旧面板替换-2026-11-17.md)。
+
+> **v0.7.5 SKU 入口识别：** 结合专用图片容器、数量和 SKU 模型核对，修复缺样式类、隐藏节点和尺码行误判。指定商品读取与不提交替换复验通过，真实保存未验证。详见 [修复记录](docs/archive/toolbox/修复-SKU入口身份识别-2026-11-17.md)。
+
+> **本机保留的长图回读修复：** 已确认保存后文件键变化而 CDN 原图内容完全相同；长图回读可补充 SHA-256 核对，一致时通过。提交前、其他模块及内容不符的拦截保留。见 [验证记录](docs/archive/toolbox/修复-长图保存后文件键变化-2026-11-14.md)。
 
 用于已上架链接的安全局部替换：商品尺寸表、3:4/1:1 主图、宝贝长图、详情图、SKU 颜色图与单个宝贝讲解视频。阶段 7 已接入多店铺独立空间、本地素材整理台、无人值守挂机、回读验收画报和脱敏诊断包；阶段 8 H1/H2 完成离线安全加固、共享筛选/查询收敛及旧入口退役。
 
@@ -19,7 +25,7 @@
 | 3:4/1:1、长图、详情图 | 演练、逐品确认、自动提交已获授权 | 已有不提交演练；真实保存回读登记待实测 |
 | SKU 图与单讲解视频 | 普通行/抽屉/空槽，动态唯一属性识别，字段保护 | 已有指定链接不提交证据；新增类目与真实保存待实测 |
 | 多店铺、挂机、整理台、画报和诊断包 | 阶段 7 离线实现与回归 | 原生 UI、实店连续运行待验收 |
-| 环境自检与 Windows 绿色包 | 离线体检、白名单脚本、包完整性门禁 | Windows 新包实际构建、解压启动及目视验收待做；历史首轮见验证记录 |
+| 环境自检与 Windows 绿色包 | 离线体检、白名单脚本、包完整性门禁 | Windows 绿色目录构建、包内依赖检查及隔离 Tk 窗口构建/退出已通过；用户实际桌面目视与实店操作仍待验收 |
 
 [verified_modules.json](toolbox/drivers/verified_modules.json) 当前仅登记商品尺寸表。运行授权不等于真实验证；其他模块不能凭代码测试或演练登记通过。演练也会预传素材并可能留下平台草稿。
 
@@ -40,10 +46,10 @@ macOS/开发环境：
 维护者在 Windows 使用带 Tk 的独立 Python 3.11 x64 及已安装根依赖的环境，构建免安装目录：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools/build_windows_bundle.ps1 -PythonDir C:\Python311 -Version 0.7.0 -Zip
+powershell -ExecutionPolicy Bypass -File tools/build_windows_bundle.ps1 -PythonDir C:\Python311 -Version 0.7.5 -Zip
 ```
 
-默认从根 `.venv\Lib\site-packages` 取运行依赖；可指定 `-SitePackagesDir`。`-EmbedZip` 可叠加本地 3.11 x64 Embeddable ZIP，仍需完整 PythonDir 提供 Tk/标准库。没有网络下载或自动安装步骤。输出默认 `dist/taobao-toolbox-win64-v0.7.0/`，拒绝覆盖旧产物；自校验通过才交付。构建方法与边界见 [交付说明](docs/archive/toolbox/阶段7-任务包E与A-交付说明.md)。
+默认从根 `.venv\Lib\site-packages` 取运行依赖；可指定 `-SitePackagesDir`。`-EmbedZip` 可叠加本地 3.11 x64 Embeddable ZIP，仍需完整 PythonDir 提供 Tk/标准库。没有网络下载或自动安装步骤。输出默认 `dist/taobao-toolbox-win64-v0.7.5/`，拒绝覆盖旧产物；自校验通过才交付。构建方法与边界见 [交付说明](docs/archive/toolbox/阶段7-任务包E与A-交付说明.md)。
 
 ## 文档导航
 

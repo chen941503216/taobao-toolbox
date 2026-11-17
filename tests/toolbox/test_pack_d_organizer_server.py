@@ -2,6 +2,7 @@
 import base64
 import http.client
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -107,14 +108,16 @@ def test_stale_space_scope_denied_and_index_import_in_memory(server):
 
 def test_xss_text_not_embedded_in_html_and_frontend_has_no_html_sinks(server):
     attack='<img src=x onerror=alert(1)>'
-    (server.workspace.root/attack).mkdir()
+    # Windows 不能创建带尖括号的目录；完整攻击串仍经商品标题和颜色返回前端。
+    folder_name = attack if os.name != 'nt' else '1234567890123'
+    (server.workspace.root/folder_name).mkdir(exist_ok=True)
     from toolbox.organizer.catalog import save_catalog
     save_catalog(server.space_path,[{'item_id':'1234567890123','title':attack,'colors':[attack]}])
     status,_,page=request(server,path='/')
     assert status==200 and attack.encode() not in page
     api=json.loads(request(server)[2])
-    assert attack in [v['folder_name'] for v in api['items']]
-    assert api['items'][0]['catalog_match'] is None or api['items'][0]['catalog_match']['title']==attack
+    assert folder_name in [v['folder_name'] for v in api['items']]
+    assert any(v.get('catalog_match', {}).get('title') == attack for v in api['items'] if v.get('catalog_match'))
     source=request(server,path='/app.js')[2].decode()
     assert 'textContent' in source
     assert not any(sink in source for sink in ['innerHTML','outerHTML','insertAdjacentHTML','document.write','eval('])

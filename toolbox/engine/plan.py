@@ -17,7 +17,7 @@ def default_plan():
     return {
         "name": "全部更换", "run_mode": "confirm",
         "modules": {name: {"enabled": True} for name in MODULE_ORDER},
-        "no_entry": "skip_note",
+        "no_entry": "skip_note", "smart_discount": "decline",
         "retry": {"max_attempts": 2, "backoff_seconds": [20, 60]},
         "pacing": {"gap_seconds": [90, 150], "items_per_batch": 5,
                    "batch_gap_seconds": [120, 180], "daily_limit": 50,
@@ -49,25 +49,27 @@ def validate_plan(data):
     if not isinstance(data, dict):
         return ["方案必须是 JSON 对象"]
 
-    def keys(obj, expected, label):
+    def keys(obj, expected, label, optional=()):
         if not isinstance(obj, dict):
             errors.append(label + "必须是对象")
             return False
         for key in expected:
-            if key not in obj:
+            if key not in obj and key not in optional:
                 errors.append(label + "缺少字段：" + key)
         for key in obj:
             if key not in expected:
                 errors.append(label + "有未知字段：" + str(key))
         return True
 
-    keys(data, default_plan(), "方案")
+    keys(data, default_plan(), "方案", optional=("smart_discount",))
     if not isinstance(data.get("name"), str) or not data.get("name", "").strip():
         errors.append("方案名称不能为空")
     if data.get("run_mode") not in ("dry", "confirm", "auto"):
         errors.append("运行模式必须是 dry（演练）、confirm（逐品确认）或 auto（自动）")
     if data.get("no_entry") not in ("skip_note", "abort_item"):
         errors.append("无入口策略必须是 skip_note 或 abort_item")
+    if data.get("smart_discount", "decline") not in ("decline", "enable"):
+        errors.append("店铺智能优惠必须是 decline（放弃机会）或 enable（开启智能优惠）")
     modules = data.get("modules")
     if keys(modules, MODULE_ORDER, "模块设置"):
         for name in MODULE_ORDER:
@@ -107,7 +109,9 @@ def checked_plan(data):
     errors = validate_plan(data)
     if errors:
         raise PlanError(errors)
-    return copy.deepcopy(data)
+    plan = copy.deepcopy(data)
+    plan.setdefault("smart_discount", "decline")
+    return plan
 
 
 def load_plan(path):

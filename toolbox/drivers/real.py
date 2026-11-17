@@ -4,16 +4,22 @@
 提交权限与真实验证证据分开；导入和构造不启动浏览器。
 """
 import functools
+import hashlib
+from io import BytesIO
+import json
 import random
 import time
 from pathlib import Path
 from uuid import uuid4
+
+from PIL import Image
 
 from toolbox.compat import sanitize, setup_legacy_paths
 from toolbox.core.paths import data_dir, size_chart_template_path
 from toolbox.core.validation import validate_item_id
 from toolbox.engine.driver import ATTENTION_KINDS, DriverError
 from toolbox.models import MODULE_ORDER
+from toolbox.materials.naming import fingerprint_files
 
 setup_legacy_paths()
 from sizechart.parse_chart import Chart
@@ -29,7 +35,8 @@ from task_runner.executors.taobao_list_real import (
 from .size_chart_verification import pending_result, confirm_saved, verify_filled, read_save_proof
 from .size_chart_upload import bind_chart_to_page, validate_upload_chart
 from .image_adapter import (IMAGE_CARDS, IMAGE_MODULES, ImagePublisherAdapter,
-                            IMAGE_PREPARATION_MODULES, image_file_key, own_data_path, validate_image_names)
+                            IMAGE_PREPARATION_MODULES, image_file_key, original_image_url,
+                            own_data_path, validate_image_names)
 from .preupload_adapter import ImagePreuploader
 from .sku_adapter import SkuImageAdapter
 from .video_adapter import VideoAdapter
@@ -117,11 +124,13 @@ class RealDriver:
         self.pending = None
         self.upload_path = ''
         self._submitted = False
+        self._smart_discount = None
         self._guides_cleared = False
         self._before_errors = set()
         self.notes = []
         self.expected_image_keys = {}
         self._image_fingerprints = {}
+        self._long_image_source = None
         self._old_image_keys = {}
         self.preupload_ledger_path = self.output_dir / 'preupload_ledger.jsonl'
         self.run_directory = self.output_dir / 'runs' / uuid4().hex
@@ -210,6 +219,7 @@ class RealDriver:
         if self.page is not None or self._preupload_page is not None or self._duplicate_page is not None:
             raise DriverError('attention', '上一张操作页尚未关闭，停止准备素材')
         await self.validate_materials(task, {m: value for m, value in materials.items() if m in MEDIA_MODULES})
+        self._long_image_source = None
         if any(module in MEDIA_MODULES for module in materials):
             self.item_id = task.item_id
             self._submitted = False
@@ -446,8 +456,10 @@ class RealDriver:
         size_chart_template_path(self.template_path)
         # 提交后重开必须保留刚填入的图片身份；新链接/未提交重试重新留底。
         if item_id != self.item_id or not self._submitted:
+            self._smart_discount = None
             self.expected_image_keys = {}
             self._image_fingerprints = {}
+            self._long_image_source = None
             self._duplicate_keys = {}
             self._sku_expected = self._sku_baseline = self._sku_fingerprint = None
             self._video_expected = self._video_fingerprint = None
@@ -468,6 +480,8 @@ class RealDriver:
         self._before_errors = set()
         try:
             self.page = await self.session.new_page()
+            if self._smart_discount is not None:
+                self._smart_discount.page = self.page
             await self.session.ensure_login(self.page)
             await self._guard()
             # 来源：taobao_list_real.SkuFiller.open_edit；同一 EDIT_URL、导航等待与超时。
@@ -765,6 +779,8 @@ class RealDriver:
         # 已知键仅在严格同名证据通过时接受另一份；缺响应的槽仍沿用原弱核对。
         self.expected_image_keys[module] = list(snapshot['file_keys'])
         self._image_fingerprints[module] = material.fingerprint
+        if module == 'long_image':
+            self._long_image_source = snapshot['sources'][0]
         verification_note = self._image_verification_note(module)
         if mismatched and all(expected):
             verification_note = '不一致槽已按同名副本证据核对，其余槽按上传响应核对'
@@ -776,16 +792,77 @@ class RealDriver:
             self._say(self.notes[-1])
         self._say(module + ' 已填入并记录各槽文件键')
 
-    async def _verify_images(self, module, material):
+    async def _saved_long_image_matches(self, snapshot, material):
+        """保存可能重写长图键；只认已验收源地址与回读原图的完整内容相同。"""
+        receipts = self._preuploaded_keys.get('long_image')
+        if (not self._long_image_source or len(material.files) != 1
+                or len(self.expected_image_keys.get('long_image', [])) != 1
+                or not receipts or len(receipts) != 1 or not receipts[0]
+                or image_file_key(self._long_image_source) != self.expected_image_keys['long_image'][0]):
+            return False
+        matched = False
+        try:
+            if fingerprint_files(material.files) != material.fingerprint:
+                return False
+            urls = [original_image_url(self._long_image_source),
+                    original_image_url(snapshot['sources'][0])]
+            with Image.open(material.files[0]) as local:
+                size = local.size
+            digests = []
+            for url in urls:
+                response = await self.page.request.get(url, timeout=30000, max_redirects=0)
+                try:
+                    if not response.ok:
+                        raise ValueError('原图请求未成功')
+                    content = await response.body()
+                    if not content or len(content) > 32 * 1024 * 1024:
+                        raise ValueError('原图响应长度异常')
+                    with Image.open(BytesIO(content)) as image:
+                        if image.size != size:
+                            raise ValueError('原图像素尺寸与素材不符')
+                        image.verify()
+                    digests.append(hashlib.sha256(content).hexdigest())
+                finally:
+                    await response.dispose()
+            matched = digests[0] == digests[1]
+        except Exception as exc:
+            self._say('long_image：无法证明保存后原图一致：' + str(exc))
+            matched = False
+        # 网络等待期间可能发生导航、风控或人工改图；再次读取，不接受旧快照。
+        current = await self._image_snapshot('long_image')
+        if not matched or current != snapshot:
+            return False
+        try:
+            if fingerprint_files(material.files) != material.fingerprint:
+                return False
+            target = self.run_directory / 'readback' / self.item_id / 'long_image.json'
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(dict(
+                item_id=self.item_id, fingerprint=material.fingerprint, urls=urls,
+                expected_key=self.expected_image_keys['long_image'][0],
+                saved_key=snapshot['file_keys'][0], sha256=digests[0], size=size,
+            ), ensure_ascii=False, indent=2), encoding='utf-8')
+        except OSError as exc:
+            self._say('long_image：原图核对证据未能保存：' + str(exc))
+            return False
+        note = 'long_image：保存后文件键变化，两份 CDN 原图 SHA-256 完全一致，回读通过'
+        self.notes.append(note)
+        self._say(note)
+        return True
+
+    async def _verify_images(self, module, material, *, saved=False):
         snapshot = await self._image_snapshot(module)
         expected = self.expected_image_keys.get(module)
-        if not (expected and material.module == module and material.status == 'ready'
-                and self._image_fingerprints.get(module) == material.fingerprint
-                and snapshot['count'] == len(material.files)
-                and snapshot['file_keys'] == expected):
-            raise DriverError('mismatch', module + ' 文件键、数量、顺序或素材指纹与应有内容不一致' +
-                              self._image_key_evidence(module, snapshot['file_keys']))
-        return True
+        complete = (expected and material.module == module and material.status == 'ready'
+                    and self._image_fingerprints.get(module) == material.fingerprint
+                    and snapshot['count'] == len(material.files))
+        if complete and snapshot['file_keys'] == expected:
+            return True
+        if (complete and saved and module == 'long_image' and snapshot['count'] == 1
+                and await self._saved_long_image_matches(snapshot, material)):
+            return True
+        raise DriverError('mismatch', module + ' 文件键、数量、顺序或素材指纹与应有内容不一致' +
+                          self._image_key_evidence(module, snapshot['file_keys']))
 
     async def _enable_range_mode(self, chart):
         # 历史来源（H2 已退役）：sizechart-tool/uploader/taobao_flow.py::_enable_range_mode；脚本原样搬运。
@@ -1006,24 +1083,65 @@ class RealDriver:
             return False
         return True
 
-    async def _mandatory_messages(self):
-        # 来源：taobao_list_real.SkuFiller.submit 的 body 只读操作和错误行解析。
-        body = await self.page.inner_text('body')
-        lines = [line.strip() for line in body.split('\n')
-                 if '不能为空' in line or '为必填项' in line]
-        return {line for line in lines if required_fields_from_errors([line])}
+    async def _mandatory_messages(self, text=None):
+        import re
+
+        # 读取可见正文。只认明确校验句，不把“必填”标签或影响提示当错误。
+        body = await self.page.inner_text('body') if text is None else text
+        lines = [line.strip() for line in body.splitlines() if line.strip()]
+        explicit = re.compile(
+            r'(?:[^\s:：，,。！？]{1,20}[:：]\s*|[^\s:：，,。！？]{1,20})?'
+            r'(?:必填项未填(?:写)?(?:或填写错误)?|填写错误)'
+            r'(?:[，,](?:请重新填写|请修改|请检查))?[。！!]?')
+        errors = set()
+        advisory = re.compile(r'^(?:请(?:避免|勿|注意|确保)|避免|不要|切勿|建议|注意[:：]|提示[:：])')
+        for index, line in enumerate(lines):
+            if advisory.match(line) or (line == '填写错误' and index and advisory.match(lines[index - 1])):
+                continue
+            if explicit.fullmatch(line):
+                # 平台侧栏可能将字段名与错误拆成相邻两行，保留定位上下文。
+                if line.rstrip('。！!') in ('必填项未填', '必填项未填写', '填写错误') and index:
+                    previous = lines[index - 1]
+                    if len(previous) <= 20 and not explicit.fullmatch(previous):
+                        line = previous + '：' + line
+                errors.add(line)
+            elif required_fields_from_errors([line]) and (
+                    '不能为空' in line or re.fullmatch(r'[^\s:：，,。！？]{1,12}为必填项[。！!]?', line)):
+                errors.add(line)
+        return errors
+
+    @operation
+    async def prepare_smart_discount(self, choice):
+        from .smart_discount import SmartDiscount
+        self._smart_discount = SmartDiscount(self.page, self._guard_media_page)
+        self._say(await self._smart_discount.apply(choice))
+
+    @operation
+    async def verify_smart_discount(self):
+        if self._smart_discount is not None:
+            await self._smart_discount.verify()
+
+    @operation
+    async def verify_submission_fields(self):
+        await self.verify_smart_discount()
+        errors = await self._mandatory_messages()
+        if errors:
+            raise DriverError('mandatory_fields', '\n'.join(sorted(errors)))
 
     @operation
     async def submit(self):
         self._target()
         await self._guard()
+        await self.verify_smart_discount()
         if self._submitted:
             raise DriverError('unknown', '这个编辑副本已经尝试提交，禁止重复提交')
         if self.expected_chart is None and not self._has_media_expectations():
             raise DriverError('add_failed', '没有已填入且核对过的尺寸表，拒绝提交')
+        self._before_errors = await self._mandatory_messages()
+        if self._before_errors:
+            raise DriverError('mandatory_fields', '\n'.join(sorted(self._before_errors)))
         # 保存监听在点击前安装，旧提示不算本次保存。
         self.pending = await pending_result(self.page, self.expected_chart, self.upload_path, '等待本次保存确认')
-        self._before_errors = await self._mandatory_messages()
         # 历史来源（H2 已退役同步壳）：taobao_flow.upload(submit=True)，只保留一次点击，绝无补填/重提。
         button = self.page.get_by_role('button', name='提交宝贝信息')
         await button.scroll_into_view_if_needed()
@@ -1048,12 +1166,12 @@ class RealDriver:
                 current_click = (proof and proof.get('token') == self.pending.verification_token
                                  and proof.get('url') == self.pending.edit_url and proof.get('clicked'))
                 if current_click:
-                    # 只读来源：SkuFiller.submit。与点击前完整错误行比较，不补填、不重提。
-                    new_errors = await self._mandatory_messages() - self._before_errors
-                    if new_errors:
-                        raise DriverError('mandatory_fields', '\n'.join(sorted(new_errors)))
+                    # 当前明确校验错误都阻塞保存，不因点击前已出现而忽略。
+                    errors = await self._mandatory_messages()
+                    if errors:
+                        raise DriverError('mandatory_fields', '\n'.join(sorted(errors)))
                     if proof.get('error'):
-                        if required_fields_from_errors([proof['error']]):
+                        if await self._mandatory_messages(proof['error']):
                             raise DriverError('mandatory_fields', proof['error'])
                         return 'failed'
                 await confirm_saved(self.pending)
@@ -1066,10 +1184,11 @@ class RealDriver:
     @operation
     async def readback(self, module, material):
         self._module(module)
+        await self.verify_smart_discount()
         if module in ('sku_images', 'video'):
             return await self.verify(module, material)
         if module in IMAGE_MODULES:
-            return await self._verify_images(module, material)
+            return await self._verify_images(module, material, saved=True)
         await self._entry()
         return await self.verify(module, material)
 

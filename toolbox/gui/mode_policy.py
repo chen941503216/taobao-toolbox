@@ -82,13 +82,14 @@ def browser_form(connection, cdp_url=""):
 
 
 def selfcheck_text(evidence):
-    from toolbox.gui.presentation import _current_count, MODE_LABELS
+    from toolbox.gui.presentation import _current_count, MODE_LABELS, SMART_DISCOUNT_LABELS
     lines = ["真实模式开跑前自检（只读）", "店铺：" + str(evidence.get("shop_name", "未读到")),
              "第一个可运行链接的宝贝ID：" + str(evidence.get("item_id", "")),
              "本次将处理 {} 个链接；运行模式：{}".format(evidence.get("total", 0),
                   MODE_LABELS.get(evidence.get("run_mode"), "未知")), ""]
     if evidence.get("shop"):
         lines.insert(1, shop_space_text(evidence["shop"]))
+    lines.append("店铺智能优惠：" + SMART_DISCOUNT_LABELS.get(evidence.get("smart_discount", "decline"), "未知"))
     for row in evidence.get("modules", []):
         name = row.get("module")
         count = _current_count(row.get("current_summary", {}), name)

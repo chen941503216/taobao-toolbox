@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from toolbox.drivers.preupload_adapter import ImagePreuploader, load_preupload_module
+from toolbox.drivers.preupload_adapter import DUPLICATE_IMAGES_JS, LIBRARY_SEARCH_STATE_JS, LIBRARY_REVALIDATE_JS, ImagePreuploader, load_preupload_module
 from toolbox.drivers.image_adapter import ImagePublisherAdapter, pick_only_method
 from toolbox.engine.driver import DriverError
 from task_runner.executor_base import AttentionRequired
@@ -115,7 +115,14 @@ class Page:
     def locator(self, selector, has_text=None):
         return Locator(self, selector, has_text)
 
-    async def evaluate(self, expression):
+    async def evaluate(self, expression, *args):
+        if expression == LIBRARY_REVALIDATE_JS:
+            return {'state': await self.evaluate(LIBRARY_SEARCH_STATE_JS, args[0]['word']),
+                    'rows': await self.evaluate(DUPLICATE_IMAGES_JS, args[0])}
+        if expression == LIBRARY_SEARCH_STATE_JS:
+            return {'ready': True, 'empty': False}
+        if expression == DUPLICATE_IMAGES_JS:
+            return [{'name': name, 'src': self.response_url} for name in self.names]
         if 'document.body.innerText' in expression:
             return '\n'.join(self.names) if self.mode in ('search', 'mixed') else ''
         if 'document.body &&' in expression:
@@ -196,6 +203,7 @@ def test_original_uploader_success_and_resume_are_compatible_with_picker(tmp_pat
     assert up.legacy.load_ledger().keys() == listing.preuploaded_names(up.ledger_path)
     assert [Path(p).read_bytes() for p in page.rounds[0]] == [p.read_bytes() for p in mat.files]
     second = Page()
+    second.names = list(page.names)
     assert asyncio.run(up.prepare(second, ITEM, {'images_34': mat})) == keys
     assert second.rounds == []
     assert len(up.legacy.load_ledger()) == 2

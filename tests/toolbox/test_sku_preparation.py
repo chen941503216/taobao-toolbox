@@ -49,7 +49,13 @@ def test_sku_preupload_uses_original_names_order_bytes_and_resume(tmp_path, monk
     if keys[1] is None:
         assert records[1]['via'] == 'search' and 'url' not in records[1]
     resumed = Page()
-    assert asyncio.run(up.prepare(resumed, ITEM, {'sku_images': mat})) == {'sku_images': keys}
+    resumed.names = list(page.names)
+    if None in keys:
+        # 只按名字补记的旧记录没有响应键，不能用同名图片冒充已核对的原图。
+        with pytest.raises(DriverError, match='无法确认远端图片'):
+            asyncio.run(up.prepare(resumed, ITEM, {'sku_images': mat}))
+    else:
+        assert asyncio.run(up.prepare(resumed, ITEM, {'sku_images': mat})) == {'sku_images': keys}
     assert resumed.rounds == []
     assert any(7 <= wait <= 11 for wait in up.waits)
 

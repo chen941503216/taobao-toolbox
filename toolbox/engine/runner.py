@@ -544,6 +544,10 @@ class Engine:
                     self.store.record_item(run_id, task.item_id, "running", counted=True, opened_at=self.clock().isoformat())
                 action = "check_page"
                 await self.driver.check_page()
+                configure_discount = getattr(self.driver, "prepare_smart_discount", None)
+                if configure_discount is not None:
+                    action = "smart_discount"
+                    await configure_discount(plan.get("smart_discount", "decline"))
                 title = ""
                 try:
                     reader = getattr(self.driver, "read_title", None)
@@ -596,12 +600,17 @@ class Engine:
                     if not await MODULES[current].verify(self.driver, checks[current]):
                         raise DriverError("mismatch", "最终提交前核对不一致，已中止本链接")
                 current = None
+                verify_fields = getattr(self.driver, "verify_submission_fields", None)
+                if verify_fields is not None:
+                    action = "mandatory_fields"
+                    await verify_fields()
                 if plan["run_mode"] == "dry":
                     await self._capture_acceptance(task, run_id, checks, prepared, "dry_verify")
                     return self._finish_item(task, run_id, "dry", "演练核对通过，未提交", attempt)
                 if plan["run_mode"] == "confirm":
                     action = "confirm"
                     decision = await self._confirm({"run_id": run_id, "item_id": task.item_id,
+                        "smart_discount": plan.get("smart_discount", "decline"),
                         "modules": [{"module": m, "fingerprint": checks[m].fingerprint, "verified": True,
                                      "baseline_path": baseline_paths[m],
                                      "material_files": [path.name for path in checks[m].files],

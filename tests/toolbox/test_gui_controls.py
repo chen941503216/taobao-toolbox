@@ -39,10 +39,11 @@ def controller():
     app.scope_var = Variable("选中的链接")
     app.mode_var = Variable("逐品确认")
     app.no_entry_var = Variable("跳过并备注")
+    app.smart_discount_var = Variable("放弃机会（默认）")
     app.notebook = Mock()
     app.tabs = {"方案": object(), "预检": object()}
     form = plan_to_form(default_plan())
-    app.form_vars = {key: Variable(value) for key, value in form.items() if key not in ("modules", "run_mode", "no_entry")}
+    app.form_vars = {key: Variable(value) for key, value in form.items() if key not in ("modules", "run_mode", "no_entry", "smart_discount")}
     app.module_vars = {key: Variable(value) for key, value in form["modules"].items()}
     app.selected_ids = Mock(return_value=[A])
     app.last_selection = (A,)
@@ -69,6 +70,29 @@ def test_plan_controls_roundtrip_and_auto_confirmation_are_connected():
     app.no_entry_var.set("坏值")
     with pytest.raises(PlanError, match="无入口策略"):
         app._plan()
+
+
+def test_discount_control_loads_saves_and_reaches_precheck():
+    app = controller()
+    plan = default_plan()
+    plan["smart_discount"] = "enable"
+    app._load_form(plan)
+    assert app.smart_discount_var.get() == "开启（需本人同意平台协议）"
+    assert app._plan() == plan
+    app.precheck()
+    assert app._send.call_args.kwargs["plan"]["smart_discount"] == "enable"
+    app._send.call_args.args[1]({"token": "discount", "summary": {"total": 0, "runnable": 0, "skipped": 0, "invalid": 0}})
+    assert "店铺智能优惠：开启（需本人同意平台协议）" in app.check_summary.get()
+    app.smart_discount_var.set("放弃机会（默认）")
+    app._mode_changed()
+    assert app.receipt is None
+    assert app._plan()["smart_discount"] == "decline"
+    app.smart_discount_var.set("无效")
+    with pytest.raises(PlanError, match="智能优惠"):
+        app._plan()
+    del plan["smart_discount"]
+    app._load_form(plan)
+    assert app.smart_discount_var.get() == "放弃机会（默认）"
 
 
 def test_plan_change_while_precheck_in_flight_never_adopts_old_receipt():

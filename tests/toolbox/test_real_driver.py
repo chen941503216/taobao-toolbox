@@ -85,6 +85,10 @@ class Locator:
             return self.page.dialog_visible
         return True
 
+    async def inner_text(self, **kwargs):
+        assert self.name == '[class*="UserArea_shopName"]'
+        return self.page.shop
+
     async def set_input_files(self, path):
         self.page.calls.append(('file', str(path)))
         self.page.snapshot = deepcopy(SNAPSHOT)
@@ -93,6 +97,7 @@ class Locator:
 class Page:
     def __init__(self, clock=None):
         self.url = URL
+        self.shop = '测试店'
         self.clock = clock or Clock()
         self.calls = []
         self.frames = []
@@ -119,6 +124,8 @@ class Page:
         return '商品编辑'
 
     async def evaluate(self, script, arg=None):
+        if 'toolbox-smart-discount-read' in script:
+            return []
         if 'sizechart-install-save-watch' in script:
             self.calls.append(('watch', arg))
             self.proof = dict(token=arg, clicked=False, success=False, error='', submitted=None, url=self.url)
@@ -283,19 +290,20 @@ def test_read_delete_verify_and_readback_reuse_actual_form():
     assert not run(value.verify('size_chart', material()))
 
 
-@pytest.mark.parametrize('module', ['video', 'sku_images'])
+@pytest.mark.parametrize('module', ['unknown', 'sku_search_images'])
 @pytest.mark.parametrize('action', ['read_current', 'delete', 'add', 'verify', 'readback'])
 def test_all_other_modules_reject_without_page_calls(module, action):
     value = driver()
     args = (module, material()) if action in ('add', 'verify', 'readback') else (module,)
-    with pytest.raises(DriverError, match='尚未接入真实页面') as error:
+    with pytest.raises(DriverError, match='未知模块') as error:
         run(getattr(value, action)(*args))
     assert error.value.kind == 'not_implemented'
     assert value.page.calls == []
 
 
 def surgery_stub(monkeypatch, dropped=False, calls=None, template_path=None):
-    def surgery(chart, name, directory, template):
+    def surgery(chart, name, directory, template, *, exact_chart=False):
+        assert exact_chart is True
         assert template == (template_path or real.size_chart_template_path())
         if calls is not None:
             calls.append(('generate', str(template)))
@@ -339,7 +347,7 @@ def test_add_uses_configured_template_without_download(tmp_path, monkeypatch):
 @pytest.mark.parametrize('loss', ['field', 'size'])
 def test_add_template_data_loss_stops_before_selecting_file(tmp_path, monkeypatch, loss):
     value = driver(tmp_path=tmp_path)
-    def surgery(chart, name, directory, template):
+    def surgery(chart, name, directory, template, *, exact_chart=False):
         return directory / 'output.xls', (['衣长'] if loss == 'field' else []), (['3XL'] if loss == 'size' else [])
     monkeypatch.setattr(real, 'write_surgery', surgery)
     with pytest.raises(DriverError, match='模板生成丢失字段或尺码') as error:
@@ -413,9 +421,10 @@ class UploadLocator(Locator):
             return self.page.confirm_buttons[self.index]
         return await super().is_visible()
 
-    async def inner_text(self):
-        assert self.name == ALERTS
-        return self.page.messages()[self.index][0]
+    async def inner_text(self, **kwargs):
+        if self.name == ALERTS:
+            return self.page.messages()[self.index][0]
+        return await super().inner_text(**kwargs)
 
     async def wait_for(self, **kwargs):
         await super().wait_for(**kwargs)
@@ -476,7 +485,7 @@ class UploadPage(Page):
 
     async def evaluate(self, script, arg=None):
         result = await super().evaluate(script, arg)
-        if 'sizechart-read-form' in script:
+        if 'sizechart-read-form' in script and self.selected_at is not None:
             self.read_count += 1
             if self.first_verified_at is None:
                 self.first_verified_at = self.clock()
@@ -494,7 +503,7 @@ def test_new_partial_recognition_failure_stops_with_platform_text(tmp_path, monk
         run(value.add('size_chart', material()))
     assert error.value.kind == 'template_rejected'
     assert PARTIAL in str(error.value)
-    assert '这个类目的尺寸表要求的列，尺码表里可能缺了' in str(error.value)
+    assert '核对上传表格与页面的尺码和数据列是否一致' in str(error.value)
     assert value.expected_chart is None
     assert ('click', '提交宝贝信息') not in page.calls
 
@@ -544,7 +553,8 @@ def test_upload_dialog_self_closes_and_is_verified_again(tmp_path, monkeypatch):
     run(driver(page, tmp_path).add('size_chart', material()))
     assert ('key', 'Escape') not in page.calls
     assert page.read_count == 2
-    first, second = [i for i, call in enumerate(page.calls) if call == ('read',)]
+    before, first, second = [i for i, call in enumerate(page.calls) if call == ('read',)]
+    assert before < next(i for i, call in enumerate(page.calls) if call[0] == 'file')
     assert first < page.calls.index(('dialog_closed',)) < second
     assert 6 <= page.clock() - page.selected_at < 6.5
 
@@ -681,12 +691,68 @@ def test_save_failure_and_new_mandatory_fields_are_distinct():
     assert value.page.calls.count(('click', '提交宝贝信息')) == 1
 
 
-def test_existing_mandatory_text_not_treated_as_new_save_rejection():
+def test_existing_mandatory_error_prevents_submit_click():
     value = prepared()
     value.page.save_success = False
     value.page.body = value.page.after_body = '品牌为必填项，不能为空'
+    with pytest.raises(DriverError) as error:
+        run(value.submit())
+    assert error.value.kind == 'mandatory_fields'
+    assert not value._submitted
+    assert not any(call[0] in ('click', 'watch') for call in value.page.calls)
+
+
+@pytest.mark.parametrize('body,expected', [
+    ('销售信息\n店铺智能优惠\n必填项未填', '店铺智能优惠：必填项未填'),
+    ('店铺智能优惠：必填项未填', '店铺智能优惠：必填项未填'),
+    ('商品属性\n品牌\n填写错误', '品牌：填写错误'),
+    ('品牌填写错误，请重新填写', '品牌填写错误，请重新填写'),
+    ('品牌为必填项', '品牌为必填项'),
+])
+def test_explicit_validation_messages_prevent_submit(body, expected):
+    value = prepared()
+    value.page.body = body
+    with pytest.raises(DriverError) as error:
+        run(value.submit())
+    assert error.value.kind == 'mandatory_fields'
+    assert expected in str(error.value)
+    assert not value._submitted
+    assert ('click', '提交宝贝信息') not in value.page.calls
+
+
+@pytest.mark.parametrize('body', [
+    '未填写或错误填写会影响商品发布',
+    '填写错误会影响商品展示，请仔细填写',
+    '此处为必填项，请按实际情况填写',
+    '店铺智能优惠\n必填\n开启智能优惠\n放弃机会',
+])
+def test_validation_help_text_does_not_block_submit(body):
+    value = prepared()
+    value.page.body = body
     run(value.submit())
-    assert run(value.confirm_saved()) == 'unknown'
+    assert ('click', '提交宝贝信息') in value.page.calls
+
+
+def test_confirmation_checks_all_current_errors_even_if_seen_before():
+    value = prepared()
+    run(value.submit())
+    value.page.body = '店铺智能优惠\n必填项未填'
+    value._before_errors = {'店铺智能优惠：必填项未填'}
+    with pytest.raises(DriverError) as error:
+        run(value.confirm_saved())
+    assert error.value.kind == 'mandatory_fields'
+    assert value.page.calls.count(('click', '提交宝贝信息')) == 1
+
+
+@pytest.mark.parametrize('message', ['必填项未填', '品牌：填写错误'])
+def test_explicit_error_in_current_save_proof_is_classified(message):
+    value = prepared()
+    value.page.save_error = message
+    run(value.submit())
+    with pytest.raises(DriverError) as error:
+        run(value.confirm_saved())
+    assert error.value.kind == 'mandatory_fields'
+    assert value.page.calls.count(('click', '提交宝贝信息')) == 1
 
 
 def test_new_mandatory_without_matching_click_proof_stays_unknown():
@@ -748,18 +814,196 @@ def test_real_driver_engine_dry_transaction_and_rejection(tmp_path, monkeypatch,
             assert state['error_type'] == 'template_rejected'
 
 
-def test_adapted_javascript_is_exactly_from_existing_sources():
-    """防止异步适配悄悄发明新选择器/监听逻辑；不运行这些 JavaScript。"""
-    from uploader import taobao_flow, verification
-    from toolbox.drivers import size_chart_verification
+def test_adapted_javascript_preserves_save_watch_structure_and_markers():
+    """单一脚本源仍保留点击后证据、旧成功提示排除与监听释放契约。"""
+    from uploader import verification
+    from toolbox.drivers import size_chart_verification as adapted
+    assert adapted.FORM_READER is verification.FORM_READER
+    assert adapted.SAVE_WATCH_INSTALL_JS is verification.SAVE_WATCH_INSTALL_JS
+    assert adapted.SAVE_WATCH_READ_JS is verification.SAVE_WATCH_READ_JS
+    script = verification.SAVE_WATCH_INSTALL_JS
+    for marker in ('sizechart-install-save-watch', 'MutationObserver', 'state.clicked',
+                   'seen.get(node) !== text', '!oldSuccess.has(text)', "state.error = text; state.success = false",
+                   "button.innerText.trim() !== '提交宝贝信息'", 'state.submitted = readForm()',
+                   "document.removeEventListener('click', onClick, true)", 'observer.disconnect()'):
+        assert marker in script
+    assert 'sizechart-read-save-watch' in verification.SAVE_WATCH_READ_JS
+    for field in ('token', 'clicked', 'success', 'error', 'submitted', 'url'):
+        assert field + ':s.' + field in verification.SAVE_WATCH_READ_JS
+    assert 'sizechart-read-form' in verification.FORM_READER
+    assert 'button.upload-button' in verification.FORM_READER
+    # 区间值勾选仍在异步驱动，保留唯一商品尺寸表范围定位。
+    import inspect
+    range_source = inspect.getsource(real.RealDriver._enable_range_mode)
+    assert 'querySelector' in range_source and 'button.upload-button' in range_source
 
-    def constants(fn):
-        return [value for value in fn.__code__.co_consts if isinstance(value, str)]
-    for adapted, original, marker in [
-        (real.RealDriver._enable_range_mode, taobao_flow._enable_range_mode, 'querySelector'),
-        (size_chart_verification.pending_result, verification.pending_result, 'sizechart-install-save-watch'),
-        (size_chart_verification.read_save_proof, verification.confirm_saved, 'sizechart-read-save-watch'),
-    ]:
-        copied = [value for value in constants(adapted) if marker in value]
-        source = [value for value in constants(original) if marker in value]
-        assert copied == source
+
+def test_upload_binding_uses_page_labels_order_and_reviewed_values():
+    from toolbox.drivers.size_chart_upload import bind_chart_to_page
+    chart = real.Chart(['尺寸', '袖长', '体重'], [['2XL', '62', '60-67.5'], ['036', '0', '40-50']])
+    before = deepcopy(chart)
+    snapshot = {'headers': ['尺码', '体重(kg)\n区间值', '操作'],
+                'rows': [['036', '', '清空'], ['XXL', '999', '清空']]}
+    bound = bind_chart_to_page(chart, snapshot)
+    assert bound == real.Chart(['尺寸', '体重', '袖长'], [['036', '40-50', '0'], ['XXL', '60-67.5', '62']])
+    assert chart == before
+
+
+@pytest.mark.parametrize('snapshot,reason', [
+    (None, '无法'),
+    ({'headers': [], 'rows': []}, '无法'),
+    ({'headers': ['尺寸', '衣长'], 'rows': [['S']]}, '结构'),
+    ({'headers': ['尺寸', '衣长'], 'rows': [['S', None], ['M', '']]}, '结构'),
+    ({'headers': ['尺寸', '衣长'], 'rows': [['S', ''], ['', '']]}, '尺码'),
+    ({'headers': ['尺寸', '衣长'], 'rows': [['S', ''], ['s', '']]}, '重复'),
+    ({'headers': ['尺寸', '衣长', '衣长(cm)'], 'rows': [['S', '', ''], ['M', '', '']]}, '重复'),
+    ({'headers': ['尺寸', '衣长'], 'rows': [['S', '']]}, '尺码不一致'),
+    ({'headers': ['尺寸', '衣长'], 'rows': [['S', ''], ['M', ''], ['L', '']]}, '尺码不一致'),
+    ({'headers': ['尺寸', '身高'], 'rows': [['S', ''], ['M', '']]}, '身高'),
+])
+def test_upload_page_mismatch_stops_before_mutation(tmp_path, snapshot, reason):
+    value = driver(tmp_path=tmp_path)
+    value.page.snapshot = snapshot
+    with pytest.raises(DriverError, match=reason) as error:
+        run(value.add('size_chart', material(True)))
+    assert error.value.kind == 'invalid_material'
+    assert error.value.module == 'size_chart'
+    assert not any(call[0] in ('range', 'click', 'file') for call in value.page.calls)
+    assert not list(tmp_path.glob('*.xls'))
+
+
+def test_upload_binding_rejects_reviewed_size_alias_collision():
+    from toolbox.drivers.size_chart_upload import bind_chart_to_page
+    chart = real.Chart(['尺寸', '衣长'], [['XXL', '62'], ['2XL', '63']])
+    with pytest.raises(ValueError, match='重复'):
+        bind_chart_to_page(chart, {'headers': ['尺寸', '衣长'], 'rows': [['XXL', '']]})
+
+
+def test_upload_binding_rejects_reviewed_header_alias_collision():
+    from toolbox.drivers.size_chart_upload import bind_chart_to_page
+    chart = real.Chart(['尺寸', '尺码', '衣长'], [['S', '别名', '60']])
+    with pytest.raises(ValueError, match='重复'):
+        bind_chart_to_page(chart, {'headers': ['尺寸', '衣长'], 'rows': [['S', '']]})
+
+
+def test_invalid_review_is_rejected_by_offline_driver_check():
+    from toolbox.models import Task
+    value = driver()
+    bad = material()
+    bad.payload['rows'][1][0] = 's'
+    with pytest.raises(DriverError, match='重复') as error:
+        run(value.validate_materials(Task(ITEM, 'unused'), {'size_chart': bad}))
+    assert error.value.kind == 'invalid_material'
+    assert error.value.module == 'size_chart'
+    assert value.page.calls == []
+
+
+def test_add_real_export_binds_page_structure_and_keeps_reviewed_chart(tmp_path, monkeypatch):
+    from uploader.verification import chart_from_file
+    reviewed = Precheck('size_chart', 'ready', payload={
+        'headers': ['尺寸', '衣长', '肩宽', '胸围', '体重', '袖长'],
+        'rows': [['S', '57', '39', '103', '40-50', '59'],
+                 ['M', '58', '40', '107', '50-60', '60'],
+                 ['L', '59', '41', '111', '60-67.5', '61']],
+    })
+    original = deepcopy(reviewed.payload)
+    page = Page()
+    page.snapshot = {
+        'headers': ['尺寸', '肩宽(cm)\n区间值', '体重(kg)\n区间值', '胸围(cm)', '袖长(cm)', '衣长(cm)', '操作'],
+        'rows': [['S', '39', '80-100', '103', '59', '57', '清空'],
+                 ['M', '40', '100-120', '107', '60', '58', '清空'],
+                 ['L', '41', '120-135', '111', '61', '59', '清空']],
+    }
+    async def upload(locator, path):
+        locator.page.calls.append(('file', str(path)))
+        chart = chart_from_file(path)
+        locator.page.snapshot = {'headers': chart.headers, 'rows': chart.rows}
+    monkeypatch.setattr(Locator, 'set_input_files', upload)
+    value = driver(page, tmp_path)
+    run(value.add('size_chart', reviewed))
+    assert value.expected_chart == real.Chart(**original)
+    assert reviewed.payload == original
+    assert page.snapshot['headers'] == ['尺寸', '肩宽', '体重', '胸围', '袖长', '衣长']
+    assert page.snapshot['rows'] == [
+        ['S', '39', '40-50', '103', '59', '57'],
+        ['M', '40', '50-60', '107', '60', '58'],
+        ['L', '41', '60-67.5', '111', '61', '59'],
+    ]
+    assert page.calls.index(('read',)) < page.calls.index(('range', ['体重']))
+    assert not any(call == ('click', '提交宝贝信息') for call in page.calls)
+
+
+@pytest.mark.parametrize('stage', [
+    'entry_wait', 'form_read', 'upload_pause', 'upload_guard',
+    'file_guard', 'file_messages', 'confirm_pause', 'confirm_guard', 'confirm_visibility',
+])
+def test_add_navigation_during_wait_or_read_stops_before_next_mutation(tmp_path, monkeypatch, stage):
+    surgery_stub(monkeypatch)
+    value = driver(tmp_path=tmp_path)
+    page = value.page
+    navigation = ('navigated', stage)
+
+    def navigate():
+        if navigation not in page.calls:
+            page.calls.append(navigation)
+            page.url = real.EDIT_URL.format(item_id='9876543210987')
+
+    original_wait = Locator.wait_for
+    async def wait(locator, **kwargs):
+        await original_wait(locator, **kwargs)
+        if stage == 'entry_wait' and locator.name == 'button.upload-button':
+            navigate()
+    monkeypatch.setattr(Locator, 'wait_for', wait)
+
+    original_read = page.evaluate
+    async def read(script, arg=None):
+        result = await original_read(script, arg)
+        if stage == 'form_read' and 'sizechart-read-form' in script:
+            navigate()
+        return result
+    monkeypatch.setattr(page, 'evaluate', read)
+
+    original_pause = value._pause
+    async def pause(lo, hi):
+        await original_pause(lo, hi)
+        uploaded = any(call[0] == 'file' for call in page.calls)
+        if ((stage == 'upload_pause' and lo == 1.2) or
+                (stage == 'confirm_pause' and lo == 0.8 and uploaded)):
+            navigate()
+    monkeypatch.setattr(value, '_pause', pause)
+
+    original_guard = value._guard
+    async def guard():
+        await original_guard()
+        latest = page.calls[-1] if page.calls else None
+        uploaded = any(call[0] == 'file' for call in page.calls)
+        if ((stage == 'upload_guard' and latest == ('scroll', 'button.upload-button')) or
+                (stage == 'file_guard' and latest == ('pause', 1500)) or
+                (stage == 'confirm_guard' and latest == ('pause', 800) and uploaded)):
+            navigate()
+    monkeypatch.setattr(value, '_guard', guard)
+
+    original_messages = value._upload_messages
+    async def messages():
+        result = await original_messages()
+        if stage == 'file_messages':
+            navigate()
+        return result
+    monkeypatch.setattr(value, '_upload_messages', messages)
+
+    original_visible = Locator.is_visible
+    async def visible(locator):
+        result = await original_visible(locator)
+        if stage == 'confirm_visibility' and locator.name == '确定':
+            navigate()
+        return result
+    monkeypatch.setattr(Locator, 'is_visible', visible)
+
+    with pytest.raises(DriverError) as error:
+        run(value.add('size_chart', material(True)))
+    assert error.value.kind == 'target_mismatch'
+    after_navigation = page.calls[page.calls.index(navigation) + 1:]
+    assert not any(call[0] in ('range', 'click', 'file', 'key') for call in after_navigation)
+    if stage in ('entry_wait', 'form_read'):
+        assert not any(call[0] in ('range', 'click', 'file') for call in page.calls)
+    assert value.expected_chart is None

@@ -1,6 +1,6 @@
 """异步浏览器会话；只在显式 new_page() 时启动或连接浏览器。
 
-页面步骤来自 sizechart-tool/uploader/browser.py。此模块不在导入/构造时
+页面步骤历史源自已退役的 sizechart-tool/uploader/browser.py。此模块不在导入/构造时
 启动 Playwright，不把 Cookie 或浏览器异常中的连接凭证写入日志。
 """
 import asyncio
@@ -17,7 +17,7 @@ from toolbox.core.paths import data_dir
 from toolbox.engine.driver import DriverError
 
 
-# 来源：sizechart-tool/uploader/browser.py 的常量；等待时长保持原值。
+# 历史来源（H2 已退役）：sizechart-tool/uploader/browser.py 的常量；等待时长保持原值。
 LIST_URL = "https://myseller.taobao.com/home.htm/SellManage/on_sale?current=1&pageSize=20"
 LOGIN_WAIT_S = 180
 CDP_PORT = 9333
@@ -86,7 +86,7 @@ class BrowserSession:
                 await result
 
     def _launch_options(self):
-        # 来源：sizechart-tool/uploader/browser.py::_launch_options；仅档案路径
+        # 历史来源（H2 已退役）：sizechart-tool/uploader/browser.py::_launch_options；仅档案路径
         # 移到本工具 data_dir，系统 channel 由 BrowserSettings 按平台选择。
         return {
             "user_data_dir": str(self.profile_dir),
@@ -97,13 +97,13 @@ class BrowserSession:
         }
 
     def _on_context_closed(self, context):
-        # 来源：sizechart-tool/uploader/browser.py::_on_context_closed。
+        # 历史来源（H2 已退役）：sizechart-tool/uploader/browser.py::_on_context_closed。
         if self._context is context:
             self._context = None
             self._login_checked = False
 
     async def _restore_cookies(self):
-        # 来源：sizechart-tool/uploader/browser.py::_restore_cookies；仅自己启动
+        # 历史来源（H2 已退役）：sizechart-tool/uploader/browser.py::_restore_cookies；仅自己启动
         # 的独立档案恢复 Cookie，不向接入的用户浏览器注入别的档案。
         if self._context is None or not self.state_file.exists():
             return
@@ -116,7 +116,7 @@ class BrowserSession:
             pass
 
     async def save_state(self):
-        # 来源：sizechart-tool/uploader/browser.py::save_state；CDP 不拷贝用户
+        # 历史来源（H2 已退役）：sizechart-tool/uploader/browser.py::save_state；CDP 不拷贝用户
         # 已有浏览器的 Cookie 到本工具独立档案。
         if self._context is None or self.settings.connection != "launch":
             return
@@ -128,7 +128,7 @@ class BrowserSession:
     async def _start(self):
         if self._context is not None:
             return
-        # 来源：sizechart-tool/uploader/browser.py::get_page，改用 async_api。
+        # 历史来源（H2 已退役）：sizechart-tool/uploader/browser.py::get_page，改用 async_api。
         if self._playwright is not None:
             await self._playwright.stop()
             self._playwright = None
@@ -139,7 +139,7 @@ class BrowserSession:
         try:
             self._playwright = await factory().start()
             if self.settings.connection == "cdp":
-                # 来源：sizechart-tool/uploader/browser.py::get_page 的 CDP 分支。
+                # 历史来源（H2 已退役）：sizechart-tool/uploader/browser.py::get_page 的 CDP 分支。
                 self._browser = await self._playwright.chromium.connect_over_cdp(self.settings.cdp_url)
                 if not self._browser.contexts:
                     # 不偷偷建立无登录态的新 context，连接配置错误明确拒绝。
@@ -165,7 +165,7 @@ class BrowserSession:
     async def new_page(self):
         async with self._lock:
             await self._start()
-            # 来源：sizechart-tool/uploader/browser.py::get_page 的 new_page；
+            # 历史来源（H2 已退役）：sizechart-tool/uploader/browser.py::get_page 的 new_page；
             # 本工具按宝贝 ID 每次新页，不复用用户已有或可能待保存的页面。
             page = await self._context.new_page()
             self._pages.append(page)
@@ -175,7 +175,7 @@ class BrowserSession:
         """仅在进入编辑页前调用；编辑过程中失效由 guard_page 立即停批。"""
         if self._login_checked:
             return page
-        # 来源：sizechart-tool/uploader/browser.py::ensure_session。
+        # 历史来源（H2 已退役）：sizechart-tool/uploader/browser.py::ensure_session。
         await page.goto(LIST_URL, wait_until="domcontentloaded", timeout=60_000)
         await self._guard_login_page(page, allow_login=True)
         deadline = self._clock() + 15
@@ -226,7 +226,7 @@ class BrowserSession:
     async def close(self):
         """丢弃本会话新建页；自己启动的浏览器关闭，CDP 浏览器只断开。"""
         async with self._lock:
-            # 来源：sizechart-tool/uploader/browser.py::close_stray_tabs 的 page.close
+            # 历史来源（H2 已退役）：sizechart-tool/uploader/browser.py::close_stray_tabs 的 page.close
             # 和 shutdown 的 context.close / playwright.stop；范围收紧为自己建的页。
             remaining = []
             for page in self._pages:

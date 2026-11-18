@@ -5,7 +5,7 @@ from pathlib import Path
 
 from toolbox.core.browser import BrowserSettings
 from toolbox.engine.plan import PlanError
-from toolbox.engine.real_gate import real_pacing_errors
+from toolbox.engine.real_gate import real_pacing_errors, AUTHORIZED_MODULES
 from toolbox.models import MODULE_LABELS, MODULE_ORDER
 
 
@@ -17,7 +17,8 @@ REAL_MODE_CONFIRMATION = (
 
 def module_states(implemented, verified):
     return {name: ("unavailable" if name not in implemented else
-                   "verified" if name in verified else "dry") for name in MODULE_ORDER}
+                   "verified" if name in verified else
+                   "authorized" if name in AUTHORIZED_MODULES else "dry") for name in MODULE_ORDER}
 
 
 def filter_real_plan(plan, states):
@@ -46,20 +47,28 @@ def validate_mode_plan(plan, driver="fake", states=None, registry_error=""):
         if registry_error:
             errors.append(registry_error + "；请由维护人员检查验证登记，或改成演练")
         if unverified:
-            errors.append("{}仅演练；请改成演练，或取消勾选这些模块".format("、".join(MODULE_LABELS[name] for name in unverified)))
+            errors.append("{}没有提交授权或真实保存验证登记，请改用演练".format("、".join(MODULE_LABELS[name] for name in unverified)))
     errors.extend(real_pacing_errors(plan))
     if errors:
         raise PlanError(errors)
     return plan
 
 
-def mode_identity(driver, shop_name=""):
+def shop_space_text(profile):
+    if not profile:
+        return ""
+    return "店铺空间：{} · {}".format(profile["display_name"],
+        "绑定淘宝店铺：" + profile["bound_shop_name"] if profile.get("bound_shop_name") else "首次自检后绑定店铺")
+
+
+def mode_identity(driver, shop_name="", profile=None):
     if driver == "real":
         shop = shop_name or "尚未确认店铺"
-        return {"title": "淘宝链接优化工具 · 真实模式 · " + shop,
-                "banner": "真实模式：会修改店铺里的链接 · " + shop,
+        space = shop_space_text(profile)
+        return {"title": "淘宝链接优化工具 · 真实模式 · " + (space or shop),
+                "banner": "真实模式：会修改店铺里的链接 · " + (space or shop),
                 "background": "#8f1d22", "foreground": "#ffffff",
-                "tasks": "当前查看：真实模式任务（与模拟任务分开）"}
+                "tasks": "当前查看：真实模式任务（与模拟任务分开）" + (" · " + space if space else "")}
     return {"title": "淘宝链接优化工具 · 模拟模式",
             "banner": "模拟模式：不会操作真实店铺", "background": "#fff2cc",
             "foreground": "#754500", "tasks": "当前查看：模拟模式任务（与真实任务分开）"}
@@ -73,15 +82,18 @@ def browser_form(connection, cdp_url=""):
 
 
 def selfcheck_text(evidence):
-    from toolbox.gui.presentation import _current_count, MODE_LABELS
+    from toolbox.gui.presentation import _current_count, MODE_LABELS, SMART_DISCOUNT_LABELS
     lines = ["真实模式开跑前自检（只读）", "店铺：" + str(evidence.get("shop_name", "未读到")),
              "第一个可运行链接的宝贝ID：" + str(evidence.get("item_id", "")),
              "本次将处理 {} 个链接；运行模式：{}".format(evidence.get("total", 0),
                   MODE_LABELS.get(evidence.get("run_mode"), "未知")), ""]
+    if evidence.get("shop"):
+        lines.insert(1, shop_space_text(evidence["shop"]))
+    lines.append("店铺智能优惠：" + SMART_DISCOUNT_LABELS.get(evidence.get("smart_discount", "decline"), "未知"))
     for row in evidence.get("modules", []):
         name = row.get("module")
         count = _current_count(row.get("current_summary", {}), name)
-        unit = "行" if name == "size_chart" else "张"
+        unit = "个视频" if name == "video" else ("行" if name == "size_chart" else "张")
         summary = row.get("summary") or ("现有 {} {}".format(count, unit) if count is not None else "现有内容已读取")
         lines.append("{}：{}；{}".format(MODULE_LABELS.get(name, name),
                      "入口存在" if row.get("entry", True) else "入口缺失", summary))

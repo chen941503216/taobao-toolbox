@@ -29,8 +29,8 @@ def test_real_cli_unverified_refused_before_session_or_database(tmp_path, monkey
     empty.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(real_gate, "REGISTRY_PATH", empty)
     path = size_plan(tmp_path)
-    db = tmp_path / "never.sqlite3"
-    args = ["--db", str(db), "run", "--driver", "real", "--plan", str(path), "--mode", mode]
+    db = tmp_path / "real/shops/default/state.sqlite3"
+    args = ["--db", str(db), "run", "--driver", "real", "--expected-shop-name", "预期店铺", "--plan", str(path), "--mode", mode]
     if mode == "auto":
         args.append("--confirm-auto")
     assert main(args) == 2
@@ -80,7 +80,7 @@ def test_real_cli_dry_lifecycle_and_browser_parameters(tmp_path, monkeypatch, ca
     image = folder / "尺码表.png"
     Image.new("RGB", (80, 80), "white").save(image)
     save_reviewed_chart(image, ["尺寸", "衣长"], [["S", "60"]])
-    db = tmp_path / "state.sqlite3"
+    db = tmp_path / "real/shops/default/state.sqlite3"
     common = ["--db", str(db)]
     assert main(common + ["add", "123456789", str(folder)]) == 0
     assert main(common + ["run", "--driver", "real", "--mode", "dry",
@@ -106,8 +106,8 @@ def test_real_cli_dry_lifecycle_and_browser_parameters(tmp_path, monkeypatch, ca
 
 
 def test_real_cli_rejects_scenarios_and_bad_browser_settings_without_database(tmp_path):
-    db = tmp_path / "never.sqlite3"
-    common = ["--db", str(db), "run", "--driver", "real", "--mode", "dry",
+    db = tmp_path / "real/shops/default/state.sqlite3"
+    common = ["--db", str(db), "run", "--driver", "real", "--mode", "dry", "--expected-shop-name", "预期店铺",
               "--plan", str(size_plan(tmp_path))]
     assert main(common + ["--scenario", "unused.json"]) == 2
     assert main(common + ["--browser-connection", "cdp"]) == 2
@@ -122,8 +122,8 @@ def test_real_cli_missing_template_fails_before_database_or_page(tmp_path, monke
         raise AssertionError('模板缺失时禁止打开页面')
 
     monkeypatch.setattr(browser.BrowserSession, 'new_page', forbidden)
-    db = tmp_path / 'never.sqlite3'
-    assert main(['--db', str(db), 'run', '--driver', 'real', '--mode', 'dry',
+    db = tmp_path / 'real/shops/default/state.sqlite3'
+    assert main(['--db', str(db), 'run', '--driver', 'real', '--mode', 'dry', '--expected-shop-name', '预期店铺',
                  '--plan', str(size_plan(tmp_path)), '--size-chart-template',
                  str(tmp_path / 'missing.xls')]) == 2
     assert '尺寸表模板文件不存在' in capsys.readouterr().err

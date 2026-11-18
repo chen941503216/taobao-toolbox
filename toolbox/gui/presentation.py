@@ -9,6 +9,7 @@ from toolbox.models import MODULE_LABELS, MODULE_ORDER, STATUS_LABELS
 
 MODE_LABELS = {"dry": "演练（不提交）", "confirm": "逐品确认", "auto": "自动"}
 NO_ENTRY_LABELS = {"skip_note": "跳过并备注", "abort_item": "中止这个链接"}
+SMART_DISCOUNT_LABELS = {"decline": "放弃机会（默认）", "enable": "开启（需本人同意平台协议）"}
 FILTER_LABELS = {"all": "全部", "failed": "失败", "attention": "待人工", "unfinished": "未完成"}
 STATUS_COLORS = {"pending": "#43546B", "no_material": "#667085", "invalid": "#B42318",
                  "done": "#067647", "failed": "#B42318", "skipped": "#667085", "attention": "#9A3412"}
@@ -360,6 +361,7 @@ def plan_to_form(plan):
     plan = checked_plan(plan)
     pacing = plan["pacing"]
     return {"name": plan["name"], "run_mode": plan["run_mode"], "no_entry": plan["no_entry"],
+            "smart_discount": plan["smart_discount"],
             "modules": {module: plan["modules"][module]["enabled"] for module in MODULE_ORDER},
             "max_attempts": str(plan["retry"]["max_attempts"]),
             "backoff_seconds": ", ".join(_number_text(n) for n in plan["retry"]["backoff_seconds"]),
@@ -403,6 +405,7 @@ def form_to_plan(form, auto_confirmed=False, for_run=False):
         errors.append("重试等待请填写逗号分隔的有限秒数，例如 20, 60")
         backoff_values = []
     plan = {"name": form.get("name", ""), "run_mode": form.get("run_mode", ""), "no_entry": form.get("no_entry", ""),
+            "smart_discount": form.get("smart_discount", "decline"),
             "modules": {module: {"enabled": module_values.get(module)} for module in MODULE_ORDER},
             "retry": {"max_attempts": number("max_attempts", "最多尝试次数", True), "backoff_seconds": backoff_values},
             "pacing": {"gap_seconds": [number("gap_min", "链接最小间隔"), number("gap_max", "链接最大间隔")],
@@ -541,6 +544,9 @@ def confirmation_text(evidence):
     real = evidence.get("driver") == "real"
     identity = ("真实模式 · 店铺：" + str(evidence.get("shop_name") or "未读到店铺名")) if real else "模拟模式：不会操作真实店铺"
     lines = ["宝贝ID：" + str(evidence.get("item_id", "")), identity, ""]
+    lines.append("店铺智能优惠：" + SMART_DISCOUNT_LABELS.get(evidence.get("smart_discount", "decline"), "未知，请跳过"))
+    if evidence.get("smart_discount") == "enable":
+        lines.append("开启需本人在千牛查看并同意平台活动协议；软件只核验已选状态。")
     for row in evidence.get("modules", []):
         module = row.get("module")
         count = _current_count(row.get("current_summary"), module)

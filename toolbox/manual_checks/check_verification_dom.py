@@ -21,7 +21,7 @@ from uploader.states import UploadError
 from uploader.verification import FORM_READER
 
 
-# 来源：sizechart-tool/manual_checks/check_verification_dom.py::HTML/CHART。
+# 历史来源（H2 已合并退役）：sizechart-tool/manual_checks/check_verification_dom.py::HTML/CHART。
 # 按真实页面探查记录补「操作」列，每行仅有「清空」文字链接，没有输入框。
 # 这些定位器只属于此合成夹具，不用于真实网页。
 HTML = '''<!doctype html><html><body>

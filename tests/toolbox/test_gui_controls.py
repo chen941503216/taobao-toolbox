@@ -39,10 +39,11 @@ def controller():
     app.scope_var = Variable("选中的链接")
     app.mode_var = Variable("逐品确认")
     app.no_entry_var = Variable("跳过并备注")
+    app.smart_discount_var = Variable("放弃机会（默认）")
     app.notebook = Mock()
     app.tabs = {"方案": object(), "预检": object()}
     form = plan_to_form(default_plan())
-    app.form_vars = {key: Variable(value) for key, value in form.items() if key not in ("modules", "run_mode", "no_entry")}
+    app.form_vars = {key: Variable(value) for key, value in form.items() if key not in ("modules", "run_mode", "no_entry", "smart_discount")}
     app.module_vars = {key: Variable(value) for key, value in form["modules"].items()}
     app.selected_ids = Mock(return_value=[A])
     app.last_selection = (A,)
@@ -69,6 +70,29 @@ def test_plan_controls_roundtrip_and_auto_confirmation_are_connected():
     app.no_entry_var.set("坏值")
     with pytest.raises(PlanError, match="无入口策略"):
         app._plan()
+
+
+def test_discount_control_loads_saves_and_reaches_precheck():
+    app = controller()
+    plan = default_plan()
+    plan["smart_discount"] = "enable"
+    app._load_form(plan)
+    assert app.smart_discount_var.get() == "开启（需本人同意平台协议）"
+    assert app._plan() == plan
+    app.precheck()
+    assert app._send.call_args.kwargs["plan"]["smart_discount"] == "enable"
+    app._send.call_args.args[1]({"token": "discount", "summary": {"total": 0, "runnable": 0, "skipped": 0, "invalid": 0}})
+    assert "店铺智能优惠：开启（需本人同意平台协议）" in app.check_summary.get()
+    app.smart_discount_var.set("放弃机会（默认）")
+    app._mode_changed()
+    assert app.receipt is None
+    assert app._plan()["smart_discount"] == "decline"
+    app.smart_discount_var.set("无效")
+    with pytest.raises(PlanError, match="智能优惠"):
+        app._plan()
+    del plan["smart_discount"]
+    app._load_form(plan)
+    assert app.smart_discount_var.get() == "放弃机会（默认）"
 
 
 def test_plan_change_while_precheck_in_flight_never_adopts_old_receipt():
@@ -159,3 +183,44 @@ def test_delete_while_running_never_sends_mutation():
     app.delete_tasks()
     app._send.assert_not_called()
     assert "正在运行" in app._error.call_args.args[0]
+
+
+@pytest.mark.parametrize("action", ["delete_tasks", "clear_tasks"])
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_task_delete_confirmation_and_reviewer_sync(monkeypatch, action, confirmed):
+    from toolbox.gui import app as module
+    app = controller()
+    app.root = object()
+    app.snapshot = {"tasks": [Task(A, Path("a")), Task("123456790", Path("b"))]}
+    app.review_window = Mock(closed=False, saving=False, invalidating=set())
+    prompts = []
+    monkeypatch.setattr(module.messagebox, "askyesno", lambda title, text, **kw: prompts.append(text) or confirmed)
+    getattr(app, action)()
+    ids = [A] if action == "delete_tasks" else [A, "123456790"]
+    assert str(len(ids)) in prompts[0]
+    if confirmed:
+        assert app._send.call_args.args[0] == "delete"
+        assert app._send.call_args.kwargs["item_ids"] == ids
+        app._send.call_args.args[1]({"removed": len(ids)})
+        app.review_window.remove_tasks.assert_called_once_with(ids)
+    else:
+        app._send.assert_not_called()
+        app.review_window.remove_tasks.assert_not_called()
+
+
+def test_select_all_confirms_visible_count_and_cancel_preserves_selection(monkeypatch):
+    from toolbox.gui import app as module
+    app = controller(); app.root = object(); app.tasks_tree = Mock()
+    app.tasks_tree.get_children.return_value = (A, "123456790")
+    monkeypatch.setattr(module.messagebox, "askyesno", lambda *a, **kw: False)
+    app.select_all_tasks(); app.tasks_tree.selection_set.assert_not_called()
+    monkeypatch.setattr(module.messagebox, "askyesno", lambda *a, **kw: True)
+    app.select_all_tasks(); app.tasks_tree.selection_set.assert_called_once_with((A, "123456790"))
+
+
+def test_main_delete_waits_for_reviewer_save(monkeypatch):
+    app = controller(); app.root = object()
+    app.review_window = Mock(closed=False, saving=True)
+    app.delete_tasks()
+    app._send.assert_not_called()
+    assert "审核状态" in app._error.call_args.args[0]

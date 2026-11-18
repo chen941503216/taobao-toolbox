@@ -1,4 +1,4 @@
-"""真实页面放行登记；只能由审核人在完成真实验证后修改仓库登记。"""
+"""真实页面放行：用户授权与真实验证证据分别记录。"""
 import json
 from pathlib import Path
 
@@ -7,6 +7,8 @@ from toolbox.engine.plan import default_plan
 
 
 REGISTRY_PATH = Path(__file__).resolve().parents[1] / "drivers" / "verified_modules.json"
+# 2026-11-14 用户授权已接入媒体模块逐品确认或自动提交；不伪造验证证据。
+AUTHORIZED_MODULES = frozenset(("images_34", "images_11", "long_image", "detail", "sku_images", "video"))
 
 
 def real_pacing_errors(plan):
@@ -37,6 +39,11 @@ def verified_modules(path=None):
     return frozenset(records)
 
 
+def submission_modules(path=None):
+    """登记仍严格读取；用户授权不等于完成真实保存验证。"""
+    return verified_modules(path) | AUTHORIZED_MODULES
+
+
 def guard_driver_plan(driver, plan, registry_path=None):
     """在任何页面调用之前检查整个方案；无素材或已完成也不能绕过放行。"""
     if getattr(driver, "is_fake", False):
@@ -49,10 +56,10 @@ def guard_driver_plan(driver, plan, registry_path=None):
         problems.append("真实驱动尚未实现这些模块：{}；尚未接入真实页面".format(
             "、".join("{}({})".format(MODULE_LABELS[name], name) for name in missing)))
     if plan["run_mode"] != "dry":
-        verified = verified_modules(registry_path)
-        unverified = [name for name in enabled if name not in verified]
+        allowed = submission_modules(registry_path)
+        unverified = [name for name in enabled if name not in allowed]
         if unverified:
-            problems.append("以下模块尚未在真实页面验证，只允许演练模式 dry：{}".format(
+            problems.append("以下模块没有提交授权或真实保存验证登记，请改用演练：{}".format(
                 "、".join("{}({})".format(MODULE_LABELS[name], name) for name in unverified)))
     if problems:
         raise ValueError("；".join(problems))

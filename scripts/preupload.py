@@ -347,7 +347,9 @@ async def upload_product(up: Uploader, plan: Dict[str, Any], log) -> Dict[str, A
     pending = [it['name'] for it in plan['todo']]
     last_why: Dict[str, str] = {}
     rounds = 0
-    while pending and rounds <= MAX_RETRY_ROUNDS:
+    responses = {}
+    require_response = plan.get('require_response', False)
+    while pending and rounds <= (0 if require_response else MAX_RETRY_ROUNDS):
         if rounds:
             await nap(20, 40)                                # 被拒/取消的隔一会儿再传
         log(f'  第 {rounds + 1} 轮：放入 {len(pending)} 张')
@@ -356,6 +358,7 @@ async def upload_product(up: Uploader, plan: Dict[str, Any], log) -> Dict[str, A
         res = attribute_responses(pending, events)
         ok = [n for n, r in res.items() if r['status'] == 'ok']
         for n in ok:
+            responses[n] = res[n]
             it = by_name[n]
             append_ledger({'type': 'file', 'name': n, 'product': plan['product'], 'kind': it['kind'],
                            'src': str(it['src']), 'md5': it['md5'], 'size': it['size'], 'status': 'ok',
@@ -365,7 +368,7 @@ async def upload_product(up: Uploader, plan: Dict[str, Any], log) -> Dict[str, A
             last_why[n] = res[n].get('reason', '')
         log(f'  第 {rounds + 1} 轮：成功 {len(ok)}，未确认 {len(rest)}（{time.time() - t0:.0f}s）'
             + (f" 例：{rest[0]} {last_why[rest[0]]}" if rest else ''))
-        if rest:
+        if rest and not require_response:
             # 被取消/无响应的多半已落库（实测）：先查名字，在库就补记，不重传
             await nap(8, 15)
             found = await find_in_library(up, plan['code'], rest)
@@ -381,7 +384,10 @@ async def upload_product(up: Uploader, plan: Dict[str, Any], log) -> Dict[str, A
         pending = rest
         rounds += 1
     status, note = product_verdict({n: last_why.get(n, '') for n in pending})
-    return {'status': status, 'note': note, 'missing': pending, 'rounds': rounds}
+    result = {'status': status, 'note': note, 'missing': pending, 'rounds': rounds}
+    if require_response:
+        result['responses'] = responses
+    return result
 
 
 async def run(folders: List[Path], log) -> int:

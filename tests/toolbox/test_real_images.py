@@ -8,7 +8,7 @@ import pytest
 from PIL import Image
 
 from toolbox.drivers import real
-from toolbox.drivers.image_adapter import IMAGE_CARDS, IMAGE_MODULES, ImagePublisherAdapter
+from toolbox.drivers.image_adapter import IMAGE_CARDS, IMAGE_MODULES, ImagePublisherAdapter, append_ledger, image_file_key, md5_of, validate_image_names
 from toolbox.engine import Engine
 from toolbox.engine.driver import DriverError
 from toolbox.engine.plan import default_plan
@@ -38,7 +38,7 @@ class Locator:
         return self
 
     async def count(self):
-        return 0 if self.selector in ('.next-overlay-wrapper.opened', '.next-dialog button') else 1
+        return 0 if self.selector in ('.next-overlay-wrapper.opened', '.next-dialog button', '.next-dialog:visible') else 1
 
     async def is_visible(self):
         return True
@@ -51,6 +51,9 @@ class Locator:
 
     async def scroll_into_view_if_needed(self):
         self.page.calls.append(('scroll', self.selector))
+
+    async def hover(self):
+        self.page.calls.append(('hover', self.selector))
 
     async def click(self, **kwargs):
         self.page.calls.append(('click', self.selector))
@@ -76,6 +79,7 @@ class Page:
         self.save_error = ''
         self.body = self.after_body = ''
         self.mouse = SimpleNamespace(move=self.move)
+        self.keyboard = SimpleNamespace(press=self.move)
 
     async def move(self, *args, **kwargs):
         pass
@@ -95,6 +99,11 @@ class Page:
         return self.body
 
     async def evaluate(self, script, arg=None):
+        if 'toolbox-smart-discount-read' in script:
+            return []
+        if script == legacy.CARD_IMAGE_SOURCES_JS:
+            return {pair[0]: deepcopy(self.sources[module]) for module, pair in IMAGE_CARDS.items()
+                    if self.sources[module] is not None}
         if 'sizechart-install-save-watch' in script:
             assert 'sizechart-read-form' not in script
             self.calls.append(('watch',))
@@ -120,6 +129,18 @@ class Page:
         if 'document.body.innerText' in script:
             return self.body
         return None
+
+    async def evaluate_handle(self, script, arg=None):
+        assert script in (legacy.CARD_IMAGE_TRIGGER_JS, legacy.CARD_DELETE_MENU_JS)
+        self.clearing = next(m for m, pair in IMAGE_CARDS.items() if pair[0] == arg['label'])
+        assert arg['sources'] == self.sources[self.clearing]
+        locator = Locator(self, 'ul.sell-component-material-item-media-operator li')
+        class Handle:
+            def as_element(self):
+                return locator
+            async def dispose(self):
+                pass
+        return Handle()
 
     async def goto(self, url, **kwargs):
         self.url, self.closed = url, False
@@ -162,10 +183,15 @@ def virtual_legacy_sleep(monkeypatch):
     monkeypatch.setattr(legacy, '_sleep', sleep)
 
 
-def mark_prepared(value, module, item):
-    """本文件只测换图事务；实际预传前置步骤另由 test_real_preupload 覆盖。"""
-    value._preuploaded_keys[module] = [None] * len(item.files)
+def mark_prepared(value, module, item, sources=None):
+    """Use strong receipts even when the rest of the upload is stubbed."""
+    sources = sources if sources is not None else [NEW, OTHER][:len(item.files)]
+    value._preuploaded_keys[module] = [image_file_key(src) for src in sources]
     value._prepared_image_fingerprints[module] = item.fingerprint
+    value._prepared_images[module] = item
+    for name, path, url in zip(validate_image_names(value.item_id, module, item), item.files, sources):
+        append_ledger({'type': 'file', 'status': 'ok', 'via': 'response', 'name': name,
+                       'url': url, 'md5': md5_of(path), 'size': path.stat().st_size}, value.preupload_ledger_path)
 
 
 @pytest.fixture(autouse=True)
@@ -226,7 +252,7 @@ async def test_actions_identity_order_and_same_key_note(tmp_path, monkeypatch, m
     baseline = await value.read_current(module)
     assert baseline == dict(count=1, sources=[OLD], file_keys=['O1CN01old_!!3066501817.jpg'],
                             **({'replacement': '由填写步骤先清空'} if module == 'detail' else {}))
-    mark_prepared(value, module, item)
+    mark_prepared(value, module, item, [OLD])
     await value.delete(module)
     if module == 'detail':
         assert value.page.sources[module] == [OLD]
@@ -272,6 +298,7 @@ async def test_missing_entry_and_unknown_key_cannot_authorize_delete(tmp_path, m
 @pytest.mark.parametrize('module', sorted(IMAGE_CARDS))
 async def test_delete_must_return_empty_and_read_empty(tmp_path, monkeypatch, module):
     value = driver(tmp_path)
+    mark_prepared(value, module, material(tmp_path, module))
     value.page.stuck_delete = True
     with pytest.raises(DriverError) as error:
         await value.delete(module)
@@ -387,10 +414,9 @@ async def test_images_only_submit_watch_order_and_results(tmp_path, outcome):
 
 @pytest.mark.parametrize('module', sorted(IMAGE_MODULES))
 @pytest.mark.parametrize('mode', ['confirm', 'auto'])
-def test_four_new_modules_still_require_real_registration(tmp_path, module, mode):
+def test_images_allow_authorized_confirmation_and_auto(tmp_path, module, mode):
     value = real.RealDriver(Session(Page()), output_dir=tmp_path)
-    with pytest.raises(ValueError, match='只允许演练'):
-        guard_driver_plan(value, plan([module], mode))
+    guard_driver_plan(value, plan([module], mode))
     guard_driver_plan(value, plan([module], 'dry'))
     assert value.session.opens == 0
 

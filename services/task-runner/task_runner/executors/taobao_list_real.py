@@ -861,6 +861,15 @@ def disguised_image(path: Path) -> Optional[str]:
     return kind if kind in ('webp', 'gif') else None
 
 
+def main_image_dir(folder: Path, ratio: str) -> Path:
+    """兼容 Windows 目录名和旧素材目录；两套同时存在时不猜选哪一套。"""
+    current = folder / ('主图' + ratio.replace(':', 'x'))
+    legacy = folder / (ratio + '主图')
+    if current.is_dir() and legacy.is_dir():
+        raise ValueError(f'主图目录同时存在：{current.name}、{legacy.name}，请只保留一套')
+    return current if current.is_dir() else legacy
+
+
 def upload_manifest(folder: Path, info: Dict[str, Any]) -> Dict[str, Any]:
     """一个品要传的全部图：预传（scripts/preupload.py）与发布共用，保证名字和顺序一致。
     素材原样、不做任何处理（用户 2026-11-07 定）。返回
@@ -868,8 +877,8 @@ def upload_manifest(folder: Path, info: Dict[str, Any]) -> Dict[str, Any]:
     规则与发布侧一致：3:4/1:1 取「应有张数」（≤5）、长图=竖图.jpg、SKU 按 sku_image_map、详情 ≤100。"""
     items: List[Dict[str, Any]] = []
     problems: List[str] = []
-    img34 = sorted((folder / '3:4主图').glob('*.jpg'))
-    img11 = sorted((folder / '1:1主图').glob('*.jpg'))
+    img34 = sorted(main_image_dir(folder, '3:4').glob('*.jpg'))
+    img11 = sorted(main_image_dir(folder, '1:1').glob('*.jpg'))
     e34, _ = expected_image_count(info, 'm34', len(img34), MAX_MAIN_IMAGES)
     if e34 < 1 or len(img34) < e34:
         problems.append(f'3:4 主图素材不全：本地 {len(img34)} 张 / 应有 {e34} 张')
@@ -965,7 +974,7 @@ async def risk_widget_visible(page) -> Optional[str]:
     return None
 
 
-async def selector_search(page, sel, word: str, wait: float = 2.5) -> None:
+async def selector_search(page, sel, word: str, wait: float = 2.5, *, search_box=None) -> None:
     """选择器内按图片名搜索（清空后输入 word 回车）。
     放慢、带随机停顿：2026-11-07 连续十几次快速搜索触发了图片搜索接口
     （picturecenter.console.file.query）的滑块验证。"""
@@ -974,7 +983,7 @@ async def selector_search(page, sel, word: str, wait: float = 2.5) -> None:
     if await sel.evaluate("() => { const w = document.querySelector('.J_MIDDLEWARE_FRAME_WIDGET, #baxia-dialog-content, #nc_wrapper');"
                           " return !!(w && w.getBoundingClientRect().height > 0); }"):
         raise AttentionRequired('captcha', '图片选择器上出现风控滑块：请在浏览器里人工处理后再继续，不要绕过')
-    box = await selector_search_box(sel)
+    box = search_box if search_box is not None else await selector_search_box(sel)
     await _sleep(random.uniform(1.0, 2.5))
     await box.click()
     await page.keyboard.press('ControlOrMeta+a')
@@ -990,6 +999,56 @@ SELECTOR_TITLES_JS = """
         .filter(c => c.offsetParent)
         .map(c => (c.querySelector('[class*="tip_title"]')?.textContent || '').trim())
 """
+
+
+# 2026-11-13 Mac 现场：上传最后一张 3:4 后，body 下的该图菜单仍可见；
+# 随后清空 1:1 的首次全页 .first 点击会删掉这张 3:4。菜单不能靠 closest 卡片归属。
+CARD_IMAGE_SOURCES_JS = r"""() => {
+    const cards = {};
+    for (const w of document.querySelectorAll('.sell-component-info-wrapper-wrap')) {
+        if (!w.offsetParent) continue;
+        const label = (w.querySelector('.sell-component-info-wrapper-label')?.textContent || '').replace(/[*\s]/g, '');
+        if (!['1:1主图', '3:4主图', '宝贝长图'].includes(label)) continue;
+        if (Object.prototype.hasOwnProperty.call(cards, label)) return null;
+        cards[label] = [...w.querySelectorAll('.drag-item')].filter(t => t.offsetParent)
+            .map(t => t.querySelector('img')?.getAttribute('src')).filter(Boolean);
+    }
+    return cards;
+}"""
+
+
+CARD_IMAGE_TRIGGER_JS = r"""({label, sources}) => {
+    const norm = t => (t || '').replace(/[*\s]/g, '');
+    const cards = [...document.querySelectorAll('.sell-component-info-wrapper-wrap')]
+        .filter(w => w.offsetParent && norm(w.querySelector('.sell-component-info-wrapper-label')?.textContent) === label);
+    if (cards.length !== 1) return null;
+    const tiles = [...cards[0].querySelectorAll('.drag-item')].filter(t => t.offsetParent && t.querySelector('img'));
+    if (!tiles.length || JSON.stringify(tiles.map(t => t.querySelector('img').getAttribute('src'))) !== JSON.stringify(sources)) return null;
+    const triggers = [...tiles[0].querySelectorAll('[aria-haspopup="true"]')].filter(t => t.querySelector('img'));
+    return triggers.length === 1 ? triggers[0] : null;
+}"""
+
+
+CARD_DELETE_MENU_JS = r"""({label, sources}) => {
+    const visible = e => !!e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+    const norm = t => (t || '').replace(/[*\s]/g, '');
+    const cards = [...document.querySelectorAll('.sell-component-info-wrapper-wrap')].filter(visible);
+    const targets = cards.filter(w => norm(w.querySelector('.sell-component-info-wrapper-label')?.textContent) === label);
+    if (targets.length !== 1) return null;
+    const tiles = [...targets[0].querySelectorAll('.drag-item')].filter(t => visible(t) && t.querySelector('img'));
+    if (!tiles.length || JSON.stringify(tiles.map(t => t.querySelector('img').getAttribute('src'))) !== JSON.stringify(sources)) return null;
+    const expanded = cards.flatMap(w => [...w.querySelectorAll('.drag-item [aria-haspopup="true"][aria-expanded="true"]')]).filter(visible);
+    if (expanded.length !== 1 || expanded[0].closest('.drag-item') !== tiles[0]) return null;
+    if ([...document.querySelectorAll('.next-dialog')].some(visible)) return null;
+    const menus = [...document.querySelectorAll('ul.sell-component-material-item-media-operator')].filter(visible);
+    if (menus.length !== 1) return null;
+    const trigger = expanded[0].getBoundingClientRect(), menu = menus[0].getBoundingClientRect();
+    const overlap = Math.min(trigger.right, menu.right) - Math.max(trigger.left, menu.left);
+    const gap = Math.min(Math.abs(menu.top - trigger.bottom), Math.abs(menu.bottom - trigger.top));
+    if (overlap <= 0 || gap > Math.max(20, trigger.height / 4)) return null;
+    const items = [...menus[0].querySelectorAll('li')].filter(e => visible(e) && norm(e.textContent) === '删除');
+    return items.length === 1 ? items[0] : null;
+}"""
 
 
 def missing_titles(names: List[str], titles: List[str]) -> List[str]:
@@ -1117,7 +1176,7 @@ def scan_products(material_root: Path, products: Optional[List[str]],
         leaf = str(info.get('category_path') or '').split('->')[-1].strip()
         variant, brand_required = leaf_map.get(
             (cat.get('kb_leaf') if cat else None) or leaf, ('AB', False))
-        img34 = sorted((d / '3:4主图').glob('*.jpg')) if (d / '3:4主图').is_dir() else []
+        img34 = sorted(main_image_dir(d, '3:4').glob('*.jpg'))
         out.append({
             'folder': str(d), 'name': d.name, 'title': str(info.get('title') or d.name),
             'category_leaf': leaf, 'variant': variant, 'brand_required': brand_required,
@@ -1143,8 +1202,8 @@ class RealPublisher:
         self.page = page
         self.folder = folder
         self.info = json.loads((folder / '商品信息.json').read_text(encoding='utf-8'))
-        self.img34 = sorted((folder / '3:4主图').glob('*.jpg'))
-        self.img11 = sorted((folder / '1:1主图').glob('*.jpg'))
+        self.img34 = sorted(main_image_dir(folder, '3:4').glob('*.jpg'))
+        self.img11 = sorted(main_image_dir(folder, '1:1').glob('*.jpg'))
         self.out = task_dir / 'shots' / folder.name[:24]
         self.out.mkdir(parents=True, exist_ok=True)
         self.region = tuple(region) if region else DEFAULT_REGION  # 发货地设置项
@@ -1284,7 +1343,14 @@ class RealPublisher:
                     return [...w.querySelectorAll('.drag-item')].filter(x => x.offsetParent).map(x => !!x.querySelector('img'));
             } }""", label)
 
-        async def _open_selector():
+        async def _guard_picker():
+            await guard_page(page)
+            hit = await risk_widget_visible(page)
+            if hit:
+                raise AttentionRequired('captcha', f'图片操作出现验证码/风控元素（{hit}），请人工处理后继续')
+
+        async def _open_selector(attempts=3):
+            await _guard_picker()
             xy = await _upload_text_xy()
             if not xy:
                 return None
@@ -1294,13 +1360,22 @@ class RealPublisher:
             xy = await _upload_text_xy()
             if not xy:
                 return None
-            for _try in range(3):
+            for _try in range(attempts):
+                await _guard_picker()
+                # 上一槽回填后旧 iframe 仍可能短暂留在 DOM。仅接受本次点击新建的 frame，
+                # 不能拿 page.frames 中第一个匹配项冒充本次选择器。
+                previous_frames = tuple(page.frames)
                 await page.mouse.click(xy['x'], xy['y'])
-                for _ in range(8):
+                for _ in range(10):
                     await _sleep(1)
-                    sel = next((fr for fr in page.frames if 'sucai-selector-ng' in fr.url), None)
-                    if sel:
-                        return sel
+                    await _guard_picker()
+                    candidates = [fr for fr in page.frames
+                                  if 'sucai-selector-ng' in fr.url and not fr.is_detached()
+                                  and all(fr is not old for old in previous_frames)]
+                    if len(candidates) == 1:
+                        return candidates[0]
+                    if len(candidates) > 1:
+                        raise RuntimeError(f'[{label}] 本次打开了多个素材选择器，停止点取')
                 await _sleep(2)
             return None
 
@@ -1313,6 +1388,7 @@ class RealPublisher:
             except Exception:
                 return []
 
+        prepared_selector = None
         filled = (await _tiles()) or []
         if not any(filled):
             sel = await _open_selector()
@@ -1379,6 +1455,8 @@ class RealPublisher:
                 if missing:
                     raise RuntimeError(f'[{label}] 上传失败且库中缺 {missing[:3]}')
                 self.log(2, f'[{label}] 上传器报失败但搜索复核全在库，放行')
+            # 预传检查/上传已经打开了选择器，首槽复用它，不再重复点击根页面入口。
+            prepared_selector = sel
 
         # 逐槽：开选择器 → 搜该槽唯一名 → 点卡（即选即关）；升序=槽序
         sec = _Sections()   # 阶段 0：按环节计时（只记录）
@@ -1387,29 +1465,25 @@ class RealPublisher:
             filled = (await _tiles()) or []
             if len(filled) >= j and filled[j - 1]:
                 continue  # 续跑：该槽已有图
-            xy = await _upload_text_xy()
-            if not xy:
-                break  # 无空槽（槽位已满）
-            await page.mouse.move(xy['x'], xy['y'])
-            await _sleep(0.5)
-            xy = await _upload_text_xy()
-            if not xy:
-                break
-            await page.mouse.click(xy['x'], xy['y'])
-            mk = sec.add('悬停点开', mk)
-            sel = None
-            # 提速阶段 2 曾改成每 0.25s 看一次 → 11-08 演练触发风控滑块（选择器每开一次都查图片
-            # 接口，开得太密）。主图点选保持原节奏，不再提速。
-            for _ in range(10):
+            await _guard_picker()
+            before = await self._card_tile_srcs(label)
+            if before is None or (len(before) >= j and before[j - 1]):
+                raise RuntimeError(f'[{label}] 第 {j} 槽点取前图片状态已变化，停止')
+            if prepared_selector is not None:
+                sel, prepared_selector = prepared_selector, None
+                if sel.is_detached():
+                    raise RuntimeError(f'[{label}] 第 {j} 槽初始选择器已关闭，停止')
+                # 保留原来开窗后的等待，不通过缩短搜索节奏解决生命周期问题。
                 await _sleep(1)
-                sel = next((fr for fr in page.frames if 'sucai-selector-ng' in fr.url), None)
-                if sel:
-                    break
+            else:
+                sel = await _open_selector(attempts=1)
+            mk = sec.add('悬停点开及等选择器', mk)
             if sel is None:
-                await self._pick_failed(label, f'第 {j} 槽选择器未开')
-                raise RuntimeError(f'[{label}] 第 {j} 槽选择器未开')
-            mk = sec.add('等选择器', mk)
+                await self._pick_failed(label, f'第 {j} 槽新选择器未开')
+                raise RuntimeError(f'[{label}] 第 {j} 槽新选择器未开，不使用缓存的旧窗口')
             stem = name.rsplit('.', 1)[0]
+            selection_error = None
+            self.log(2, f'[{label}] 第 {j} 槽点取 {name}')
             try:
                 await _sleep(1.5)                      # 等网格出来（可能保留着上次的搜索结果）
                 mk = sec.add('等网格', mk)
@@ -1429,6 +1503,7 @@ class RealPublisher:
                 if not await card.count():
                     raise RuntimeError(f'[{label}] 第 {j} 槽搜索无结果 [{stem}]')
                 mk = sec.add('搜索', mk)
+                await _guard_picker()
                 await card.scroll_into_view_if_needed()
                 await card.click()
                 # 两种卡型选择器（URL realTimeSelect 参数决定）：
@@ -1442,17 +1517,41 @@ class RealPublisher:
                         await okbtn.scroll_into_view_if_needed()
                         await okbtn.click()
                 except Exception as exc2:
-                    if 'Frame' not in type(exc2).__name__ and 'detached' not in str(exc2).lower():
+                    if 'detached' not in str(exc2).lower():
                         raise
+                    selection_error = exc2
             except Exception as exc:
-                if 'Frame' in type(exc).__name__ or 'detached' in str(exc).lower():
-                    pass
+                if not isinstance(exc, AttentionRequired) and 'detached' in str(exc).lower():
+                    selection_error = exc
                 else:
                     if not isinstance(exc, AttentionRequired):
                         await self._pick_failed(label, f'第 {j} 槽点图')
                     raise
             mk = sec.add('点卡', mk)
             await _sleep(1.5)
+            # 断开可能发生在正常回填后，也可能发生在点图前；以主页面的目标槽为准。
+            # 未回填绝不能继续下一张，否则第 3 张会占第 2 槽，最终只剩 1、3、4、5。
+            landed = False
+            for poll in range(21):
+                await _guard_picker()
+                after = await self._card_tile_srcs(label)
+                if after is not None:
+                    width = max(len(before), len(after), j)
+                    prior = list(before) + [None] * (width - len(before))
+                    current = list(after) + [None] * (width - len(after))
+                    if any(prior[k] != current[k] for k in range(width) if k != j - 1):
+                        await self._pick_failed(label, f'第 {j} 槽改变了其他图片')
+                        raise RuntimeError(f'[{label}] 第 {j} 槽点取后其他槽图片变化，停止')
+                    if current[j - 1] and sum(bool(src) for src in current) == sum(bool(src) for src in prior) + 1:
+                        landed = True
+                        break
+                if poll < 20:
+                    await _sleep(0.5)  # 只读主页面，不重开选择器、不重试点图
+            if not landed:
+                await self._pick_failed(label, f'第 {j} 槽未回填')
+                raise RuntimeError(f'[{label}] 第 {j} 槽 {name} 未回填，停止，不继续下一槽') from selection_error
+            suffix = '（选择器关闭后已核实回填）' if selection_error else ''
+            self.log(2, f'[{label}] 第 {j} 槽已回填{suffix}')
             sec.add('换槽前等', mk)
         tiles = (await _tiles()) or []
         got = sum(1 for t in tiles if t)
@@ -1777,42 +1876,82 @@ class RealPublisher:
           } return null; }""", label)
 
     async def _clear_card(self, label: str, limit: int = 12) -> bool:
-        """逐张删掉卡里的图：悬停图槽 → 菜单「删除」（有确认就点确定）。返回是否已删空。"""
+        """逐张删除；先确认菜单属于目标首图，每次只允许该图减少且其他卡不变。"""
         page = self.page
-        xy_js = """(label) => { for (const w of document.querySelectorAll('.sell-component-info-wrapper-wrap')) {
-            if (!w.offsetParent) continue;
-            const lab = w.querySelector('.sell-component-info-wrapper-label');
-            const t = lab ? (lab.textContent || '').replace(/[*\\s]/g, '') : '';
-            if (t !== label) continue;
-            const d = [...w.querySelectorAll('.drag-item')].filter(x => x.offsetParent && x.querySelector('img'))[0];
-            if (!d) return null;
-            d.scrollIntoView({block: 'center'});
-            const r = d.getBoundingClientRect(); return {x: r.x + r.width / 2, y: r.y + r.height / 2};
-          } return null; }"""
+
+        async def guard():
+            # 清菜单、删除和确认前都检查，不能用 Escape 清掉新出现的验证/登录提示。
+            await guard_page(page)
+            hit = await risk_widget_visible(page)
+            if hit:
+                raise AttentionRequired('captcha', f'图片操作出现验证码/风控元素（{hit}），请人工处理后继续')
+
         for _ in range(limit):
-            xy = await page.evaluate(xy_js, label)
-            if not xy:
+            await guard()
+            before = await page.evaluate(CARD_IMAGE_SOURCES_JS)
+            if before is None or label not in before:
+                return False
+            if not before[label]:
                 self.log(6, f'[{label}] 已清空')
                 return True
+            # 上传选择器销毁后可能残留上一张图的悬停菜单，先真正移出再悬停。
+            if await page.locator('.next-dialog:visible').count():
+                return False
+            await page.mouse.move(0, 0, steps=5)
+            await page.keyboard.press('Escape')
+            await _sleep(0.8)
             await _sleep(0.4)
-            xy = await page.evaluate(xy_js, label)
-            await page.mouse.move(xy['x'] - 50, xy['y'], steps=4)
-            await page.mouse.move(xy['x'], xy['y'], steps=8)
+            target = {'label': label, 'sources': before[label]}
+            trigger_handle = await page.evaluate_handle(CARD_IMAGE_TRIGGER_JS, target)
+            try:
+                trigger = trigger_handle.as_element()
+                if trigger is None:
+                    return False
+                # 原坐标悬停在跨模块时未切换菜单；由 Playwright 等待目标稳定、滚入视口。
+                await trigger.hover()
+            finally:
+                await trigger_handle.dispose()
             await _sleep(1.0)
-            item = page.locator('ul.sell-component-material-item-media-operator li').filter(has_text='删除').first
-            if not await item.count() or not await item.is_visible():
-                await page.mouse.move(xy['x'], xy['y'] - 150, steps=5)
+            await guard()
+            # 返回已校验的具体 DOM 节点，点击时不重新全页选择另一张图的菜单。
+            handle = await page.evaluate_handle(CARD_DELETE_MENU_JS, target)
+            try:
+                item = handle.as_element()
+                if item is not None:
+                    await item.click()
+            finally:
+                await handle.dispose()
+            if item is None:
+                self.log(6, f'[{label}] 未确认删除菜单归属，不点击')
+                await page.mouse.move(0, 0, steps=5)
                 await _sleep(0.8)
                 continue
-            await item.click()
             await _sleep(1.0)
-            ok = page.locator('.next-dialog button').filter(has_text='确定').first
-            if await ok.count() and await ok.is_visible():
+            await guard()
+            # 点击前不存在可见弹窗；只接受本次删除新出现的唯一删除确认框。
+            dialogs = page.locator('.next-dialog:visible')
+            dialog_count = await dialogs.count()
+            if dialog_count > 1:
+                return False
+            if dialog_count:
+                dialog = dialogs.first
+                if '删除' not in await dialog.inner_text():
+                    return False
+                ok = dialog.locator('button').filter(has_text=re.compile(r'^确\s*定$'))
+                if await ok.count() != 1 or not await ok.is_visible():
+                    return False
                 await ok.click()
                 await _sleep(1.0)
-            await page.mouse.move(xy['x'], xy['y'] - 150, steps=5)
+            after = await page.evaluate(CARD_IMAGE_SOURCES_JS)
+            expected = dict(before)
+            expected[label] = before[label][1:]
+            if after != expected:
+                self.log(6, f'[{label}] 删除后目标图槽或其他图片卡变化不符，停止清空')
+                return False
+            await page.mouse.move(0, 0, steps=5)
             await _sleep(0.6)
-        return not await page.evaluate(xy_js, label)
+        final = await page.evaluate(CARD_IMAGE_SOURCES_JS)
+        return final is not None and label in final and not final[label]
 
     async def crop_11_from_34(self) -> None:
         """1:1 卡片原生「从3:4主图裁剪」按钮（发布页实测）；点后如有确认弹层自动确定。"""

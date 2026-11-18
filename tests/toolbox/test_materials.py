@@ -1,4 +1,5 @@
 """全部使用临时目录和本地生成素材，不启动浏览器。"""
+import os
 import json
 import struct
 from pathlib import Path
@@ -123,6 +124,7 @@ def test_empty_materials_and_invalid_task_ids(tmp_path):
     ("images_11", "主图1x1", "1:1主图", (120, 120)),
     ("images_34", "主图3x4", "3:4主图", (90, 120)),
 ])
+@pytest.mark.skipif(os.name == "nt", reason="Windows 文件名不支持冒号；旧目录兼容在 POSIX 验证")
 def test_legacy_aliases_work_and_conflicts_are_invalid(tmp_path, module, new, old, size):
     picture(tmp_path / old / "1.jpg", size)
     assert precheck_task(Task("123456789", tmp_path))[module].status == "ready"
@@ -153,7 +155,7 @@ def test_every_module_accepts_real_local_materials(tmp_path):
     assert all(result.fingerprint for result in results.values())
 
 
-def test_images_call_existing_helpers_and_detect_webp_disguised_as_jpg(tmp_path, monkeypatch):
+def test_images_sniff_captured_bytes_without_reopening_and_reject_disguised_webp(tmp_path, monkeypatch):
     used = []
     for name in ("sniff_image", "disguised_image", "image_size", "detail_too_tall"):
         function = getattr(checks.legacy_images, name)
@@ -163,7 +165,7 @@ def test_images_call_existing_helpers_and_detect_webp_disguised_as_jpg(tmp_path,
         monkeypatch.setattr(checks.legacy_images, name, wrapped)
     picture(tmp_path / "详情图/1.jpg")
     assert precheck_task(Task("123456789", tmp_path))["detail"].status == "ready"
-    assert set(used) == {"sniff_image", "disguised_image", "image_size", "detail_too_tall"}
+    assert used == ["sniff_image"]
     picture(tmp_path / "主图1x1/1.jpg", kind="WEBP")
     result = precheck_task(Task("123456789", tmp_path))["images_11"]
     assert result.status == "invalid" and "webp" in result.reasons[0]

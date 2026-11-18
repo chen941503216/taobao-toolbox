@@ -275,7 +275,7 @@ async def test_daily_limit_counts_attempted_items_not_retries(build, store):
 
 @pytest.mark.asyncio
 async def test_consecutive_failures_stop_before_next_link(build):
-    engine, driver, plan, _ = build([Fault("open", "missing_item", times=-1)])
+    engine, driver, plan, _ = build([Fault("open", "timeout", times=-1)])
     plan["pacing"]["stop_after_consecutive_failures"] = 2
     result = await engine.run_batch(tasks("1000000000001", "1000000000002", "1000000000003"), plan)
     assert result["status"] == "stopped"

@@ -50,6 +50,13 @@ def stub_uploader(monkeypatch, keys, failure=None, calls=None):
         page.url = 'https://myseller.taobao.com/home.htm/sucai-tu/home'
         if failure is not None:
             raise failure
+        from toolbox.drivers.image_adapter import append_ledger, image_file_key, md5_of, validate_image_names
+        for module, mat in materials.items():
+            for name, path, key in zip(validate_image_names(item_id, module, mat), mat.files, keys.get(module, ())):
+                if key and image_file_key(key) == key:
+                    append_ledger({'type': 'file', 'status': 'ok', 'via': 'response', 'name': name,
+                                   'url': 'https://img.alicdn.com/' + key, 'md5': md5_of(path),
+                                   'size': path.stat().st_size}, self.ledger_path)
         return {module: list(value) for module, value in keys.items()}
 
     monkeypatch.setattr(real.ImagePreuploader, 'prepare', prepare)
@@ -203,7 +210,7 @@ async def test_original_prepare_error_and_failed_close_preserve_evidence_and_sto
     ([image_file_key(NEW), None], True),
     ([None, None], True),
 ])
-async def test_response_keys_and_search_fallback_are_ordered_and_persisted(tmp_path, monkeypatch, expected, weak):
+async def test_response_keys_must_be_complete_and_ordered(tmp_path, monkeypatch, expected, weak):
     upload_page, page = Page(), Page()
     value = make_driver(tmp_path, [upload_page, page, page])
     item = material(tmp_path, 'images_11', count=2)
@@ -213,19 +220,23 @@ async def test_response_keys_and_search_fallback_are_ordered_and_persisted(tmp_p
     await value.open(ITEM)
     baseline = await value.read_current('images_11')
     assert baseline['preuploaded_file_keys'] == expected
-    assert ('核对较弱' in baseline['verification_note']) is weak
-    if expected == [None, None]:
-        assert '未完成上传身份核对' in baseline['verification_note']
+    if weak:
+        assert '文件键不完整' in baseline['verification_note']
+        with pytest.raises(DriverError) as rejected:
+            await value.delete('images_11')
+        assert rejected.value.kind == 'mismatch'
+        assert page.sources['images_11'] == [OLD]
+        return
     await value.delete('images_11')
     await value.add('images_11', item)
     assert value.expected_image_keys['images_11'] == [image_file_key(NEW), image_file_key(OTHER)]
     assert await value.verify('images_11', item)
-    assert any(('核对较弱' in note) is weak for note in value.notes if '核对' in note)
+    assert any('按上传响应文件键核对' in note for note in value.notes)
     value._submitted = True
     await value.close()
     await value.open(ITEM)
     assert await value.readback('images_11', item)
-    # 补记槽只有添加后的身份；以后同样不能接受另一个键。
+    # 回读不能接受另一个键。
     page.sources['images_11'][1] = OLD
     with pytest.raises(DriverError) as caught:
         await value.readback('images_11', item)
@@ -239,8 +250,8 @@ async def test_response_keys_and_search_fallback_are_ordered_and_persisted(tmp_p
     ([image_file_key(NEW), None], [OTHER, NEW]),
 ])
 async def test_response_mismatch_never_submits_and_report_keeps_screenshot(tmp_path, monkeypatch, expected, actual):
-    upload_page, page = Page(), Page()
-    value = make_driver(tmp_path, [upload_page, page])
+    page, upload_page = Page(), Page()
+    value = make_driver(tmp_path, [page, upload_page])
     item = material(tmp_path, 'images_11', count=2)
     stub_uploader(monkeypatch, {'images_11': expected})
     uploads(monkeypatch, sources=actual)
@@ -253,12 +264,14 @@ async def test_response_mismatch_never_submits_and_report_keeps_screenshot(tmp_p
         assert result['items'][0]['status'] == 'failed'
         assert not store.unresolved_submissions()
         row = store.get_module(ITEM, 'images_11')
-        assert row['error_type'] == 'mismatch' and row['action'] == 'add'
+        assert row['error_type'] == 'mismatch' and row['action'] == ('material_recheck' if None in expected else 'add')
+        if None in expected:
+            assert page.sources['images_11'] == [OLD] and ('upload', 'images_11') not in page.calls
         shot = Path(row['screenshot_path'])
         assert shot.is_file() and tmp_path / 'runs' / result['run_id'] / 'shots' in shot.parents
         baseline = json.loads(Path(row['baseline_path']).read_text(encoding='utf-8'))['data']
         assert baseline['preuploaded_file_keys'] == expected
-        assert ('核对较弱' in baseline['verification_note']) is (None in expected)
+        assert ('文件键不完整' in baseline['verification_note']) is (None in expected)
         workbook = load_workbook(result['report_path'], read_only=True)
         try:
             report_rows = list(workbook['失败'].iter_rows(values_only=True))
@@ -272,8 +285,8 @@ async def test_response_mismatch_never_submits_and_report_keeps_screenshot(tmp_p
 
 @pytest.mark.asyncio
 async def test_prepare_failure_report_contains_screenshot_without_edit_page(tmp_path, monkeypatch):
-    page = Page()
-    value = make_driver(tmp_path, [page])
+    edit_page, upload_page = Page(), Page()
+    value = make_driver(tmp_path, [edit_page, upload_page])
     stub_uploader(monkeypatch, {}, DriverError('deterministic', '平台拒收，没传上', module='images_11'))
     item = material(tmp_path, 'images_11')
     checks = {module: item if module == 'images_11' else Precheck(module, 'no_material')
@@ -292,17 +305,18 @@ async def test_prepare_failure_report_contains_screenshot_without_edit_page(tmp_
             assert list(workbook['失败'].iter_rows(values_only=True))[1][7] == row['screenshot_path']
         finally:
             workbook.close()
-    assert len(value.session.opens) == 1
-    assert not any(call[0] in ('goto', 'click') for call in page.calls)
+    assert len(value.session.opens) == 2
+    assert upload_page.closed and edit_page.closed
+    assert not any(call[0] == 'click' for call in edit_page.calls)
 
 
 @pytest.mark.asyncio
 async def test_explicit_save_failure_keeps_screenshot_in_report_without_resubmit(tmp_path, monkeypatch):
     # 测试内存放行，仅验证提交状态机；不修改仓库真实验证登记。
     monkeypatch.setattr(real_gate, 'verified_modules', lambda path=None: IMAGE_MODULES)
-    upload_page, page = Page(), Page()
+    page, upload_page = Page(), Page()
     page.success, page.save_error = False, '保存失败'
-    value = make_driver(tmp_path, [upload_page, page])
+    value = make_driver(tmp_path, [page, upload_page])
     stub_uploader(monkeypatch, {'images_11': [image_file_key(NEW)]})
     uploads(monkeypatch, sources=[NEW])
     item = material(tmp_path, 'images_11')

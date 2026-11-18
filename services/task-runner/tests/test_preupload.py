@@ -1,6 +1,7 @@
 """预传图（scripts/preupload.py）+ 共用上传清单 upload_manifest 的纯逻辑测试。"""
 from __future__ import annotations
 
+import os
 import importlib.util
 import json
 from pathlib import Path
@@ -27,9 +28,9 @@ def _product(tmp_path, n34=5, n11=5, expect=None, vertical=True, sku=('黑色', 
              colors=('米白', '黑色', '灰色')):
     d = tmp_path / 'HERLAND【奶糖裤】测试'
     for i in range(1, n34 + 1):
-        _jpg(d / '3:4主图' / f'{i:02d}.jpg', f'a{i}'.encode())
+        _jpg(d / '主图3x4' / f'{i:02d}.jpg', f'a{i}'.encode())
     for i in range(1, n11 + 1):
-        _jpg(d / '1:1主图' / f'{i:02d}.jpg', f'b{i}'.encode())
+        _jpg(d / '主图1x1' / f'{i:02d}.jpg', f'b{i}'.encode())
     if vertical:
         _jpg(d / '竖图.jpg', b'v')
     for c in sku:
@@ -124,7 +125,7 @@ def test_plan_product_skips_done_and_flags_md5_change(tmp_path):
     d, _ = _product(tmp_path, detail=1)
     ledger = tmp_path / 'l.jsonl'
     m.append_ledger({'type': 'file', 'name': 'q531509p_m34_01.jpg', 'status': 'ok',
-                     'md5': m.md5_of(d / '3:4主图' / '01.jpg')}, ledger)
+                     'md5': m.md5_of(d / '主图3x4' / '01.jpg')}, ledger)
     m.append_ledger({'type': 'file', 'name': 'q531509p_m34_02.jpg', 'status': 'ok', 'md5': 'old'}, ledger)
     m.append_ledger({'type': 'product', 'product': 'x', 'status': 'ready'}, ledger)
     with open(ledger, 'a') as f:
@@ -306,11 +307,11 @@ def test_sniff_image_same_in_executor_and_collector():
 
 def test_manifest_flags_webp_disguised_as_jpg(tmp_path):
     d, info = _product(tmp_path)
-    (d / '3:4主图' / '01.jpg').write_bytes(_WEBP)
-    (d / '1:1主图' / '02.jpg').write_bytes(_WEBP)
+    (d / '主图3x4' / '01.jpg').write_bytes(_WEBP)
+    (d / '主图1x1' / '02.jpg').write_bytes(_WEBP)
     man = upload_manifest(d, info)
     assert len(man['problems']) == 1
-    assert man['problems'][0].startswith('2 张图内容是 WEBP 不是 JPG') and '3:4主图/01.jpg' in man['problems'][0]
+    assert man['problems'][0].startswith('2 张图内容是 WEBP 不是 JPG') and '主图3x4/01.jpg' in man['problems'][0]
     assert upload_manifest(*_product(tmp_path / 'ok'))['problems'] == []     # 认不出的测试桩不误报
 
 
@@ -367,3 +368,23 @@ async def test_collect_detail_import_is_safe_and_refuses_webp(tmp_path):
     out = tmp_path / '01.jpg'
     assert await m.dl(_Session(_WEBP), sem, 'https://x/a.jpg', out, m.IMG_HEADERS, 5000) is False and not out.exists()
     assert await m.dl(_Session(_JPEG), sem, 'https://x/a.jpg', out, m.IMG_HEADERS, 5000) is True
+
+
+def test_publisher_reads_windows_main_image_directories(tmp_path):
+    from task_runner.executors.taobao_list_real import RealPublisher
+    folder, _ = _product(tmp_path, n34=2, n11=1)
+    publisher = RealPublisher(None, folder, tmp_path / 'output', lambda message: None)
+    assert publisher.img34 == [folder / '主图3x4' / '01.jpg', folder / '主图3x4' / '02.jpg']
+    assert publisher.img11 == [folder / '主图1x1' / '01.jpg']
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows 文件名不支持冒号；旧目录兼容在 POSIX 验证')
+def test_legacy_main_image_directories_and_ambiguous_aliases(tmp_path):
+    folder, info = _product(tmp_path)
+    (folder / '主图3x4').rename(folder / '3:4主图')
+    (folder / '主图1x1').rename(folder / '1:1主图')
+    manifest = upload_manifest(folder, info)
+    assert [item['kind'] for item in manifest['items'][:10]] == ['m34'] * 5 + ['m11'] * 5
+    (folder / '主图3x4').mkdir()
+    with pytest.raises(ValueError, match='同时存在'):
+        upload_manifest(folder, info)

@@ -6,9 +6,10 @@ import uuid
 from toolbox.compat import setup_legacy_paths
 setup_legacy_paths()
 from uploader.states import UploadError, UploadResult
-from uploader.verification import FORM_READER, assert_chart_matches, product_id
+from uploader.verification import (FORM_READER, SAVE_WATCH_INSTALL_JS, SAVE_WATCH_READ_JS,
+                                   assert_chart_matches, product_id)
 
-# 来源：sizechart-tool/uploader/verification.py::verify_filled；仅将 Playwright 调用改为 await。
+# 尺码表纯校验内核的异步页面读取。
 async def verify_filled(page, chart):
     try:
         assert_chart_matches(await page.evaluate(FORM_READER), chart)
@@ -18,45 +19,10 @@ async def verify_filled(page, chart):
         raise UploadError(f'无法读取商品尺寸表，未验证填入：{exc}') from exc
 
 
-# 来源：sizechart-tool/uploader/verification.py::pending_result。
-# chart 非空时脚本与原实现完全相同；纯图片提交只省略表单快照读取。
+# 使用内核中唯一的保存监听脚本；纯图片提交省略表单快照读取。
 async def pending_result(page, chart, path, message):
     token = uuid.uuid4().hex
-    script = r"""token => { // sizechart-install-save-watch
-      if (window.__sizechartSaveWatch) window.__sizechartSaveWatch.dispose();
-      const readForm = FORM_FUNCTION;
-      const state = {token, clicked: false, success: false, error: '', submitted: null, url: location.href};
-      const selector = '[role=alert], [role=status], .next-message, .next-feedback';
-      const success = new Set(['保存成功', '提交成功', '商品信息保存成功', '宝贝信息提交成功', '商品修改成功']);
-      const seen = new Map();
-      let oldSuccess = new Set();
-      const scan = (record) => {
-        for (const node of seen.keys()) if (!node.isConnected) seen.delete(node);
-        for (const node of document.querySelectorAll(selector)) {
-          const text = node.getClientRects().length ? node.innerText.trim() : '';
-          if (record && state.clicked && text && seen.get(node) !== text) {
-            if (success.has(text) && !oldSuccess.has(text)) state.success = true;
-            if (/保存失败|提交失败|校验失败|不符合模板/.test(text)) { state.error = text; state.success = false; }
-          }
-          seen.set(node, text);
-        }
-      };
-      scan(false);
-      const onClick = event => {
-        const button = event.target.closest('button');
-        if (!button || button.innerText.trim() !== '提交宝贝信息') return;
-        scan(false);
-        oldSuccess = new Set([...seen.values()].filter(text => success.has(text)));
-        state.clicked = true; state.success = false; state.error = '';
-        state.submitted = readForm(); state.url = location.href;
-      };
-      const observer = new MutationObserver(() => scan(true));
-      observer.observe(document.body, {subtree:true, childList:true, characterData:true, attributes:true});
-      document.addEventListener('click', onClick, true);
-      state.dispose = () => { observer.disconnect(); document.removeEventListener('click', onClick, true); };
-      window.__sizechartSaveWatch = state;
-      return true;
-    }""".replace('FORM_FUNCTION', FORM_READER if chart is not None else '() => null')
+    script = SAVE_WATCH_INSTALL_JS.replace('FORM_FUNCTION', FORM_READER if chart is not None else '() => null')
     try:
         if await page.evaluate(script, token) is not True:
             raise UploadError('无法启用本次保存校验，请保留页面人工核对')
@@ -70,7 +36,7 @@ async def pending_result(page, chart, path, message):
                         owner_thread=threading.get_ident())
 
 
-# 来源：sizechart-tool/uploader/verification.py::confirm_saved；仅将 Playwright 调用改为 await。
+# 本次点击、令牌、地址、成功证据和尺码值均须通过校验。
 async def confirm_saved(result):
     if result.saved:
         return result
@@ -103,5 +69,4 @@ async def confirm_saved(result):
 
 
 async def read_save_proof(page):
-    # 来源：verification.confirm_saved 中的只读保存监听脚本，原样搬运。
-    return await page.evaluate('() => { // sizechart-read-save-watch\n          const s = window.__sizechartSaveWatch;\n          return s ? {token:s.token, clicked:s.clicked, success:s.success, error:s.error,\n                      submitted:s.submitted, url:s.url} : null;\n        }')
+    return await page.evaluate(SAVE_WATCH_READ_JS)

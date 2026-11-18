@@ -3,6 +3,9 @@
 调用者须在打开状态库前持有机器运行锁。移动发生在同一数据根目录内，
 每一项用原子 rename；中途退出后再次调用可继续剩余项，不覆盖已有资产。
 """
+import json
+import os
+import tempfile
 from pathlib import Path
 
 
@@ -15,29 +18,80 @@ LEGACY_DIRECTORIES = (
     "runs", "reports", "baselines", "size-chart-uploads", "uploads", "browser_profile",
 )
 LEGACY_ASSETS = LEGACY_FILES + LEGACY_DIRECTORIES
+REAL_LEGACY_FILES = LEGACY_FILES + ("video_upload_ledger.jsonl",)
+REAL_LEGACY_ASSETS = REAL_LEGACY_FILES + LEGACY_DIRECTORIES
+
+
+def checked_path(root, path, directory=False, recursive=False):
+    """拒绝边界穿越、根及各级符号链接；绝不通过 resolve 掩盖链接。"""
+    root, path = Path(root).expanduser().absolute(), Path(path).expanduser().absolute()
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        raise ValueError("只允许数据目录内路径，数据路径越界") from None
+    if ".." in relative.parts:
+        raise ValueError("只允许数据目录内路径，数据路径越界")
+    for parent in reversed((root,) + tuple(root.parents)):
+        if parent.is_symlink():
+            raise ValueError("数据路径不能包含符号链接")
+    current = root
+    for part in relative.parts[:-1]:
+        current = current / part
+        if current.is_symlink() or (current.exists() and not current.is_dir()):
+            raise ValueError("数据路径父目录必须为普通目录，不能为符号链接")
+    _check_asset(path, directory, recursive=recursive)
+    return path
+
+
+def atomic_json(path, data):
+    """同目录唯一临时文件 + 原子替换；拒绝已有目标或父级链接。"""
+    path = Path(path).expanduser().absolute()
+    checked_path(path.parent, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + "-", dir=str(path.parent))
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        checked_path(path.parent, path)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def mode_data_path(root, driver):
     """返回模式专属目录；绝不接受任意路径或复用符号链接目录。"""
     if driver not in ("fake", "real"):
         raise ValueError("数据模式必须为 fake 或 real")
-    path = Path(root).expanduser() / driver
+    root = Path(root).expanduser()
+    path = root / driver
+    checked_path(root, path, directory=True)
     if path.is_symlink() or (path.exists() and not path.is_dir()):
         raise ValueError("模式数据目录必须为独立的普通目录：{}".format(path))
     return path
 
 
-def _check_asset(path, directory):
+def _check_asset(path, directory, recursive=True):
+    # Chromium 自己管理内部锁链接和缓存；只检查档案目录与祖先边界。
+    if directory and path.name == "browser_profile":
+        recursive = False
     if path.is_symlink():
         raise ValueError("数据资产不能为符号链接，请先人工核查：{}".format(path))
     if not path.exists():
         return
     if (directory and not path.is_dir()) or (not directory and not path.is_file()):
         raise ValueError("数据资产类型不符合预期，请先人工核查：{}".format(path))
-    if directory:
+    if not directory and path.stat().st_nlink > 1:
+        raise ValueError("数据资产与其他路径引用同一文件（硬链接），请先人工核查")
+    if directory and recursive:
         for entry in path.rglob("*"):
             if entry.is_symlink():
                 raise ValueError("数据资产中存在符号链接，请先人工核查：{}".format(entry))
+            if entry.is_file() and entry.stat().st_nlink > 1:
+                raise ValueError("数据资产与其他路径引用同一文件（硬链接），请先人工核查")
 
 
 def prepare_data_layout(root):
@@ -49,14 +103,31 @@ def prepare_data_layout(root):
     root = Path(root).expanduser()
     fake = mode_data_path(root, "fake")
     real = mode_data_path(root, "real")
+    default = checked_path(root, real / "shops" / "default", directory=True)
+    checked_path(root, real / "shops.json")
+    from toolbox.gui.shop_profiles import ShopProfiles
+    shops = ShopProfiles(root).list()  # 损坏/重复的注册表也必须在任何资产移动前拒绝。
+    for shop in shops:
+        checked_path(root, real / 'shops' / shop['shop_id'] / 'browser_profile',
+                     directory=True, recursive=False)
+    real_pending = []
+    for name in REAL_LEGACY_ASSETS:
+        directory = name in LEGACY_DIRECTORIES
+        source, target = real / name, default / name
+        checked_path(root, source, directory, recursive=name != "browser_profile")
+        checked_path(root, target, directory, recursive=name != "browser_profile")
+        if source.exists():
+            if target.exists():
+                raise ValueError("旧真实数据与默认店铺冲突，未覆盖，请先人工核查")
+            real_pending.append((source, target))
     pending = []
     # 必须先检查所有资产，再移动任何一项，避免遇到后面的冲突才发现。
     for name in LEGACY_ASSETS:
         directory = name in LEGACY_DIRECTORIES
         source, target = root / name, fake / name
-        _check_asset(source, directory)
-        _check_asset(target, directory)
-        _check_asset(real / name, directory)
+        checked_path(root, source, directory, recursive=name != "browser_profile")
+        checked_path(root, target, directory, recursive=name != "browser_profile")
+        checked_path(root, real / name, directory, recursive=name != "browser_profile")
         if source.exists():
             if target.exists():
                 raise ValueError("旧模拟数据与模拟目录冲突，未覆盖，请先人工核查：{} 和 {}".format(
@@ -74,6 +145,24 @@ def prepare_data_layout(root):
         if target.exists() or target.is_symlink():
             raise ValueError("迁移目标已存在，未覆盖：{}".format(target))
         source.rename(target)
+    if real_pending:
+        # 注册表先验证；移动失败回滚本次已移动的真实资产。进程中断时
+        # 每项 rename 仍然原子，再启动可继续未迁移部分，不复制/合并数据库。
+        profiles = ShopProfiles(root)
+        profiles.ensure_default()
+        default.mkdir(parents=True, exist_ok=True)
+        moved = []
+        try:
+            for source, target in real_pending:
+                if target.exists() or target.is_symlink():
+                    raise ValueError("迁移目标已存在，未覆盖")
+                source.rename(target)
+                moved.append((source, target))
+        except BaseException:
+            for source, target in reversed(moved):
+                if not source.exists() and not source.is_symlink():
+                    target.rename(source)
+            raise
 
 
 def relocated_legacy_path(root, value):
@@ -97,6 +186,25 @@ def relocated_legacy_path(root, value):
     if ".." in relative.parts or source.exists() or source.is_symlink():
         return str(value)
     target = mode_data_path(root, "fake") / relative
+    checked_path(root, target, directory=target.is_dir())
     if target.exists():
         return str(target)
     return str(value)
+
+
+def relocated_real_legacy_path(root, value):
+    """仅默认真实店铺读取旧 real 顶层证据；不跨入其他店铺或 fake。"""
+    if not isinstance(value, (str, Path)) or not value:
+        return value
+    root = Path(root).expanduser().absolute()
+    source = Path(value).expanduser()
+    try:
+        relative = source.relative_to(root / "real")
+    except ValueError:
+        return str(value)
+    if (not relative.parts or relative.parts[0] not in REAL_LEGACY_ASSETS
+            or ".." in relative.parts or source.exists() or source.is_symlink()):
+        return str(value)
+    target = root / "real" / "shops" / "default" / relative
+    checked_path(root, target, directory=source.name in LEGACY_DIRECTORIES)
+    return str(target) if target.exists() else str(value)

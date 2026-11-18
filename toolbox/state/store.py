@@ -133,6 +133,9 @@ class StateStore:
                 BEGIN SELECT RAISE(ABORT, '备注只允许追加'); END;
             CREATE INDEX IF NOT EXISTS events_run ON events(run_id, event_id);
             CREATE INDEX IF NOT EXISTS run_items_day ON run_items(started_at);
+            CREATE INDEX IF NOT EXISTS run_items_opened_day ON run_items(
+                substr(COALESCE(json_extract(fields, '$.opened_at'), started_at), 1, 10)
+            ) WHERE json_type(fields, '$.counted') = 'true';
         """)
         self.connection.commit()
 
@@ -175,6 +178,16 @@ class StateStore:
                if archived else "SELECT * FROM tasks ORDER BY rowid")
         return [Task(row["item_id"], Path(row["material_dir"]), row["note"])
                 for row in self.connection.execute(sql)]
+
+    def get_task(self, item_id):
+        """仅查询活动任务；移除的任务保留审计历史，不可重新运行。"""
+        archived = self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='archived_tasks'").fetchone()
+        sql = "SELECT * FROM tasks WHERE item_id=?"
+        if archived:
+            sql += " AND item_id NOT IN (SELECT item_id FROM archived_tasks)"
+        row = self.connection.execute(sql, (item_id,)).fetchone()
+        return Task(row["item_id"], Path(row["material_dir"]), row["note"]) if row else None
 
     def remove_tasks(self, item_ids):
         """从当前任务列表移除，保留模块、运行、备注及审计历史；重新导入可恢复。"""
@@ -281,6 +294,23 @@ class StateStore:
     def list_run_items(self, run_id):
         return [self._unpack(row) for row in self.connection.execute("SELECT * FROM run_items WHERE run_id=? ORDER BY rowid", (run_id,))]
 
+    def get_run_item(self, run_id, item_id):
+        return self._unpack(self.connection.execute(
+            "SELECT * FROM run_items WHERE run_id=? AND item_id=?", (run_id, item_id)).fetchone())
+
+    def latest_run_items(self):
+        """按运行创建顺序取各链接最新快照；不以随机 run_id 或完成时序猜测。"""
+        rows = self.connection.execute("""
+            SELECT item.* FROM run_items AS item
+            JOIN runs AS run ON run.run_id=item.run_id
+            JOIN (SELECT ri.item_id, MAX(r.rowid) AS latest
+                  FROM run_items AS ri JOIN runs AS r ON r.run_id=ri.run_id
+                  GROUP BY ri.item_id) AS last
+              ON last.item_id=item.item_id AND last.latest=run.rowid
+            ORDER BY run.rowid,item.rowid
+        """)
+        return {row["item_id"]: self._unpack(row) for row in rows}
+
     def list_run_modules(self, run_id):
         return [self._unpack(row) for row in self.connection.execute("SELECT * FROM run_modules WHERE run_id=? ORDER BY item_id,module", (run_id,))]
 
@@ -288,14 +318,13 @@ class StateStore:
         """每日额度只计成功打开编辑页的运行链接，重试不重复计数。"""
         if hasattr(day, "isoformat"):
             day = day.isoformat()
-        rows = self.connection.execute("SELECT started_at,fields FROM run_items")
-        count = 0
-        for row in rows:
-            fields = json.loads(row["fields"])
-            when = fields.get("opened_at", row["started_at"])
-            if fields.get("counted") is True and when[:10] == str(day)[:10]:
-                count += 1
-        return count
+        # opened_at 可能跨过 started_at 的日期边界，必须沿用实际开页时间。
+        # 部分索引只收 counted=true，SQL 内完成计数，不扫描/解析历史 JSON。
+        return self.connection.execute("""
+            SELECT COUNT(*) FROM run_items
+            WHERE json_type(fields, '$.counted') = 'true'
+              AND substr(COALESCE(json_extract(fields, '$.opened_at'), started_at), 1, 10)=?
+        """, (str(day)[:10],)).fetchone()[0]
 
     def submission_history(self, item_id=None):
         """提交意图及独立人工结论；不改写原运行快照。"""

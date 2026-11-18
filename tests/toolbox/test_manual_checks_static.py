@@ -1,4 +1,4 @@
-"""仅解析手动检查脚本，不导入或执行；锁住默认离线边界和只读/演练限制。"""
+"""静态检查与隔离导入门禁；不运行现场动作，保留只读/演练限制。"""
 import ast
 import configparser
 import fnmatch
@@ -79,3 +79,66 @@ def test_real_size_chart_manual_check_cannot_select_a_saving_mode():
             assert node.func.attr != "submit"
             if node.func.attr == "add_argument":
                 assert "--mode" not in [arg.value for arg in node.args if isinstance(arg, ast.Constant)]
+
+
+def test_all_toolbox_manual_checks_import_without_external_actions():
+    """隔离进程内封锁页面/GUI/OCR/网络/写入入口，再逐个执行模块导入。"""
+    import os
+    import subprocess
+    import sys
+    script = r'''
+import builtins
+import importlib.util
+import io
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
+from toolbox.compat import setup_legacy_paths
+setup_legacy_paths()
+# 预加载被封锁的依赖，避免把库本身初始化误认为检查脚本动作。
+from toolbox.drivers import real
+from toolbox.core import browser
+from sizechart import ocr_engine, parse_chart, xls_surgery, excel_writer
+import playwright.async_api, playwright.sync_api, tkinter, asyncio, socket, subprocess, webbrowser, time
+
+class ImportAction(BaseException):
+    pass
+
+def blocked(*args, **kwargs):
+    raise ImportAction('manual check acted at import')
+
+def readonly_open(original):
+    def open_file(file, mode='r', *args, **kwargs):
+        if isinstance(mode, str) and any(flag in mode for flag in 'wax+'):
+            blocked()
+        return original(file, mode, *args, **kwargs)
+    return open_file
+
+with ExitStack() as guards:
+    for target in (
+        'playwright.async_api.async_playwright', 'playwright.sync_api.sync_playwright',
+        'toolbox.core.browser.BrowserSession._start', 'toolbox.core.browser.BrowserSession.new_page',
+        'toolbox.engine.Engine.run_batch', 'toolbox.gui.service.ToolboxService.__init__',
+        'toolbox.state.StateStore.__init__', 'asyncio.run', 'tkinter.Tk', 'tkinter.Toplevel',
+        'sizechart.ocr_engine.get_engine', 'sizechart.ocr_engine.run_ocr',
+        'sizechart.parse_chart.parse_image', 'sizechart.xls_surgery.write_surgery',
+        'sizechart.excel_writer.write_chart', 'socket.socket', 'socket.create_connection',
+        'subprocess.Popen', 'webbrowser.open', 'time.sleep', 'os.mkdir',
+        'pathlib.Path.write_text', 'pathlib.Path.write_bytes',
+    ):
+        guards.enter_context(patch(target, side_effect=blocked))
+    guards.enter_context(patch('builtins.open', readonly_open(builtins.open)))
+    guards.enter_context(patch('io.open', readonly_open(io.open)))
+    paths = sorted(Path('toolbox/manual_checks').glob('*.py'))
+    assert paths
+    for path in paths:
+        spec = importlib.util.spec_from_file_location('manual_safety_' + path.stem, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    print('safe imports:', len(paths))
+'''
+    result = subprocess.run([sys.executable, '-B', '-c', script], cwd=ROOT,
+                            env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'),
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'safe imports:' in result.stdout

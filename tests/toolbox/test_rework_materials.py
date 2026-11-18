@@ -119,9 +119,9 @@ def test_review10_unchanged_files_reuse_hash_and_changed_files_rehash(tmp_path, 
     first = prechecker(task)["images_11"].fingerprint
     initial_count = len(opened)
     second = prechecker.check_module(task, "images_11").fingerprint
-    # 图像有效性仍重查；只有哈希的整文件读取被复用。
+    # H1：完整图片校验与哈希均按 stat 复用；变更后两者都必须重新读取。
     cached_reads = len(opened) - initial_count
-    assert first == second and initial_count == cached_reads + 1
+    assert first == second and initial_count >= 1 and cached_reads == 0
     Image.new("RGB", (120, 120), "red").save(image, format="JPEG")
     before = len(opened)
     changed = prechecker.check_module(task, "images_11").fingerprint

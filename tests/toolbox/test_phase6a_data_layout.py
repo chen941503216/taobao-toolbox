@@ -132,21 +132,21 @@ def test_unknown_mode_rejected(tmp_path, driver):
 
 
 @pytest.mark.parametrize("location", ["fake", "real", "runs", "state.sqlite3", "fake/runs"])
-def test_symlink_mode_or_asset_is_rejected(tmp_path, location):
+def test_symlink_mode_or_asset_is_rejected(tmp_path, location, make_symlink):
     external = tmp_path / "outside"
     external.mkdir()
     target = tmp_path / "data" / location
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.symlink_to(external, target_is_directory=True)
+    make_symlink(target, external, target_is_directory=True)
     with pytest.raises(ValueError, match="符号链接|普通目录"):
         prepare_data_layout(tmp_path / "data")
     assert target.is_symlink()
 
 
-def test_nested_symlink_prevents_moving_entire_batch(tmp_path):
+def test_nested_symlink_prevents_moving_entire_batch(tmp_path, make_symlink):
     (tmp_path / "state.sqlite3").write_bytes(b"untouched")
     (tmp_path / "runs").mkdir()
-    (tmp_path / "runs" / "link").symlink_to(tmp_path / "missing")
+    make_symlink(tmp_path / "runs" / "link", tmp_path / "missing")
     with pytest.raises(ValueError, match="符号链接"):
         prepare_data_layout(tmp_path)
     assert (tmp_path / "state.sqlite3").read_bytes() == b"untouched"
@@ -179,3 +179,67 @@ def test_legacy_path_projection_never_guesses_or_reads_real_data(tmp_path):
     old.parent.mkdir(parents=True)
     old.write_bytes(b"another report")
     assert relocated_legacy_path(root, str(old)) == str(old)
+
+
+@pytest.mark.parametrize('relative', ['real/browser_profile', 'real/shops/default/browser_profile',
+                                      'browser_profile', 'fake/browser_profile'])
+def test_browser_internal_locks_and_cache_do_not_block_start_or_migration(tmp_path, make_symlink, relative):
+    profile = tmp_path / relative
+    (profile / 'Cache').mkdir(parents=True)
+    (profile / 'Cache/data').write_bytes(b'chromium cache')
+    make_symlink(profile / 'SingletonLock', '127.0.0.1-12345')
+    prepare_data_layout(tmp_path)
+    prepare_data_layout(tmp_path)
+    mode = 'real/shops/default' if relative.startswith('real/') else 'fake'
+    target = tmp_path / mode / 'browser_profile'
+    assert (target / 'SingletonLock').is_symlink()
+    assert (target / 'Cache/data').read_bytes() == b'chromium cache'
+
+
+@pytest.mark.parametrize('relative', ['real/browser_profile', 'real/shops/default/browser_profile',
+                                      'browser_profile', 'fake/browser_profile'])
+def test_browser_profile_itself_must_be_a_normal_directory(tmp_path, make_symlink, relative):
+    target = tmp_path / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    external = tmp_path / 'external'
+    external.mkdir()
+    make_symlink(target, external, target_is_directory=True)
+    with pytest.raises(ValueError, match='符号链接'):
+        prepare_data_layout(tmp_path)
+    assert target.is_symlink()
+
+
+@pytest.mark.parametrize('name', ['baselines', 'uploads', 'runs', 'reports'])
+@pytest.mark.parametrize('link_type', ['symlink', 'hardlink'])
+def test_business_assets_still_recursively_reject_links(tmp_path, make_symlink, name, link_type):
+    import os
+    path = tmp_path / 'real/shops/default' / name / 'nested'
+    path.mkdir(parents=True)
+    outside = tmp_path / 'outside'
+    outside.write_bytes(b'original')
+    if link_type == 'symlink':
+        make_symlink(path / 'link', outside)
+    else:
+        os.link(outside, path / 'link')
+    with pytest.raises(ValueError, match='符号链接|硬链接'):
+        prepare_data_layout(tmp_path)
+
+
+def test_registered_nondefault_browser_profile_checks_boundary_only(tmp_path, make_symlink):
+    from toolbox.gui.shop_profiles import ShopProfiles
+    from toolbox.gui.data_layout import checked_path
+    profiles = ShopProfiles(tmp_path)
+    profiles.create('第二店铺', 'shop-b')
+    profile = profiles.directory('shop-b') / 'browser_profile'
+    profile.mkdir()
+    lock = profile / 'SingletonLock'
+    make_symlink(lock, '127.0.0.1-12345')
+    prepare_data_layout(tmp_path)
+    assert checked_path(tmp_path, profile, directory=True, recursive=True) == profile
+    lock.unlink()
+    profile.rmdir()
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    make_symlink(profile, outside, target_is_directory=True)
+    with pytest.raises(ValueError, match='符号链接'):
+        prepare_data_layout(tmp_path)

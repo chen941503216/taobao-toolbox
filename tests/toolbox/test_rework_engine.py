@@ -95,16 +95,17 @@ async def test_rework2_mandatory_rejection_continues_then_stays_held(setup, acti
     assert driver.count('submit',A) == 2
 
 @pytest.mark.asyncio
-async def test_rework2_mandatory_counts_failure_but_held_does_not_break_streak(setup):
+async def test_rework2_mandatory_and_held_are_item_failures_and_queue_continues(setup):
     store, build = setup
     store.upsert_task(Task(B,'.'))
     store.set_module(B,'images_11','attention',reason='之前已拒收')
     engine, driver, plan = build([Fault('submit','mandatory_fields',item_id=A), Fault('submit','mandatory_fields',item_id=C)])
     plan['pacing']['stop_after_consecutive_failures'] = 2
     result = await engine.run_batch(tasks(A,B,C,D),plan)
-    assert result['status'] == 'stopped'
-    assert driver.count('open', B) == 0 and driver.count('open', D) == 0
+    assert result['status'] == 'failed'
+    assert driver.count('open', B) == 0 and driver.count('submit', D) == 1
     assert driver.count('submit', C) == 1
+    assert all(not row['systemic_failure'] for row in result['items'])
 
 @pytest.mark.asyncio
 async def test_rework9_confirm_lists_materials_and_baseline_summary(setup):
@@ -188,12 +189,13 @@ async def test_resolve_pre_submit_attention_does_not_reuse_older_success(setup):
     assert driver.count('delete',A,'video') == 1
 
 @pytest.mark.asyncio
-async def test_pre_submit_close_error_does_not_stop_other_links(setup):
+async def test_pre_submit_close_error_stops_before_other_links(setup):
     _, build = setup
     engine, driver, plan = build([Fault('add','add_failed',item_id=A), Fault('close','timeout',item_id=A)])
-    await engine.run_batch(tasks(A,B),plan)
+    result = await engine.run_batch(tasks(A,B),plan)
     assert driver.count('submit',A) == 0
-    assert driver.count('submit',B) == 1
+    assert driver.count('open',B) == driver.count('submit',B) == 0
+    assert result['status'] == 'attention' and result['items'][0]['stop_batch']
 
 @pytest.mark.asyncio
 async def test_reset_done_requires_reason_and_preserves_unselected_modules(setup):

@@ -13,7 +13,7 @@ from toolbox.gui.presentation import (
     plan_to_form, task_row, validate_attention_action,
     import_result_text, pacing_warnings, PACING_FIELDS,
     EventLogFormatter, batch_result_text, recent_event_lines, run_status_text,
-    PRECHECK_FILTER_LABELS, precheck_groups,
+    PRECHECK_FILTER_LABELS, precheck_groups, SMART_DISCOUNT_LABELS,
 )
 from toolbox.gui.mode_policy import (
     REAL_MODE_CONFIRMATION, mode_identity, filter_real_plan, validate_mode_plan,
@@ -101,6 +101,7 @@ class ToolboxApp:
         self.receipt = None
         self.receipt_context = None
         self.review_window = None
+        self.weight_jin_to_kg = tk.BooleanVar(master=root, value=False)
         self.confirm_window = None
         self.confirm_request_id = None
         self.current_run = None
@@ -111,6 +112,8 @@ class ToolboxApp:
         self.settings = {}
         self.driver_mode = "fake"
         self.confirmed_shop = ""
+        self.shop = None
+        self.shops = []
         self.capability_states = {}
         self.registry_error = ""
         self.mode_switching = False
@@ -122,6 +125,18 @@ class ToolboxApp:
         self.mode_banner = tk.Label(root, text="模拟模式：不会操作真实店铺", background="#fff2cc", foreground="#754500",
                                     anchor="w", padx=16, pady=10, font=font.nametofont("TkHeadingFont"))
         self.mode_banner.pack(fill="x")
+        self.shop_bar = ttk.Frame(root, padding=(12, 6))
+        ttk.Label(self.shop_bar, text="当前店铺空间").pack(side="left")
+        self.shop_var = tk.StringVar()
+        self.shop_combo = ttk.Combobox(self.shop_bar, textvariable=self.shop_var, state="readonly", width=24)
+        self.shop_combo.pack(side="left", padx=8)
+        self.shop_combo.bind("<<ComboboxSelected>>", lambda event: self.switch_shop())
+        self.shop_add_button = ttk.Button(self.shop_bar, text="新增店铺", command=self.create_shop)
+        self.shop_add_button.pack(side="left", padx=4)
+        self.shop_rename_button = ttk.Button(self.shop_bar, text="重命名空间", command=self.rename_shop)
+        self.shop_rename_button.pack(side="left", padx=4)
+        self.shop_binding = tk.StringVar()
+        ttk.Label(self.shop_bar, textvariable=self.shop_binding).pack(side="left", padx=8)
         self.notebook = ttk.Notebook(root)
         self.notebook.pack(fill="both", expand=True, padx=10, pady=8)
         self.tabs = {}
@@ -156,6 +171,7 @@ class ToolboxApp:
 
     def _ready(self, result):
         self.driver_mode = result.get("driver", "fake")
+        self._shops_loaded(result)
         self.reader = GuiReader(result.get("db_path", self.service.db_path))
         self._update_mode_view()
         self.refresh()
@@ -173,11 +189,18 @@ class ToolboxApp:
             try:
                 callback(future.result())
             except Exception as exc:
+                if command == "delete":
+                    review = getattr(self, "review_window", None)
+                    if review and not review.closed:
+                        review.saving = False
+                        review._controls()
                 if command == "start":
                     self.running = False
-                if command == "mode_switch":
+                if command in ("mode_switch", "shop_switch"):
                     self.mode_switching = False
                     self.driver_var.set(getattr(self, "driver_mode", "fake"))
+                    self._shops_loaded({})
+                self._shop_controls()
                 self._error(exc)
         for _ in range(150):
             try:
@@ -229,6 +252,11 @@ class ToolboxApp:
         combo.pack(side="right")
         ttk.Label(bar, text="筛选").pack(side="right", padx=(8, 5))
         combo.bind("<<ComboboxSelected>>", lambda event: self.refresh())
+        organizer_bar = ttk.Frame(tab)
+        organizer_bar.pack(fill="x", pady=(6, 0))
+        ttk.Button(organizer_bar, text="打开素材整理台", command=self.open_organizer).pack(side="left", padx=(0, 6))
+        ttk.Button(organizer_bar, text="重选素材目录并整理", command=lambda: self.open_organizer(reselect=True)).pack(side="left", padx=(0, 6))
+        ttk.Button(organizer_bar, text="导入商品索引", command=self.import_catalog).pack(side="left")
         ttk.Label(tab, text="用 Ctrl（Mac 用 Command）多选，Shift 连选；双击查看详情、追加备注或强制重跑模块。").pack(anchor="w", pady=5)
         columns = [("item_id", "宝贝ID", 140), ("note", "备注", 110)]
         columns += [(m, MODULE_LABELS[m], 92) for m in MODULE_ORDER]
@@ -239,9 +267,12 @@ class ToolboxApp:
         self.last_selection = ()
         buttons = ttk.Frame(tab)
         buttons.pack(fill="x")
+        ttk.Button(buttons, text="全选", command=self.select_all_tasks).pack(side="left", padx=4)
+        ttk.Button(buttons, text="清空任务", command=self.clear_tasks).pack(side="left", padx=4)
         ttk.Button(buttons, text="查看所选详情", command=self.show_detail).pack(side="left")
         ttk.Button(buttons, text="批量审核所选尺码表", command=lambda: self.open_review(False)).pack(side="left", padx=6)
         ttk.Button(buttons, text="修改已审核尺码表", command=lambda: self.open_review(True)).pack(side="left")
+        ttk.Checkbutton(tab, text="体重斤→kg（÷2）；仅用于下一次识别", variable=self.weight_jin_to_kg).pack(anchor="w", pady=4)
         self.import_log = text_box(tab, 6)
         set_text(self.import_log, "导入时会在此列出无法识别的目录和错误。任务删除只移出列表，历史记录保留。")
 
@@ -275,6 +306,26 @@ class ToolboxApp:
             if path:
                 self._send("import", self._imported, path=path)
 
+    def open_organizer(self, reselect=False):
+        if not self._idle():
+            return
+        path = self.last_root or self.settings.get("material_root", "")
+        if reselect or not path or not Path(path).is_dir():
+            path = filedialog.askdirectory(parent=self.root, title="选择素材整理根目录", initialdir=path or None)
+        if path:
+            self.last_root = path
+            self._send("open_organizer", lambda result: self.status.set("素材整理台已打开；同步任务后点击刷新"), root=path)
+
+    def import_catalog(self):
+        if not self._idle():
+            return
+        path = filedialog.askopenfilename(parent=self.root, title="导入当前空间商品索引", filetypes=[("商品索引", "*.csv *.xlsx")])
+        if path:
+            def imported(result):
+                self.status.set("商品索引已导入 {} 条".format(result["imported"]))
+                set_text(self.import_log, "\n".join(result["warnings"]) or "商品索引导入完成，整理台刷新后可匹配。")
+            self._send("catalog_import", imported, path=path)
+
     def _imported(self, result):
         set_text(self.import_log, import_result_text(result))
         self._invalidate()
@@ -292,15 +343,39 @@ class ToolboxApp:
         note = simpledialog.askstring("备注", "可留空", parent=self.root)
         self._send("add", self._changed, item_id=item_id.strip(), material_dir=path, note=note or "")
 
-    def delete_tasks(self):
-        ids = self.selected_ids()
+    def select_all_tasks(self):
         if not self._idle():
+            return
+        ids = self.tasks_tree.get_children()
+        if ids and messagebox.askyesno("全选任务", "选中当前筛选可见的 {} 个任务？".format(len(ids)), parent=self.root):
+            self.tasks_tree.selection_set(ids)
+
+    def clear_tasks(self):
+        self._delete_tasks([task.item_id for task in self.snapshot["tasks"]], "清空任务")
+
+    def delete_tasks(self):
+        self._delete_tasks(self.selected_ids(), "删除任务")
+
+    def _delete_tasks(self, ids, title):
+        if not self._idle():
+            return
+        review = getattr(self, "review_window", None)
+        if review and not review.closed and (review.saving or review.invalidating):
+            self._error("正在保存审核状态，请完成后再删除任务。")
             return
         if not ids:
             self._error("请先选中要删除的任务。")
             return
-        if messagebox.askyesno("删除任务", "将所选 {} 个任务移出列表？历史记录和素材保留。".format(len(ids)), parent=self.root):
-            self._send("delete", self._changed, item_ids=ids)
+        if messagebox.askyesno(title, "将 {} 个任务移出当前模式列表？历史记录、原图和生成文件保留。".format(len(ids)), parent=self.root):
+            if review and not review.closed:
+                review.saving = True
+            def removed(result):
+                if review and not review.closed:
+                    review.saving = False
+                    review.remove_tasks(ids)
+                    review._controls()
+                self._changed(result)
+            self._send("delete", removed, item_ids=ids)
 
     def _changed(self, result=None):
         self._invalidate()
@@ -417,7 +492,9 @@ class ToolboxApp:
             self.module_checks[module] = control
         self.mode_var = tk.StringVar(value="逐品确认")
         self.no_entry_var = tk.StringVar(value="跳过并备注")
-        for label, var, values in (("运行模式", self.mode_var, list(MODES)), ("没有入口时", self.no_entry_var, ["跳过并备注", "中止这个链接"])):
+        self.smart_discount_var = tk.StringVar(value=SMART_DISCOUNT_LABELS["decline"])
+        for label, var, values in (("运行模式", self.mode_var, list(MODES)), ("没有入口时", self.no_entry_var, ["跳过并备注", "中止这个链接"]),
+                                   ("店铺智能优惠", self.smart_discount_var, list(SMART_DISCOUNT_LABELS.values()))):
             row = ttk.Frame(tab)
             row.pack(fill="x", pady=6)
             ttk.Label(row, text=label, width=18).pack(side="left")
@@ -460,6 +537,7 @@ class ToolboxApp:
             var.set(form["modules"][module])
         self.mode_var.set(next(k for k, v in MODES.items() if v == form["run_mode"]))
         self.no_entry_var.set("跳过并备注" if form["no_entry"] == "skip_note" else "中止这个链接")
+        self.smart_discount_var.set(SMART_DISCOUNT_LABELS[form["smart_discount"]])
         self.auto_var.set(False)
         self.plan_error.set("已取消尚未接入的模块：" + "、".join(MODULE_LABELS[m] for m in removed) if removed else "")
         self._invalidate()
@@ -467,6 +545,7 @@ class ToolboxApp:
     def _plan(self, for_run=False):
         form = {key: var.get() for key, var in self.form_vars.items()}
         form.update(modules={key: var.get() for key, var in self.module_vars.items()},
+                    smart_discount=next((key for key, label in SMART_DISCOUNT_LABELS.items() if label == self.smart_discount_var.get()), ""),
                     run_mode=MODES.get(self.mode_var.get(), ""),
                     no_entry={"跳过并备注": "skip_note", "中止这个链接": "abort_item"}.get(self.no_entry_var.get(), ""))
         try:
@@ -569,7 +648,7 @@ class ToolboxApp:
             self.precheck_result = result
             self._render_precheck()
             summary = result["summary"]
-            self.check_summary.set("共 {total} 个链接；可以跑 {runnable}；会跳过 {skipped}；不合格 {invalid}。素材改动后请重新预检，运行前引擎还会复查。".format(**summary))
+            self.check_summary.set("共 {total} 个链接；可以跑 {runnable}；会跳过 {skipped}；不合格 {invalid}。店铺智能优惠：{discount}。素材改动后请重新预检，运行前引擎还会复查。".format(discount=SMART_DISCOUNT_LABELS[context["plan"]["smart_discount"]], **summary))
             self.notebook.select(self.tabs["预检"])
             self.refresh()
         self._send("precheck", ready, **context)
@@ -629,6 +708,10 @@ class ToolboxApp:
         self.runs_combo.bind("<<ComboboxSelected>>", lambda event: self.select_report())
         for label, callback in (("打开 Excel 报告", lambda: self.open_path(self.report_path)), ("打开报告文件夹", lambda: self.open_path(Path(self.report_path).parent if self.report_path else None)), ("重新导出报告", self.export_report)):
             ttk.Button(bar, text=label, command=callback).pack(side="left", padx=5)
+        actions = ttk.Frame(tab)
+        actions.pack(fill="x", pady=6)
+        ttk.Button(actions, text="打开可视化验收画报", command=self.open_visual_report).pack(side="left", padx=5)
+        ttk.Button(actions, text="导出诊断包", command=self.export_diagnostics).pack(side="left", padx=5)
 
     def _set_alert(self, text):
         self.alert_var.set(text)
@@ -663,6 +746,7 @@ class ToolboxApp:
         token = self.receipt
         self._invalidate()
         self.running = True
+        self._shop_controls()
         self.processed = set()
         self.run_total = len(context["selected_ids"]) if context["scope"] == "selected" else len(self.snapshot["tasks"])
         self._set_alert("")
@@ -674,8 +758,12 @@ class ToolboxApp:
         self._send("start", self._finished, **context, precheck_token=token, confirm_auto=self.auto_var.get(), scenario=(SCENARIOS[self.scenario_var.get()] if getattr(self, "driver_mode", "fake") == "fake" else None))
 
     def _event(self, event):
+        if event.get("type") == "organizer_mutated":
+            self._changed()
+            self.status.set("素材整理已更新，请重新预检")
+            return
         kind = event.get("type", "")
-        if kind in ("ready", "closed", "mode_changed"):
+        if kind in ("ready", "closed", "mode_changed", "shops_changed"):
             return
         if kind == "selfcheck_confirmation":
             if self.running and not self.closing:
@@ -695,6 +783,8 @@ class ToolboxApp:
             return
         if kind == "shop_confirmed":
             self.confirmed_shop = event.get("shop_name", "")
+            if event.get("shop"):
+                self.shop = event["shop"]
             self._update_mode_view()
             return
         if kind == "confirmation" and (not self.running or self.closing):
@@ -792,6 +882,7 @@ class ToolboxApp:
 
     def _finished(self, result):
         self.running = False
+        self._shop_controls()
         if self.confirm_window:
             self.confirm_window.destroy()
             self.confirm_window = None
@@ -825,6 +916,19 @@ class ToolboxApp:
             self._error("请先完成一批运行，再选择要导出的运行记录。")
             return
         self._send("export", lambda result: (setattr(self, "report_path", result["path"]), self.status.set("报告已导出")), run_id=run_id)
+
+    def open_visual_report(self):
+        self._send("open_visual_report", lambda result: None, run_id=self.run_var.get() or None)
+
+    def export_diagnostics(self):
+        if not self._idle():
+            return
+        path = filedialog.asksaveasfilename(parent=self.root, title="导出脱敏诊断包", defaultextension=".zip",
+            initialfile="diagnostic-{}.zip".format(self.run_var.get() or "environment"), filetypes=[("Zip 诊断包", "*.zip")])
+        if path:
+            self.status.set("正在后台生成脱敏诊断包…")
+            self._send("export_diagnostics", lambda result: self.status.set("诊断包已导出：" + result["path"]),
+                       path=path, run_id=self.run_var.get() or None)
 
     def _build_attention(self):
         tab = self.tabs["待人工"]
@@ -914,10 +1018,14 @@ class ToolboxApp:
             self.review_window.window.lift()
             return
         from toolbox.gui.review import ReviewWindow
-        self.review_window = ReviewWindow(self.root, self.service, self.selected_ids(), on_saved=self._changed, include_reviewed=include_reviewed)
+        self.review_window = ReviewWindow(self.root, self.service, self.selected_ids(), on_saved=self._changed, include_reviewed=include_reviewed,
+                                          weight_option_getter=self.weight_jin_to_kg.get)
 
     def _build_settings(self):
         tab = self.tabs["设置"]
+        from toolbox.version import VERSION
+        ttk.Label(tab, text="淘宝链接优化工具 v" + VERSION).pack(anchor="w", pady=5)
+        ttk.Button(tab, text="运行环境自检", command=self.run_env_check).pack(anchor="w", pady=5)
         ttk.Label(tab, text="工作模式（任务和运行记录分别保存）").pack(anchor="w", pady=5)
         self.driver_var = tk.StringVar(value="fake")
         for value, label in (("fake", "模拟模式"), ("real", "真实模式")):
@@ -938,6 +1046,16 @@ class ToolboxApp:
         self.browser_error = tk.StringVar()
         tk.Label(self.browser_frame, textvariable=self.browser_error, foreground="#b42318", wraplength=950).pack(anchor="w")
         ttk.Button(self.browser_frame, text="保存浏览器设置", command=self.save_browser_settings).pack(anchor="w")
+        notify = ttk.LabelFrame(tab, text="挂机通知（默认关闭）", padding=10)
+        notify.pack(fill="x", pady=8)
+        self.notification_enabled = tk.BooleanVar(value=False)
+        self.notification_provider = tk.StringVar(value="wecom")
+        self.notification_url = tk.StringVar()
+        ttk.Checkbutton(notify, text="启用停批及完工通知", variable=self.notification_enabled).pack(side="left")
+        ttk.Combobox(notify, textvariable=self.notification_provider, values=["wecom", "dingtalk"], state="readonly", width=10).pack(side="left", padx=6)
+        ttk.Entry(notify, textvariable=self.notification_url, show="•", width=42).pack(side="left", padx=6)
+        ttk.Button(notify, text="保存通知设置", command=self.save_notification_settings).pack(side="left")
+        self.shop_settings_label = ttk.Label(tab, textvariable=self.shop_binding, wraplength=950)
         self.data_path_var = tk.StringVar()
         ttk.Label(tab, textvariable=self.data_path_var, wraplength=1000).pack(anchor="w", pady=20)
         ttk.Button(tab, text="打开当前模式数据目录", command=lambda: self.open_path(self.service.db_path.parent)).pack(anchor="w")
@@ -946,8 +1064,75 @@ class ToolboxApp:
                   wraplength=1000).pack(anchor="w", pady=20)
         self._browser_connection_changed()
 
+    def run_env_check(self):
+        self._send("env_check", callback=lambda report: messagebox.showinfo(
+            "运行环境自检", report['text'], parent=self.root))
+
     def _browser_connection_changed(self):
         self.browser_address_entry.configure(state="normal" if self.browser_connection.get() == "cdp" else "disabled")
+
+    def save_notification_settings(self):
+        if not self._idle():
+            return
+        def saved(settings):
+            self.settings = settings
+            self.notification_url.set(settings["notification"]["url"])
+            self.status.set("通知设置已保存")
+        self._send("settings_save", saved, settings={"notification": {
+            "enabled": self.notification_enabled.get(), "provider": self.notification_provider.get(),
+            "url": self.notification_url.get()}})
+
+    def _shops_loaded(self, result):
+        self.shop = result.get("shop", getattr(self, "shop", None))
+        self.shops = result.get("shops", getattr(self, "shops", []))
+        if hasattr(self, "shop_combo"):
+            self.shop_combo.configure(values=[row["display_name"] for row in self.shops])
+            self.shop_var.set(self.shop["display_name"] if self.shop else "")
+            self.shop_binding.set(("绑定淘宝店铺：" + self.shop["bound_shop_name"]
+                                   if self.shop.get("bound_shop_name") else "首次自检后绑定店铺") if self.shop else "")
+            self._shop_controls()
+
+    def _shops_changed_view(self, result):
+        self._shops_loaded(result)
+        self._update_mode_view()
+
+    def _shop_controls(self):
+        if not hasattr(self, "shop_combo"):
+            return
+        available = self.driver_mode == "real" and not self.running and not self.mode_switching and not self.closing
+        self.shop_combo.configure(state="readonly" if available else "disabled")
+        for button in (self.shop_add_button, self.shop_rename_button):
+            button.configure(state="normal" if available else "disabled")
+
+    def _shop_idle(self):
+        if not self._idle() or self.driver_mode != "real":
+            return False
+        if self.review_window and not self.review_window.closed:
+            self._error("请先完成或关闭尺码审核窗口，再修改店铺空间。")
+            return False
+        return True
+
+    def switch_shop(self):
+        if not self._shop_idle():
+            self._shops_loaded({})
+            return
+        row = next((row for row in self.shops if row["display_name"] == self.shop_var.get()), None)
+        if row and row["shop_id"] != self.shop["shop_id"]:
+            self.mode_switching = True
+            self._shop_controls()
+            self._send("shop_switch", self._switched_mode, shop_id=row["shop_id"])
+
+    def create_shop(self):
+        if self._shop_idle():
+            name = simpledialog.askstring("新增店铺空间", "空间显示名（首次自检确认后绑定淘宝店铺）", parent=self.root)
+            if name:
+                self._send("shop_create", self._shops_changed_view, display_name=name)
+
+    def rename_shop(self):
+        if self._shop_idle() and self.shop:
+            name = simpledialog.askstring("重命名空间", "新的空间显示名（淘宝店铺绑定不变）", parent=self.root)
+            if name:
+                self._send("shop_rename", self._shops_changed_view, shop_id=self.shop["shop_id"], display_name=name)
 
     def save_browser_settings(self):
         if not self._idle():
@@ -989,6 +1174,9 @@ class ToolboxApp:
         self.mode_switching = False
         self.driver_mode = result["driver"]
         self.settings["driver"] = self.driver_mode
+        if "active_shop_id" in result:
+            self.settings["active_shop_id"] = result["active_shop_id"]
+        self._shops_loaded(result)
         if hasattr(self, "auto_var"):
             self.auto_var.set(False)
         self.confirmed_shop = ""
@@ -1026,7 +1214,7 @@ class ToolboxApp:
         removed = []
         for name, control in self.module_checks.items():
             state = self.capability_states.get(name, "unavailable") if self.driver_mode == "real" else "verified"
-            suffix = {"unavailable": "（尚未接入）", "dry": "（仅演练）", "verified": ""}.get(state, "（尚未接入）")
+            suffix = {"unavailable": "（尚未接入）", "dry": "（仅演练）", "authorized": "", "verified": ""}.get(state, "（尚未接入）")
             control.configure(text=MODULE_LABELS[name] + suffix, state="disabled" if state == "unavailable" else "normal")
             if state == "unavailable" and self.module_vars[name].get():
                 self.module_vars[name].set(False)
@@ -1038,7 +1226,7 @@ class ToolboxApp:
         self._invalidate()
 
     def _update_mode_view(self):
-        identity = mode_identity(self.driver_mode, self.confirmed_shop)
+        identity = mode_identity(self.driver_mode, self.confirmed_shop, getattr(self, "shop", None))
         self.root.title(identity["title"])
         self.mode_banner.configure(text=identity["banner"], background=identity["background"], foreground=identity["foreground"])
         self.task_mode_var.set(identity["tasks"])
@@ -1047,9 +1235,16 @@ class ToolboxApp:
         if self.driver_mode == "real":
             self.practice_frame.pack_forget()
             self.browser_frame.pack(fill="x", pady=12)
+            if hasattr(self, "shop_bar"):
+                self.shop_bar.pack(fill="x", after=self.mode_banner)
+                self.shop_settings_label.pack(anchor="w", pady=6)
         else:
             self.practice_frame.pack(fill="x", after=self.run_controls, pady=(0, 6))
             self.browser_frame.pack_forget()
+            if hasattr(self, "shop_bar"):
+                self.shop_bar.pack_forget()
+                self.shop_settings_label.pack_forget()
+        self._shops_loaded({})
         self.start_button.configure(text="按当前方案开始运行（先自检）" if self.driver_mode == "real" else "按当前方案开始模拟运行")
         self.auto_label.configure(text="我确认使用自动模式：本批符合条件的{}链接将自动提交".format("真实店铺" if self.driver_mode == "real" else "模拟"))
         help_text = ATTENTION_HELP
@@ -1084,6 +1279,11 @@ class ToolboxApp:
 
     def _restore_settings(self, settings):
         self.settings = settings
+        if hasattr(self, "notification_url"):
+            notification = settings.get("notification", {})
+            self.notification_enabled.set(notification.get("enabled", False))
+            self.notification_provider.set(notification.get("provider", "wecom"))
+            self.notification_url.set(notification.get("url", ""))
         if hasattr(self, "driver_var"):
             self.driver_mode = settings.get("driver", getattr(self, "driver_mode", "fake"))
             self._update_mode_view()

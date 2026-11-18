@@ -12,7 +12,7 @@ import pytest
 from openpyxl import load_workbook
 
 from sizechart.parse_chart import Chart
-from sizechart.xls_surgery import write_surgery
+from sizechart.xls_surgery import TEMPLATE_PATH, write_surgery
 from uploader.verification import chart_from_file
 
 
@@ -151,3 +151,85 @@ def test_existing_template_headers_limit_exact_chart_order(
         assert [cell.value for cell in sheet[5]] == actual_values
     finally:
         workbook.close()
+
+
+@pytest.mark.parametrize('template', [TEMPLATE, TEMPLATE_PATH])
+def test_exact_chart_removes_unreviewed_columns_and_sizes(tmp_path, template):
+    chart = Chart(["尺寸", "衣长", "肩宽", "胸围", "体重", "袖长"], [
+        ["S", "57", "39", "103", "40-50", "59"],
+        ["M", "58", "40", "107", "50-60", "60"],
+        ["L", "59", "41", "111", "60-67.5", "61"],
+    ])
+    path, dropped, unmatched = write_surgery(chart, "exact", tmp_path, template, exact_chart=True)
+    assert (dropped, unmatched) == ([], [])
+    workbook = load_workbook(io.BytesIO(path.read_bytes()))
+    try:
+        sheet = workbook.worksheets[0]
+        assert (sheet.max_column, sheet.max_row) == (6, 7)
+        assert [cell.value for cell in sheet[4]] == chart.headers
+        assert [sheet.cell(row, 1).value for row in range(5, 8)] == ["S", "M", "L"]
+        assert [[cell.value for cell in row] for row in sheet.iter_rows(min_row=5)] == [
+            ["S", 57, 39, 103, "40-50", 59],
+            ["M", 58, 40, 107, "50-60", 60],
+            ["L", 59, 41, 111, "60-67.5", 61],
+        ]
+    finally:
+        workbook.close()
+    with zipfile.ZipFile(template) as original, zipfile.ZipFile(path) as generated:
+        assert original.namelist() == generated.namelist()
+        assert original.comment == generated.comment
+        for name in original.namelist():
+            if name not in {SHEET, STRINGS, STYLES}:
+                assert original.read(name) == generated.read(name)
+            old_info, new_info = original.getinfo(name), generated.getinfo(name)
+            for attr in ('date_time', 'compress_type', 'comment', 'extra', 'create_system',
+                         'create_version', 'extract_version', 'internal_attr'):
+                assert getattr(new_info, attr) == getattr(old_info, attr)
+        for number in (1, 2, 3):
+            pattern = rb'<row r="%d"[^>]*>.*?</row>' % number
+            assert re.search(pattern, original.read(SHEET), re.S).group() == re.search(
+                pattern, generated.read(SHEET), re.S).group()
+
+
+@pytest.mark.parametrize("sizes", [["036", "36", "00", "0", "均码", "175/96A", "3XL"], ["XXL", "S"]])
+def test_exact_chart_preserves_size_text_and_order(tmp_path, sizes):
+    chart = Chart(["尺寸", "袖长"], [[size, "0"] for size in sizes])
+    path, _, _ = write_surgery(chart, "exact", tmp_path, TEMPLATE, exact_chart=True)
+    workbook = load_workbook(io.BytesIO(path.read_bytes()))
+    try:
+        sheet = workbook.worksheets[0]
+        assert [sheet.cell(row, 1).value for row in range(5, 5 + len(sizes))] == sizes
+        assert all(sheet.cell(row, 1).data_type == "s" for row in range(5, 5 + len(sizes)))
+        assert sheet.max_row == 4 + len(sizes)
+        assert all(sheet.cell(row, 2).value == 0 for row in range(5, 5 + len(sizes)))
+    finally:
+        workbook.close()
+
+
+@pytest.mark.parametrize("transform", [
+    lambda xml: xml.replace('</sheetData>', '<row r="11"><c r="B11"><v>999</v></c></row></sheetData>'),
+    lambda xml: xml.replace('</sheetData>', '<row r="11"><c r="A11"/><c r="B11"><v>999</v></c></row></sheetData>'),
+    lambda xml: xml.replace('</sheetData>', '</sheetData><mergeCells count="1"><mergeCell ref="A4:B4"/></mergeCells>'),
+    lambda xml: xml.replace('<v>7</v>', '<f>1+1</f><v>7</v>'),
+    lambda xml: xml.replace('<dimension ref="A1"/>', '<dimension ref="B4:D10"/>'),
+    lambda xml: xml.replace('</sheetData>', '<row r="11"><c r="A11" t="inlineStr"><is><t>备注</t></is></c></row></sheetData>'),
+])
+def test_exact_chart_refuses_template_content_it_cannot_preserve(tmp_path, transform):
+    template = tmp_path / 'custom.xls'
+    with zipfile.ZipFile(TEMPLATE) as original, zipfile.ZipFile(template, 'w') as target:
+        for entry in original.infolist():
+            data = original.read(entry.filename)
+            if entry.filename == SHEET:
+                data = transform(data.decode('utf-8')).encode('utf-8')
+            target.writestr(entry, data)
+    with pytest.raises(ValueError, match='模板'):
+        write_surgery(Chart(['尺寸', '袖长'], [['S', '60']]), 'exact', tmp_path,
+                      template, exact_chart=True)
+    assert not (tmp_path / 'exact.xls').exists()
+
+
+def test_exact_chart_still_honors_disallowed_extra_columns(tmp_path):
+    with pytest.raises(ValueError, match='袖长'):
+        write_surgery(Chart(['尺寸', '袖长'], [['S', '60']]), 'exact', tmp_path,
+                      TEMPLATE, allow_extra_columns=False, exact_chart=True)
+    assert not (tmp_path / 'exact.xls').exists()

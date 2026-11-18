@@ -1,7 +1,7 @@
 """Tk 无关的线程服务：唯一写连接、异步引擎与单独的 OCR 工作线程。"""
 import asyncio
 import copy
-import io
+import hashlib
 import json
 import os
 import queue
@@ -10,18 +10,20 @@ import subprocess
 import sys
 import threading
 import uuid
+import webbrowser
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
 from toolbox.compat import sanitize, setup_legacy_paths
-from toolbox.core.lock import SingleInstanceLock
+from toolbox.core.lock import SingleInstanceLock, LockOccupied
 from toolbox.core.paths import data_dir, default_lock_path
 from toolbox.core.browser import BrowserSettings, BrowserSession
 from toolbox.engine import Engine, FakeDriver, Fault
 from toolbox.engine.plan import checked_plan, default_plan, load_plan, save_plan
 from toolbox.engine.tasks import register_tasks
-from toolbox.engine.driver import DriverError
+from toolbox.engine.selection import module_done, select_tasks
+from toolbox.engine.driver import DriverError, ATTENTION_KINDS
 from toolbox.engine.real_gate import guard_driver_plan, verified_modules
 from toolbox.materials import import_tasks, scan_root
 from toolbox.materials.naming import content_fingerprint
@@ -30,7 +32,11 @@ from toolbox.models import MODULE_ORDER, Task
 from toolbox.report import export_report, report_data
 from toolbox.state import StateStore
 from toolbox.gui.fake import GuiFakeDriver
-from toolbox.gui.data_layout import prepare_data_layout, mode_data_path, relocated_legacy_path
+from toolbox.gui.data_layout import (prepare_data_layout, mode_data_path, relocated_legacy_path,
+                                     relocated_real_legacy_path, atomic_json, checked_path)
+from toolbox.gui.data_layout import REAL_LEGACY_ASSETS, LEGACY_DIRECTORIES
+from toolbox.gui.shop_profiles import ShopProfiles
+from toolbox.core.notifier import WebhookNotifier, checked_notification, masked_webhook
 
 
 class ToolboxService:
@@ -43,7 +49,7 @@ class ToolboxService:
 
     def __init__(self, data_path=None, *, driver_factory=GuiFakeDriver, engine_options=None,
                  ocr_parser=None, real_driver_factory=None, session_factory=BrowserSession,
-                 registry_path=None):
+                 registry_path=None, browser_opener=None):
         self.root_path = Path(data_path) if data_path is not None else data_dir()
         self.data_path = mode_data_path(self.root_path, "fake")
         self.db_path = self.data_path / "state.sqlite3"
@@ -54,6 +60,11 @@ class ToolboxService:
         self._real_driver_factory = real_driver_factory
         self._session_factory = session_factory
         self._registry_path = registry_path
+        self._browser_opener = browser_opener or webbrowser.open
+        self._diagnostic_jobs = 0
+        self._organizer = None
+        self._organizer_jobs = 0
+        self._organizer_write_jobs = 0
         self.driver_mode = "fake"
         self._session = None
         self._store = None
@@ -61,6 +72,8 @@ class ToolboxService:
         self._selfcheck_confirmation = None
         self._mode_changing = False
         self._confirmed_shop = ""
+        self.active_shop_id = "default"
+        self._profiles = ShopProfiles(self.root_path)
         self._cleanup_error = ""
         self._engine_options = dict(engine_options or {})
         self._ocr_parser = ocr_parser
@@ -157,6 +170,10 @@ class ToolboxService:
     async def _serve(self):
         with SingleInstanceLock(self._engine_options.get("lock_path") or default_lock_path()):
             prepare_data_layout(self.root_path)
+            self._profiles.ensure_default()
+            settings = self._read_settings()
+            self.active_shop_id = settings["active_shop_id"]
+            self._write_json(self.root_path / "settings.json", settings)
         self._ocr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="toolbox-ocr")
         self._shutdown_requested = asyncio.Event()
         try:
@@ -190,17 +207,29 @@ class ToolboxService:
             try:
                 await self._close_session()
             finally:
-                if self._store is not None:
-                    self._store.close()
+                try:
+                    if self._organizer is not None:
+                        await asyncio.to_thread(self._organizer.close)
+                finally:
+                    if self._store is not None:
+                        self._store.close()
 
     def _mode_info(self):
         return {"driver": self.driver_mode, "db_path": str(self.db_path),
                 "data_path": str(self.data_path), "root_path": str(self.root_path),
-                "shop_name": self._confirmed_shop}
+                "shop_name": self._confirmed_shop, "active_shop_id": self.active_shop_id,
+                "shop": self._profiles.get(self.active_shop_id), "shops": self._profiles.list()}
 
-    def _build_mode(self, mode, browser=None):
-        target = mode_data_path(self.root_path, mode)
+    def _build_mode(self, mode, browser=None, shop_id=None, notification=None):
+        settings_data = self._read_settings()
+        profile = self._profiles.get(shop_id or self.active_shop_id)
+        target = (self._profiles.directory(profile["shop_id"]) if mode == "real"
+                  else mode_data_path(self.root_path, mode))
+        for name in REAL_LEGACY_ASSETS:
+            checked_path(self.root_path, target / name, directory=name in LEGACY_DIRECTORIES)
         target.mkdir(parents=True, exist_ok=True)
+        from toolbox.organizer.catalog import load_catalog
+        load_catalog(target)
         store = StateStore(target / "state.sqlite3")
         session = None
         try:
@@ -210,7 +239,8 @@ class ToolboxService:
                     raise ValueError("模拟模式必须使用假驱动")
             else:
                 from toolbox.drivers.real import RealDriver
-                settings = BrowserSettings(**(browser or self._read_settings()["browser"]))
+                settings = BrowserSettings(**dict(browser or settings_data["browser"],
+                                                  expected_shop_name=profile["bound_shop_name"] or None))
                 session = self._session_factory(settings, status_callback=self._browser_status,
                                                 data_root=target)
                 driver = (self._real_driver_factory or RealDriver)(
@@ -219,6 +249,7 @@ class ToolboxService:
                     raise ValueError("真实模式必须使用真实驱动")
             options = dict(self._engine_options)
             options["registry_path"] = self._registry_path or options.get("registry_path")
+            options.setdefault("notifier", WebhookNotifier(notification or settings_data["notification"]))
             engine = Engine(driver, store, event_callback=self.events.put,
                             confirm_callback=self._confirm, run_dir=target / "runs", **options)
         except BaseException:
@@ -236,13 +267,20 @@ class ToolboxService:
         self.db_path = target / "state.sqlite3"
         self._precheck = None
         self._confirmed_shop = ""
+        if self._organizer is not None:
+            self._organizer.configure(self._organizer.workspace.root, target, self._organizer_space_name())
 
     async def _change_mode(self, mode, settings):
+        if self._review_jobs:
+            raise RuntimeError("尺码识别尚未结束，不能重建模式或浏览器配置")
         # Constructing BrowserSession/RealDriver is lazy. Validate the complete new
         # assembly before closing the active session or replacing persisted settings.
-        configuration = self._build_mode(mode, settings["browser"])
+        configuration = self._build_mode(mode, settings["browser"], settings["active_shop_id"], settings["notification"])
         old_session = self._session
         try:
+            if self._organizer is not None:
+                from toolbox.organizer.catalog import sync_catalog_from_space
+                sync_catalog_from_space(configuration[0])
             await self._close_session()
             self._write_json(self.root_path / "settings.json", settings)
         except BaseException:
@@ -251,6 +289,7 @@ class ToolboxService:
             # run; a failed close retains its ownership for a later retry.
             self._session = old_session
             raise
+        self.active_shop_id = settings["active_shop_id"]
         self._activate_mode(mode, configuration)
 
     async def _close_session(self):
@@ -287,17 +326,214 @@ class ToolboxService:
         return validate_mode_plan(plan, self.driver_mode, capabilities["modules"],
                                   capabilities["registry_error"])
 
-    def _idle(self):
+    def _idle(self, *, allow_organizer_writes=False):
         if self._cleanup_error:
             raise RuntimeError("浏览器尚未安全关闭，请再次关闭程序：" + self._cleanup_error)
-        if self.is_running or self._mode_changing:
+        if self.is_running or self._mode_changing or self._diagnostic_jobs or self._organizer_jobs:
             raise RuntimeError("正在运行，请等待批次结束后再修改任务、方案数据或审核结果")
+        if not allow_organizer_writes:
+            if self._organizer_write_jobs:
+                raise RuntimeError("素材整理台正在写入素材，请稍候再操作")
+            if self._organizer is not None and self._organizer.has_rollback_conflicts():
+                raise RuntimeError("素材整理台存在回滚冲突待人工核对，请先在整理台确认解除")
+            if self._organizer is not None and self._organizer.has_active_uploads():
+                raise RuntimeError("素材整理台正在分批导入图片，请等待完成或取消")
+
+    def _organizer_space_name(self):
+        return ("模拟空间" if self.driver_mode == "fake" else
+                self._profiles.get(self.active_shop_id)["display_name"])
+
+    def _organizer_write_guard(self):
+        if self._closing.is_set() or self.is_closed:
+            return "程序正在安全退出，禁止整理写入"
+        try:
+            self._idle(allow_organizer_writes=True)
+        except RuntimeError as exc:
+            return str(exc)
+        if self._review_jobs:
+            return "尺码识别尚未结束，请等待后整理"
+        return None
+
+    def _organizer_mutated(self):
+        self._precheck = None
+        self.events.put({"type": "organizer_mutated", "driver": self.driver_mode})
+
+    def _organizer_sync_tasks(self):
+        self._idle()
+        if self._organizer is None:
+            raise ValueError("请先打开素材整理台")
+        scan = self._organizer.workspace.scan_bound_tasks()
+        # 调用者持有机器锁；数据库始终在唯一引擎线程访问。
+        result = {"imported": register_tasks(self._store, scan.tasks), "errors": scan.errors,
+                  "unrecognized": scan.unrecognized}
+        self._precheck = None
+        return result
+
+    def _organizer_http_request(self, action, data, readonly):
+        timeout = 3600 if action == "sync_live_skus" else 300
+        return self.submit("organizer_request", action=action, data=data, readonly=readonly).result(timeout=timeout)
+
+    async def _sync_live_skus(self, data):
+        from datetime import datetime, timezone
+        from toolbox.organizer.catalog import load_catalog, update_catalog
+
+        organizer = self._organizer
+        target_space = self.data_path
+        folder_name = data.get("folder_name")
+
+        def prepare():
+            with organizer._lock:
+                entries = load_catalog(target_space)
+                if folder_name is not None:
+                    row = organizer.workspace.inspect_item(folder_name, entries)
+                    if not row.get("bound") or not row.get("item_id"):
+                        raise ValueError("请先为该款绑定宝贝 ID，再从后台读取 SKU")
+                    return "single", [(row["folder_name"], row["item_id"])], 1, 0
+                force = data.get("force") is True
+                rows = organizer.workspace.list_items(entries)
+                bound = [r for r in rows if not r.get("error") and r.get("bound") and r.get("item_id")]
+                if not bound:
+                    raise ValueError("当前目录还没有已绑宝贝 ID 的商品，请先绑定 ID 后再同步后台 SKU")
+                items = [
+                    (r["folder_name"], r["item_id"])
+                    for r in bound
+                    if force or not r.get("modules", {}).get("sku_images", {}).get("colors")
+                ]
+                return "batch", items, len(bound), len(bound) - len(items)
+
+        mode, todo, total_bound, skipped_count = await asyncio.to_thread(prepare)
+        if not todo:
+            return {
+                "mode": mode,
+                "shop_name": self._confirmed_shop,
+                "synced_count": 0,
+                "skipped_count": skipped_count,
+                "total_bound": total_bound,
+                "synced": [],
+                "warnings": [],
+                "stopped_error": "",
+                "already_complete": True,
+            }
+
+        self._engine.reset_controls()
+        driver = self._engine.driver
+        profile = self._profiles.get(self.active_shop_id)
+        bound_shop = profile["bound_shop_name"]
+        verified_shop = self._confirmed_shop or bound_shop or ""
+        self._session.settings = replace(self._session.settings, expected_shop_name=verified_shop or None)
+        self._session.recheck_login()
+
+        synced, warnings, stopped_error, catalog_changed = [], [], "", False
+        try:
+            for index, (item_folder, item_id) in enumerate(todo):
+                if self._closing.is_set() or self._engine._stopped.is_set():
+                    stopped_error = "已收到停止指令，中止后续后台读取"
+                    break
+                if index > 0:
+                    wait_seconds = self._engine.random_uniform(2.5, 4.5)
+                    self._browser_status("等待 {:.1f} 秒后继续只读读取下一款（{}/{}）".format(
+                        wait_seconds, index + 1, len(todo)))
+                    await self._engine.sleep(wait_seconds)
+                    if self._closing.is_set() or self._engine._stopped.is_set():
+                        stopped_error = "已收到停止指令，中止后续后台读取"
+                        break
+                self._browser_status("正在只读读取后台 SKU（{}/{}）：{}".format(index + 1, len(todo), item_id))
+                title, colors, shop, no_sku_entry_note, failure = "", [], "", "", None
+                try:
+                    await driver.open(item_id)
+                    await driver.check_page(readonly=True)
+                    shop = str(getattr(driver, "shop_name", "") or "").strip()
+                    if not shop:
+                        raise DriverError("account_mismatch", "未读取到店铺名，请确认千牛后台已登录后重试")
+                    if bound_shop and bound_shop != shop:
+                        raise DriverError("account_mismatch", "当前空间绑定店铺：{}；实际登录店铺：{}".format(
+                            bound_shop, shop))
+                    try:
+                        self._profiles.check_binding(self.active_shop_id, shop)
+                    except ValueError as exc:
+                        raise DriverError("account_mismatch", str(exc)) from None
+                    if verified_shop and verified_shop != shop:
+                        raise DriverError("account_mismatch", "读取期间登录店铺发生变化，立即停止")
+                    verified_shop = shop
+                    self._session.settings = replace(self._session.settings, expected_shop_name=shop)
+                    if hasattr(driver, "read_title"):
+                        title = str(await driver.read_title() or "").strip()
+                    try:
+                        snapshot = await driver.read_current("sku_images")
+                        raw_colors = snapshot.get("colors", []) if isinstance(snapshot, dict) else []
+                        seen_colors = set()
+                        for raw_color in raw_colors:
+                            if isinstance(raw_color, str):
+                                name = raw_color.strip()
+                                if name and name not in seen_colors:
+                                    seen_colors.add(name)
+                                    colors.append(name)
+                    except DriverError as exc:
+                        if getattr(exc, "kind", "") != "no_entry":
+                            raise
+                        no_sku_entry_note = "{}：{}".format(item_id, sanitize(str(exc)))
+                    await driver.check_page(readonly=True)
+                except Exception as exc:
+                    failure = exc
+                finally:
+                    try:
+                        await driver.close()
+                    except Exception as exc:
+                        if failure is None:
+                            failure = exc
+                        else:
+                            failure = DriverError(
+                                getattr(failure, "kind", "close_failed"),
+                                "{}；关闭标签页也失败：{}".format(failure, exc),
+                                getattr(failure, "screenshot_path", ""),
+                            )
+                if failure is not None:
+                    err_msg = "{}：{}".format(item_id, sanitize(str(failure)))
+                    if not synced and not warnings:
+                        raise ValueError(err_msg)
+                    stopped_error = err_msg
+                    break
+                if colors or title:
+                    def persist():
+                        with organizer._lock:
+                            update_catalog(target_space, [{
+                                "item_id": item_id,
+                                "title": title,
+                                "colors": colors,
+                                "updated_at": datetime.now(timezone.utc).isoformat(),
+                            }])
+                            if colors:
+                                organizer.workspace.clear_sku_targets_override(item_folder)
+                    await asyncio.to_thread(persist)
+                    catalog_changed = True
+                if no_sku_entry_note:
+                    warnings.append(no_sku_entry_note)
+                else:
+                    if not colors:
+                        warnings.append("{}：编辑页未返回任何 SKU 颜色".format(item_id))
+                    synced.append({"folder_name": item_folder, "item_id": item_id, "title": title, "colors": colors})
+        finally:
+            if catalog_changed:
+                self._organizer_mutated()
+
+        self._browser_status("后台只读 SKU 同步结束：成功 {} 款，跳过 {} 款".format(len(synced), skipped_count))
+        return {
+            "mode": mode,
+            "shop_name": verified_shop,
+            "synced_count": len(synced),
+            "skipped_count": skipped_count,
+            "total_bound": total_bound,
+            "synced": synced,
+            "warnings": warnings,
+            "stopped_error": stopped_error,
+            "already_complete": False,
+        }
 
     def _task(self, item_id):
-        for task in self._store.list_tasks():
-            if task.item_id == item_id:
-                return task
-        raise ValueError("未登记宝贝ID：" + str(item_id))
+        task = self._store.get_task(item_id)
+        if task is None:
+            raise ValueError("未登记宝贝ID：" + str(item_id))
+        return task
 
     async def _confirm(self, evidence):
         evidence = copy.deepcopy(evidence)
@@ -355,7 +591,159 @@ class ToolboxService:
                 raise ValueError("备注不能为空")
             return self._store.add_note(args["item_id"], text.strip(), args.get("module"))
         if command == "settings_get":
-            return self._read_settings()
+            return self._settings_view(self._read_settings())
+        if command == "env_check":
+            from toolbox.core.env_check import collect_env_checks, format_env_report
+            report = await asyncio.to_thread(collect_env_checks, self.root_path)
+            return dict(report, text=format_env_report(report))
+        if command == "shops_list":
+            return self._mode_info()
+        if command == "open_organizer":
+            self._idle()
+            if self._review_jobs:
+                raise RuntimeError("尺码识别尚未结束，不能切换素材目录")
+            from toolbox.organizer.server import OrganizerServer
+            from toolbox.organizer.workspace import MaterialWorkspace
+            from toolbox.organizer.catalog import sync_catalog_from_space
+            root = args.get("root") or self._read_settings()["material_root"]
+            if not root:
+                raise ValueError("请先选择素材根目录")
+            target_root = Path(root).expanduser().absolute()
+            if (self._organizer is not None and ".." not in target_root.parts
+                    and self._organizer.workspace.root == target_root):
+                checked_path(target_root, target_root, directory=True)
+                workspace = self._organizer.workspace
+                workspace._cleanup_expired_stages()
+            else:
+                workspace = MaterialWorkspace(root)
+            with SingleInstanceLock(self._engine.lock_path):
+                sync_catalog_from_space(self.data_path)
+                if self._organizer is None:
+                    self._organizer = OrganizerServer(workspace.root, self.data_path,
+                        space_name=self._organizer_space_name(), write_guard=self._organizer_write_guard,
+                        on_mutated=self._organizer_mutated, sync_tasks=self._organizer_sync_tasks,
+                        request_handler=self._organizer_http_request, workspace=workspace)
+                else:
+                    self._organizer.configure(workspace.root, self.data_path, self._organizer_space_name(), workspace=workspace)
+                if (self._organizer_write_guard() is None
+                        and not self._organizer.has_active_uploads()
+                        and not self._organizer.has_rollback_conflicts()):
+                    with workspace.fast_mode(True):
+                        workspace.batch_auto_organize()
+                self._save_settings({"material_root": str(workspace.root)})
+                self._precheck = None
+            self._organizer_jobs += 1
+            try:
+                await asyncio.to_thread(self._browser_opener, self._organizer.bootstrap_url)
+            except Exception as exc:
+                raise RuntimeError(sanitize(str(exc)).replace(self._organizer.token, "***")) from None
+            finally:
+                self._organizer_jobs -= 1
+            return {"url": self._organizer.base_url, "root": str(workspace.root), "port": self._organizer.port}
+        if command == "catalog_import":
+            self._idle()
+            from toolbox.organizer.catalog import import_catalog_table, update_catalog
+            with SingleInstanceLock(self._engine.lock_path):
+                imported = import_catalog_table(args["path"])
+                update_catalog(self.data_path, imported["entries"])
+            return {"imported": len(imported["entries"]), "warnings": imported["warnings"]}
+        if command == "organizer_sync_tasks":
+            self._idle()
+            with SingleInstanceLock(self._engine.lock_path):
+                return self._organizer_sync_tasks()
+        if command == "organizer_request":
+            from toolbox.organizer.server import OrganizerConflict, WRITE_ACTIONS
+            if self._organizer is None:
+                raise ValueError("整理台未启动")
+            action, data = args["action"], args["data"]
+            if action in WRITE_ACTIONS:
+                reason = self._organizer_write_guard()
+                if reason:
+                    raise OrganizerConflict(reason)
+                if data.get("scope") != self._organizer.scope:
+                    raise OrganizerConflict("店铺空间或素材目录已切换，请刷新后操作")
+                organizer = self._organizer
+                def write():
+                    try:
+                        with SingleInstanceLock(self._engine.lock_path):
+                            return organizer.perform(action, data, args.get("readonly", False))
+                    except LockOccupied as exc:
+                        raise OrganizerConflict(str(exc)) from None
+                if action == "sync_live_skus":
+                    if args.get("readonly", False):
+                        raise ValueError("写操作必须使用 POST")
+                    if "op_id" in data and (not isinstance(data["op_id"], str) or not data["op_id"].strip()):
+                        raise ValueError("op_id 必须是非空字符串")
+                    try:
+                        self._idle()
+                    except RuntimeError as exc:
+                        raise OrganizerConflict(str(exc)) from None
+                    if organizer.has_active_uploads() or organizer.has_rollback_conflicts():
+                        raise OrganizerConflict("存在分批导入或回滚冲突，请等待完成或确认解除")
+                    if self.driver_mode != "real":
+                        raise ValueError("当前为模拟空间，请先在桌面工具箱切换到「真实模式」并选择对应店铺空间后再读取后台 SKU")
+                    self._organizer_jobs += 1
+                    try:
+                        with SingleInstanceLock(self._engine.lock_path):
+                            return await self._sync_live_skus(data)
+                    except LockOccupied as exc:
+                        raise OrganizerConflict(str(exc)) from None
+                    finally:
+                        self._organizer_jobs -= 1
+                if action == "sync_tasks":
+                    try:
+                        self._idle()
+                    except RuntimeError as exc:
+                        raise OrganizerConflict(str(exc)) from None
+                    return write()  # SQLite 只在服务线程访问。
+                self._organizer_write_jobs += 1
+                try:
+                    return await asyncio.to_thread(write)
+                finally:
+                    self._organizer_write_jobs -= 1
+            if action == "candidates":
+                try:
+                    self._idle()
+                except RuntimeError as exc:
+                    raise OrganizerConflict(str(exc)) from None
+                job = self._loop.run_in_executor(self._ocr_pool, self._organizer.perform,
+                                                  action, data, args.get("readonly", False))
+                self._review_jobs.add(job)
+                try:
+                    return await job
+                finally:
+                    self._review_jobs.discard(job)
+            return await asyncio.to_thread(self._organizer.perform, action, data, args.get("readonly", False))
+        if command in ("shop_create", "shop_rename", "shop_switch"):
+            self._idle()
+            if self.driver_mode != "real":
+                raise ValueError("请先进入真实模式再管理店铺空间")
+            if self._review_jobs:
+                raise RuntimeError("尺码识别尚未结束，不能修改店铺")
+            self._mode_changing = True
+            try:
+                if command == "shop_switch":
+                    shop_id = args.get("shop_id")
+                    self._profiles.get(shop_id)
+                    if shop_id != self.active_shop_id:
+                        settings = self._read_settings()
+                        settings["active_shop_id"] = shop_id
+                        with SingleInstanceLock(self._engine.lock_path):
+                            await self._change_mode("real", settings)
+                else:
+                    with SingleInstanceLock(self._engine.lock_path):
+                        if command == "shop_create":
+                            self._profiles.create(args.get("display_name"), args.get("shop_id"))
+                        else:
+                            self._profiles.rename(args.get("shop_id"), args.get("display_name"))
+                    if self._organizer is not None and command == "shop_rename":
+                        self._organizer.configure(self._organizer.workspace.root, self.data_path,
+                                                  self._organizer_space_name())
+                result = self._mode_info()
+                self.events.put(dict(result, type="shops_changed"))
+                return result
+            finally:
+                self._mode_changing = False
         if command == "capabilities":
             return self._capabilities()
         if command == "mode_switch":
@@ -371,16 +759,20 @@ class ToolboxService:
             self._mode_changing = True
             try:
                 settings = self._settings_candidate({"driver": target}, mode=target)
-                await self._change_mode(target, settings)
+                with SingleInstanceLock(self._engine.lock_path):
+                    await self._change_mode(target, settings)
                 result = self._mode_info()
                 self.events.put(dict(result, type="mode_changed"))
                 return result
             finally:
                 self._mode_changing = False
         if command == "open_path":
-            path = Path(args["path"]).expanduser().resolve()
+            path = Path(args["path"]).expanduser().absolute()
             if self.driver_mode == "fake":
                 path = Path(relocated_legacy_path(self.root_path, path))
+            elif self.active_shop_id == "default":
+                path = Path(relocated_real_legacy_path(self.root_path, path))
+            checked_path(self.data_path, path, directory=path.is_dir())
             try:
                 path.relative_to(self.root_path.resolve())
             except ValueError:
@@ -392,6 +784,36 @@ class ToolboxService:
             else:
                 subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
             return {"path": str(path)}
+        if command == "open_visual_report":
+            from toolbox.report.artifacts import run_directory
+            run_id = args.get("run_id")
+            if not run_id and not args.get("path"):
+                runs = self._store.list_runs()
+                if not runs:
+                    raise ValueError("还没有可视化验收画报")
+                run_id = runs[-1]["run_id"]
+            path = (Path(args["path"]).expanduser().absolute() if args.get("path") else
+                    run_directory(self.data_path / "runs", run_id) / "visual_report.html")
+            path = checked_path(self.data_path / "runs", path)
+            if path.suffix.lower() != ".html" or not path.is_file():
+                raise ValueError("只能打开当前空间 runs 内的 HTML 画报")
+            await asyncio.to_thread(self._browser_opener, path.as_uri())
+            return {"path": str(path)}
+        if command == "export_diagnostics":
+            self._idle()
+            # 固定当前空间，后台自己打开只读 SQLite 连接；绝不跨线程共享连接。
+            target_space, database = self.data_path, self.db_path
+            self._diagnostic_jobs += 1
+            def export():
+                from toolbox.report.diagnostics import export_diagnostic_bundle
+                with StateStore(database, readonly=True) as store:
+                    return export_diagnostic_bundle(store, target_space, args["path"],
+                        run_id=args.get("run_id"), max_recent_events=args.get("max_recent_events", 500))
+            try:
+                path = await asyncio.to_thread(export)
+                return {"path": str(path)}
+            finally:
+                self._diagnostic_jobs -= 1
         if command == "settings_save":
             if self._mode_changing:
                 raise RuntimeError("正在切换模式，请稍候")
@@ -401,12 +823,16 @@ class ToolboxService:
                     self._idle()
                     self._mode_changing = True
                     try:
-                        await self._change_mode(self.driver_mode, settings)
+                        with SingleInstanceLock(self._engine.lock_path):
+                            await self._change_mode(self.driver_mode, settings)
                         self.events.put({"type": "shop_confirmed", "shop_name": "", "driver": self.driver_mode})
-                        return settings
+                        return self._settings_view(settings)
                     finally:
                         self._mode_changing = False
-            return self._save_settings(args["settings"])
+            saved = self._save_settings(args["settings"])
+            if not self.is_running:
+                self._engine.notifier = WebhookNotifier(saved["notification"])
+            return self._settings_view(saved)
         if command == "plan_list":
             return sorted(path.stem for path in (self.root_path / "plans").glob("*.json"))
         if command == "plan_load":
@@ -463,7 +889,8 @@ class ToolboxService:
             task = self._task(args["item_id"])
             screenshot = self._screenshot(task)
             job = self._loop.run_in_executor(self._ocr_pool, self._recognize, task.item_id,
-                                             screenshot, args.get("prefer_reviewed", True) and not args.get("force_ocr", False))
+                                             screenshot, args.get("prefer_reviewed", True) and not args.get("force_ocr", False),
+                                             args.get("crop_box"), args.get("weight_jin_to_kg", False))
             self._review_jobs.add(job)
             try:
                 return await job
@@ -473,11 +900,15 @@ class ToolboxService:
             task = self._task(args["item_id"])
             screenshot = self._screenshot(task)
             expected = args.get("screenshot_sha256")
-            if not expected or content_fingerprint(screenshot) != expected:
-                raise ValueError("尺码截图已变化，请重新识别并审核")
+            source_changed = False
             with SingleInstanceLock(self._engine.lock_path):
+                source_changed = content_fingerprint(screenshot) != expected
+                if not expected or (source_changed and not (
+                        command == "invalidate_review" and args.get("allow_source_changed") is True)):
+                    raise ValueError("尺码截图已变化，请重新识别并审核")
                 if command == "save_review":
-                    path = save_reviewed_chart(screenshot, args["headers"], args["rows"])
+                    path = save_reviewed_chart(screenshot, args["headers"], args["rows"],
+                                               processing=args.get("processing"))
                     # 保存函数也计算哈希；若截图在校验/保存之间变化，结果立即失效。
                     if content_fingerprint(screenshot) != expected:
                         data = json.loads(path.read_text(encoding="utf-8"))
@@ -486,43 +917,37 @@ class ToolboxService:
                         raise ValueError("保存期间尺码截图发生变化，请重新审核")
                 else:
                     path = screenshot.parent / "尺码表.json"
-                    if path.is_file():
-                        data = json.loads(path.read_text(encoding="utf-8"))
+                    observed = args.get("review_identity")
+                    try:
+                        review_bytes = path.read_bytes()
+                    except FileNotFoundError:
+                        review_bytes = None
+                    actual = {"sha256": hashlib.sha256(review_bytes).hexdigest() if review_bytes is not None else None}
+                    if observed is not None and observed != actual:
+                        raise ValueError("磁盘审核身份已变化，请关闭后重新加载审核")
+                    if review_bytes is not None:
+                        data = json.loads(review_bytes.decode("utf-8"))
+                        if observed is None and data.get("screenshot_sha256") != expected:
+                            raise ValueError("磁盘审核身份已变化，请关闭后重新加载审核")
                         data["approved"] = False
                         self._write_json(path, data)
+                review_identity = {"sha256": content_fingerprint(path) if path.is_file() else None}
             self._precheck = None
-            return {"item_id": task.item_id, "path": str(path)}
+            return {"item_id": task.item_id, "path": str(path),
+                    "source_changed": source_changed,
+                    "review_identity": review_identity}
         raise ValueError("未知服务命令：" + str(command))
 
     def _build_precheck(self, plan, scope, selected_ids):
         plan = self._validate_mode_plan(checked_plan(plan))
-        if scope not in ("all", "selected", "failed", "unfinished"):
-            raise ValueError("请选择有效运行范围")
-        tasks = self._store.list_tasks()
         selected = set(selected_ids or [])
-        if scope == "selected" and (not selected or selected - {t.item_id for t in tasks}):
-            raise ValueError("请先选择任务列表中的链接")
-        latest = {}
-        for run in self._store.list_runs():
-            latest.update({row["item_id"]: row for row in self._store.list_run_items(run["run_id"])})
-        unresolved = self._store.unresolved_submissions()
+        selections = select_tasks(self._store, self._store.list_tasks(), plan,
+                                  self._engine.prechecker, scope, selected)
         active = [m for m in MODULE_ORDER if plan["modules"][m]["enabled"]]
         rows, items, checks_by_id, identities = [], [], {}, []
         summary = {"runnable": 0, "skipped": 0, "invalid": 0, "total": 0}
-        for task in tasks:
-            if scope == "selected" and task.item_id not in selected:
-                continue
-            states = {m: self._store.get_module(task.item_id, m) for m in active}
-            failed = any(s["status"] in ("failed", "invalid", "attention") for s in states.values())
-            failed = failed or latest.get(task.item_id, {}).get("status") in ("failed", "invalid", "attention")
-            if scope == "failed" and task.item_id not in unresolved and not failed:
-                continue
-            checks = self._engine.prechecker(task)
-            done = lambda m: (states[m]["status"] == "done" and
-                              states[m]["fingerprint"] == checks[m].fingerprint)
-            held = task.item_id in unresolved or any(s["status"] == "attention" for s in states.values())
-            if scope == "unfinished" and not held and active and all(done(m) for m in active):
-                continue
+        for selection in selections:
+            task, checks = selection.task, selection.checks
             checks_by_id[task.item_id] = {}
             for module in active:
                 check = checks[module]
@@ -531,15 +956,7 @@ class ToolboxService:
                        "fingerprint": check.fingerprint}
                 rows.append(row)
                 checks_by_id[task.item_id][module] = copy.deepcopy(row)
-            if held:
-                status, reason = "skipped", "待人工，须先登记核查结论或重置；本次跳过"
-            elif any(checks[m].status == "invalid" for m in active):
-                status, reason = "invalid", "启用模块素材不合格，不会打开编辑页"
-            elif any(checks[m].status == "ready" and not done(m) for m in active):
-                status, reason = "runnable", "可以运行"
-            else:
-                status = "skipped"
-                reason = "有素材的启用模块已完成，其余无素材" if any(done(m) for m in active) else "没有可更换的素材或未启用模块"
+            status, reason = selection.status, selection.reason
             items.append({"item_id": task.item_id, "status": status, "reason": reason})
             identities.append((task.item_id, str(task.material_dir), task.note))
             summary[status] += 1
@@ -580,6 +997,8 @@ class ToolboxService:
         if self._closing.is_set():
             raise RuntimeError("程序正在安全退出，不能开始运行")
         self._engine.reset_controls()
+        if "notifier" not in self._engine_options:
+            self._engine.notifier = WebhookNotifier(self._read_settings()["notification"])
         self._running.set()
         phase = "selfcheck" if self.driver_mode == "real" else "run"
         try:
@@ -613,6 +1032,9 @@ class ToolboxService:
                              "action": phase,
                              "error_type": getattr(exc, "kind", "selfcheck_failed"),
                              "message": sanitize(str(exc))})
+            if phase == "selfcheck" and getattr(exc, "kind", "") in ATTENTION_KINDS.union({"close_failed"}):
+                await self._engine.notify_selfcheck_failure(current["plan"],
+                    self._profiles.get(self.active_shop_id)["bound_shop_name"])
             raise
         finally:
             self._running.clear()
@@ -630,7 +1052,8 @@ class ToolboxService:
                 if isinstance(rows, (list, tuple)):
                     count = len(rows)
         if isinstance(count, int):
-            return {"count": count, "summary": "现有 {} {}".format(count, "行" if module == "size_chart" else "张")}
+            unit = "个视频" if module == "video" else ("行" if module == "size_chart" else "张")
+            return {"count": count, "summary": "现有 {} {}".format(count, unit)}
         return {"summary": "入口存在，已读取现有内容"}
 
     async def _selfcheck(self, current):
@@ -643,7 +1066,9 @@ class ToolboxService:
         # confirmation becomes the expected identity for every subsequent open().
         self._confirmed_shop = ""
         self.events.put({"type": "shop_confirmed", "shop_name": "", "driver": "real"})
-        self._session.settings = replace(self._session.settings, expected_shop_name=None)
+        profile = self._profiles.get(self.active_shop_id)
+        bound = profile["bound_shop_name"]
+        self._session.settings = replace(self._session.settings, expected_shop_name=bound or None)
         self._session.recheck_login()
         self._browser_status("正在只读自检：连接浏览器、确认登录并读取第一个链接")
         modules = []
@@ -651,19 +1076,38 @@ class ToolboxService:
         try:
             checks = self._engine.prechecker(task)
             ready = {m: checks[m] for m in MODULE_ORDER
-                     if current["plan"]["modules"][m]["enabled"] and checks[m].status == "ready"}
+                     if current["plan"]["modules"][m]["enabled"] and checks[m].status == "ready"
+                     and not module_done(self._store.get_module(task.item_id, m), checks[m])}
+            if not ready:
+                raise ValueError("首件商品已无待执行模块，请重新预检")
             await driver.validate_materials(task, ready)
             await driver.open(task.item_id)
             await driver.check_page(readonly=True)
             shop = str(getattr(driver, "shop_name", "") or "").strip()
             if not shop:
                 raise DriverError("account_mismatch", "自检未读取到店铺名，不能确认账号，请检查登录后重新预检并运行")
-            for module in MODULE_ORDER:
-                if current["plan"]["modules"][module]["enabled"]:
+            if bound and bound != shop:
+                raise DriverError("account_mismatch", "当前空间绑定店铺：{}；实际登录店铺：{}".format(bound, shop))
+            try:
+                self._profiles.check_binding(self.active_shop_id, shop)
+            except ValueError as exc:
+                raise DriverError("account_mismatch", str(exc)) from None
+            missing = []
+            for module in ready:
+                try:
                     existing = await driver.read_current(module)
-                    summary = self._current_summary(module, existing)
-                    modules.append({"module": module, "entry": True,
-                                    "current_summary": summary, "summary": summary["summary"]})
+                except DriverError as exc:
+                    if exc.kind != "no_entry" or current["plan"]["no_entry"] != "skip_note":
+                        raise
+                    missing.append(exc)
+                    modules.append({"module": module, "entry": False,
+                                    "summary": "缺入口，按方案跳过：" + str(exc)})
+                    continue
+                summary = self._current_summary(module, existing)
+                modules.append({"module": module, "entry": True,
+                                "current_summary": summary, "summary": summary["summary"]})
+            if len(missing) == len(ready):
+                raise missing[0]
             await driver.check_page(readonly=True)
         except Exception as exc:
             failure = exc
@@ -683,7 +1127,8 @@ class ToolboxService:
             return False
         request_id, future = uuid.uuid4().hex, self._loop.create_future()
         self._selfcheck_confirmation = (request_id, future)
-        evidence = {"shop_name": shop, "item_id": task.item_id, "modules": modules,
+        evidence = {"shop_name": shop, "shop": profile, "item_id": task.item_id, "modules": modules,
+                    "smart_discount": current["plan"].get("smart_discount", "decline"),
                     "total": len(runnable), "run_mode": current["plan"]["run_mode"], "driver": "real"}
         self.events.put({"type": "selfcheck_confirmation", "request_id": request_id, "evidence": evidence})
         try:
@@ -693,17 +1138,28 @@ class ToolboxService:
             self.events.put({"type": "selfcheck_confirmation_closed", "request_id": request_id})
         if not accepted or self._closing.is_set() or self._engine._stopped.is_set():
             return False
+        try:
+            self._profiles.bind(self.active_shop_id, shop)
+        except ValueError as exc:
+            raise DriverError("account_mismatch", str(exc)) from None
         self._confirmed_shop = shop
         self._session.settings = replace(self._session.settings, expected_shop_name=shop)
-        self.events.put({"type": "shop_confirmed", "shop_name": shop, "driver": "real"})
+        self.events.put({"type": "shop_confirmed", "shop_name": shop, "driver": "real",
+                         "shop": self._profiles.get(self.active_shop_id)})
         return True
 
     @staticmethod
     def _screenshot(task):
+        context = "{}：绑定素材目录【{}】".format(task.item_id, task.material_dir)
+        if not task.material_dir.is_dir():
+            raise ValueError(context + "：素材目录不存在或不是文件夹，请重新扫描素材根目录，或手动添加同一宝贝ID并重新绑定正确目录")
         paths = [task.material_dir / name for name in ("尺码表.png", "尺码表.jpg")
                  if (task.material_dir / name).is_file()]
-        if len(paths) != 1:
-            raise ValueError("{}：需要且只能有一张 尺码表.png 或 尺码表.jpg".format(task.item_id))
+        if not paths:
+            raise ValueError(context + "：未找到尺码截图，请放入一张 尺码表.png 或 尺码表.jpg（仅支持这两个文件名）")
+        if len(paths) > 1:
+            raise ValueError(context + "：找到 {} 张尺码截图：{}；请只保留一张用于审核".format(
+                len(paths), "、".join(path.name for path in paths)))
         return paths[0]
 
     def _review_candidates(self, item_ids, include_reviewed):
@@ -720,38 +1176,47 @@ class ToolboxService:
                 errors.append(str(exc))
         return {"candidates": candidates, "errors": errors}
 
-    def _recognize(self, item_id, screenshot, prefer_reviewed):
-        from PIL import Image, ImageOps
+    def _recognize(self, item_id, screenshot, prefer_reviewed, crop_box=None, weight_jin_to_kg=False):
+        from toolbox.gui.recognition import recognize_chart, chart_previews
         setup_legacy_paths()
+        from sizechart.image_crop import validate_processing
         from sizechart.parse_chart import Chart, parse_image
         from sizechart.xls_surgery import validate_chart
         fingerprint = content_fingerprint(screenshot)
         approved = False
         chart = None
+        processing = None
         review = screenshot.parent / "尺码表.json"
-        if prefer_reviewed and review.is_file():
+        try:
+            review_bytes = review.read_bytes()
+        except FileNotFoundError:
+            review_bytes = None
+        review_identity = {"sha256": hashlib.sha256(review_bytes).hexdigest() if review_bytes is not None else None}
+        if prefer_reviewed and review_bytes is not None:
             try:
-                data = json.loads(review.read_text(encoding="utf-8"))
-                if data.get("screenshot_sha256") == fingerprint:
+                data = json.loads(review_bytes.decode("utf-8"))
+                if type(data.get("schema_version")) is int and data["schema_version"] == 1 and data.get("screenshot_sha256") == fingerprint:
                     chart = Chart(data["headers"], data["rows"])
                     validate_chart(chart)
+                    previews = chart_previews(screenshot)
+                    if "processing" in data:
+                        processing = validate_processing(data["processing"], previews["image_size"])
+                        previews = chart_previews(screenshot, processing["crop_box"])
                     approved = data.get("approved") is True
             except (OSError, ValueError, KeyError, TypeError):
                 chart = None
         if chart is None:
-            chart = (self._ocr_parser or parse_image)(str(screenshot))
-        with Image.open(screenshot) as source:
-            preview = ImageOps.exif_transpose(source).convert("RGB")
-            preview.thumbnail((900, 420))
-            buffer = io.BytesIO()
-            preview.save(buffer, format="PNG")
+            result = recognize_chart(screenshot, self._ocr_parser or parse_image,
+                                     crop_box=crop_box, weight_jin_to_kg=weight_jin_to_kg)
+            chart, processing = result["chart"], result["processing"]
+            previews = {key: result[key] for key in ("preview_png", "source_preview_png", "image_size")}
         if content_fingerprint(screenshot) != fingerprint:
             raise ValueError("识别期间尺码截图发生变化，请重新识别")
         suspects = [list(pair) for pair in sorted(chart.suspects)]
-        return {"item_id": item_id, "screenshot": str(screenshot), "screenshot_sha256": fingerprint,
-                "headers": list(chart.headers), "rows": [list(row) for row in chart.rows],
-                "suspicious_cells": suspects, "suspects": suspects, "preview_png": buffer.getvalue(),
-                "approved": approved}
+        return dict(previews, item_id=item_id, screenshot=str(screenshot), screenshot_sha256=fingerprint,
+                    headers=list(chart.headers), rows=[list(row) for row in chart.rows],
+                    suspicious_cells=suspects, suspects=suspects, processing=processing, approved=approved,
+                    review_identity=review_identity)
 
     def _plan_path(self, name):
         if not isinstance(name, str) or not name.strip() or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or name.strip() in (".", ".."):
@@ -764,6 +1229,7 @@ class ToolboxService:
 
     def _read_settings(self):
         path = self.root_path / "settings.json"
+        checked_path(self.root_path, path)
         if not path.exists():
             data = {}
         else:
@@ -771,9 +1237,12 @@ class ToolboxService:
         if not isinstance(data, dict):
             raise ValueError("设置文件格式不合格")
         result = dict({"material_root": "", "plan": default_plan(), "geometry": "1280x820", "driver": "fake",
-                       "browser": {"connection": "launch", "cdp_url": None, "channel": None}}, **data)
+                       "browser": {"connection": "launch", "cdp_url": None, "channel": None},
+                       "active_shop_id": "default", "notification": checked_notification({})}, **data)
         mode_data_path(self.root_path, result["driver"])
         result["browser"] = self._checked_browser(result["browser"])
+        self._profiles.get(result["active_shop_id"])
+        result["notification"] = checked_notification(result["notification"])
         return result
 
     @staticmethod
@@ -785,10 +1254,19 @@ class ToolboxService:
         return normalized
 
     def _settings_candidate(self, updates, mode=None):
-        if not isinstance(updates, dict) or set(updates) - {"material_root", "plan", "geometry", "driver", "browser"}:
+        if not isinstance(updates, dict) or set(updates) - {"material_root", "plan", "geometry", "driver", "browser", "active_shop_id", "notification"}:
             raise ValueError("设置字段不合格")
         settings = self._read_settings()
+        if updates.get("active_shop_id", self.active_shop_id) != self.active_shop_id:
+            raise ValueError("切换店铺空间必须使用店铺切换命令")
+        old_notification = settings["notification"]
         settings.update(updates)
+        candidate = settings["notification"]
+        if isinstance(candidate, dict) and candidate.get("url") == masked_webhook(old_notification["url"]):
+            candidate = dict(candidate, url=old_notification["url"])
+        settings["notification"] = checked_notification(candidate)
+        if settings["notification"] != old_notification:
+            self._idle()
         if settings.get("driver") != (mode or self.driver_mode):
             raise ValueError("切换真实驱动或模拟驱动必须使用模式切换并完成确认")
         settings["browser"] = self._checked_browser(settings["browser"])
@@ -806,7 +1284,10 @@ class ToolboxService:
 
     @staticmethod
     def _write_json(path, data):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(path.name + ".tmp")
-        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(path)
+        atomic_json(path, data)
+
+    @staticmethod
+    def _settings_view(settings):
+        result = copy.deepcopy(settings)
+        result["notification"]["url"] = masked_webhook(result["notification"]["url"])
+        return result

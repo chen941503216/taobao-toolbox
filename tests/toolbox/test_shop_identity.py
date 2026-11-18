@@ -191,7 +191,8 @@ def test_no_expected_shop_only_records_without_blocking(tmp_path, expected, actu
     assert not page.closed
     assert not page.modifications
     if not actual:
-        assert page.elapsed_ms == 15000
+        assert page.elapsed_ms == 30000
+        assert ("wait", 1000) in page.calls
 
 
 @pytest.mark.parametrize("case", ["wrong", "missing", "error", "blank"])
@@ -244,7 +245,7 @@ def test_wrong_or_unreadable_shop_stops_batch_before_any_page_modification(tmp_p
     assert driver.shop_name == ("另一店铺" if case == "wrong" else "")
     assert messages == ["当前登录店铺：" + (driver.shop_name or "未读取到")]
     if case == "missing":
-        assert first.elapsed_ms == 15000
+        assert first.elapsed_ms == 30000
 
 
 def test_reopening_reads_shop_again_and_does_not_keep_previous_name(tmp_path):
@@ -272,3 +273,65 @@ def test_reopening_reads_shop_again_and_does_not_keep_previous_name(tmp_path):
 def test_expected_shop_name_rejects_non_text_settings(expected):
     with pytest.raises(ValueError):
         BrowserSettings(expected_shop_name=expected)
+
+
+def test_visible_shop_shell_waits_until_nonblank_text(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    page = ShopPage()
+    locator = ShopLocator(page, SHOP_SELECTOR)
+    locator.inner_text = AsyncMock(side_effect=[' ', '\n', ' 预期店铺 '])
+    page.locator = lambda selector: locator
+    driver = RealDriver(ShopSession([]), output_dir=tmp_path)
+    driver.page = page
+    assert asyncio.run(driver.read_shop_name()) == '预期店铺'
+    assert locator.inner_text.await_count == 3
+    assert [call for call in page.calls if call[0] == 'wait'] == [('wait', 200), ('wait', 200)]
+
+
+def test_shop_text_polling_respects_total_timeout_budget(tmp_path, monkeypatch):
+    from toolbox.drivers import real
+    page = ShopPage(' ')
+    elapsed = [0]
+    async def wait(ms):
+        elapsed[0] += ms
+    page.wait_for_timeout = wait
+    driver = RealDriver(ShopSession([]), output_dir=tmp_path)
+    driver.page = page
+    monkeypatch.setattr(real, 'time', SimpleNamespace(monotonic=lambda: elapsed[0] / 1000))
+    assert asyncio.run(driver.read_shop_name(timeout_ms=600)) == ''
+    assert 599 <= elapsed[0] <= 600
+    assert all(call[1]['timeout'] <= 600 for call in page.calls if call[0] == 'shop_text')
+
+
+def test_open_retries_empty_shop_once_after_wait_and_guard(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    page = ShopPage()
+    driver = RealDriver(ShopSession([page], '预期店铺'), output_dir=tmp_path)
+    guard = AsyncMock()
+    reads = []
+    async def read():
+        reads.append(guard.await_count)
+        return '' if len(reads) == 1 else '预期店铺'
+    monkeypatch.setattr(driver, '_guard', guard)
+    monkeypatch.setattr(driver, 'read_shop_name', read)
+    asyncio.run(driver.open(ITEM))
+    assert len(reads) == 2 and reads[1] == reads[0] + 1
+    assert ('wait', 1000) in page.calls
+    assert driver.shop_name == '预期店铺'
+
+
+def test_media_guard_rechecks_shop_with_two_second_timeout(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    page = ShopPage()
+    page.url = 'https://item.upload.taobao.com/sell/v2/publish.htm?itemId=' + ITEM
+    driver = RealDriver(ShopSession([], '预期店铺'), output_dir=tmp_path)
+    driver.page, driver.item_id = page, ITEM
+    monkeypatch.setattr(driver, '_guard', AsyncMock())
+    reader = AsyncMock(return_value='预期店铺')
+    monkeypatch.setattr(driver, 'read_shop_name', reader)
+    asyncio.run(driver._guard_media_page())
+    reader.assert_awaited_once_with(timeout_ms=2000)
+    reader.return_value = '另一店铺'
+    with pytest.raises(DriverError) as caught:
+        asyncio.run(driver._guard_media_page())
+    assert caught.value.kind == 'account_mismatch'

@@ -267,6 +267,69 @@ def test_ocr_off_loop_review_invalidates_and_guards_changed_source(tmp_path, ser
                 screenshot_sha256=loaded["screenshot_sha256"])
 
 
+@pytest.mark.parametrize("include_reviewed", [False, True])
+@pytest.mark.parametrize("problem", ["missing_directory", "missing_image", "duplicate_images"])
+def test_review_paths_report_bound_directory_and_distinct_problem(
+        tmp_path, service_factory, include_reviewed, problem):
+    service = service_factory()
+    bound = tmp_path / (A + "_原绑定素材")
+    bound.mkdir()
+    command(service, "add", item_id=A, material_dir=str(bound))
+    if problem == "missing_directory":
+        # A matching image elsewhere must not silently repair the task binding.
+        moved = bound.rename(tmp_path / (A + "_移动后的素材"))
+        Image.new("RGB", (40, 40), "white").save(moved / "尺码表.png")
+        expected = ("素材目录不存在", "重新扫描", "手动", "绑定")
+    elif problem == "missing_image":
+        Image.new("RGB", (40, 40), "white").save(bound / "尺码表.jpeg")
+        Image.new("RGB", (40, 40), "white").save(bound / "其他截图.png")
+        expected = ("未找到尺码截图", "尺码表.png", "尺码表.jpg")
+    else:
+        for name in ("尺码表.png", "尺码表.jpg"):
+            Image.new("RGB", (40, 40), "white").save(bound / name)
+        expected = ("找到 2 张尺码截图", "尺码表.png", "尺码表.jpg", "保留一张")
+
+    result = command(service, "review_candidates", item_ids=[A], include_reviewed=include_reviewed)
+    assert result["candidates"] == []
+    assert len(result["errors"]) == 1
+    error = result["errors"][0]
+    assert A in error and str(bound) in error
+    assert all(fragment in error for fragment in expected)
+    with pytest.raises(ValueError) as raised:
+        command(service, "ocr", item_id=A)
+    assert str(raised.value) == error
+    with StateStore(service.db_path, readonly=True) as reader:
+        assert reader.list_tasks()[0].material_dir == bound
+
+
+@pytest.mark.parametrize("name", ["尺码表.png", "尺码表.jpg"])
+def test_review_paths_accept_single_png_or_jpg_and_include_reviewed(
+        tmp_path, service_factory, name):
+    def parse(path):
+        from sizechart.parse_chart import Chart
+        return Chart(["尺寸", "衣长"], [["S", "60"]])
+
+    service = service_factory(ocr_parser=parse)
+    bound = tmp_path / (A + "_有效素材")
+    bound.mkdir()
+    screenshot = bound / name
+    Image.new("RGB", (40, 40), "white").save(screenshot)
+    command(service, "add", item_id=A, material_dir=str(bound))
+    candidates = command(service, "review_candidates", item_ids=[A])
+    assert candidates["errors"] == []
+    assert candidates["candidates"][0]["screenshot"] == str(screenshot)
+    recognized = command(service, "ocr", item_id=A)
+    assert recognized["screenshot"] == str(screenshot)
+    assert recognized["rows"] == [["S", "60"]]
+    command(service, "save_review", item_id=A, headers=recognized["headers"], rows=recognized["rows"],
+            screenshot_sha256=recognized["screenshot_sha256"], processing=recognized["processing"])
+    assert command(service, "review_candidates", item_ids=[A]) == {"candidates": [], "errors": []}
+    reopened = command(service, "review_candidates", item_ids=[A], include_reviewed=True)
+    assert reopened["errors"] == []
+    assert reopened["candidates"][0]["screenshot"] == str(screenshot)
+    assert command(service, "ocr", item_id=A)["approved"] is True
+
+
 def test_settings_and_plan_persist_under_data_dir(tmp_path, service_factory):
     service = service_factory()
     saved = command(service, "settings_save", settings={"material_root": "中文素材", "geometry": "1000x700+10+20", "plan": plan()})
@@ -342,12 +405,13 @@ def test_close_waits_for_blocking_ocr_without_killing_thread(tmp_path, service_f
 def test_ocr_rejects_source_changed_during_recognition(tmp_path, service_factory):
     def parse(path):
         from sizechart.parse_chart import Chart
-        Image.new("RGB", (40, 40), "blue").save(path)
+        Image.new("RGB", (40, 40), "blue").save(screenshot)
         return Chart(["尺寸", "衣长"], [["S", "60"]])
 
     service = service_factory(ocr_parser=parse)
     path = material(tmp_path, A)
-    Image.new("RGB", (40, 40), "white").save(path / "尺码表.png")
+    screenshot = path / "尺码表.png"
+    Image.new("RGB", (40, 40), "white").save(screenshot)
     command(service, "add", item_id=A, material_dir=str(path))
     with pytest.raises(ValueError, match="识别期间"):
         command(service, "ocr", item_id=A)
@@ -384,3 +448,247 @@ def test_old_phase2_database_remains_readable_without_migration(tmp_path):
         store.connection.commit()
     with StateStore(path, readonly=True) as reader:
         assert reader.list_tasks()[0].item_id == A
+
+
+def test_service_processing_roundtrip_force_and_precheck_token(tmp_path, service_factory):
+    seen = []
+    def parse(filename):
+        from sizechart.parse_chart import Chart
+        with Image.open(filename) as image:
+            seen.append(image.size)
+        return Chart(["尺寸", "体重"], [["S", "100-120"]])
+    service = service_factory(ocr_parser=parse)
+    path = material(tmp_path, A)
+    Image.new("RGB", (80, 40), "white").save(path / "尺码表.png")
+    command(service, "add", item_id=A, material_dir=str(path))
+    result = command(service, "ocr", item_id=A, force_ocr=True,
+                     crop_box=[10, 0, 50, 30], weight_jin_to_kg=True)
+    assert result["item_id"] == A and not result["approved"]
+    assert seen == [(40, 30)] and result["rows"] == [["S", "50-60"]]
+    command(service, "save_review", item_id=A, headers=result["headers"], rows=result["rows"],
+            screenshot_sha256=result["screenshot_sha256"], processing=result["processing"])
+    loaded = command(service, "ocr", item_id=A, crop_box=None, weight_jin_to_kg=True)
+    assert loaded["approved"] and loaded["rows"] == result["rows"]
+    assert loaded["processing"] == result["processing"] and seen == [(40, 30)]
+    value = default_plan()
+    value["run_mode"] = "dry"
+    for module in MODULE_ORDER:
+        value["modules"][module]["enabled"] = module == "size_chart"
+    checked = command(service, "precheck", plan=value)
+    review = path / "尺码表.json"
+    data = json.loads(review.read_text(encoding="utf-8"))
+    data["processing"]["weight_jin_to_kg"] = False
+    review.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="已变化"):
+        command(service, "start", plan=value, precheck_token=checked["token"])
+    forced = command(service, "ocr", item_id=A, force_ocr=True, weight_jin_to_kg=True)
+    assert forced["processing"]["crop_box"] is None
+    assert forced["rows"] == [["S", "50-60"]] and seen == [(40, 30), (80, 40)]
+
+
+@pytest.mark.parametrize("replacement_review", [False, True])
+def test_reload_source_change_requires_matching_disk_review(tmp_path, service_factory, replacement_review):
+    service = service_factory()
+    path = material(tmp_path, A)
+    screenshot = path / "尺码表.png"
+    Image.new("RGB", (40, 40), "white").save(screenshot)
+    command(service, "add", item_id=A, material_dir=str(path))
+    old_hash = content_fingerprint(screenshot)
+    args = dict(item_id=A, headers=["尺寸", "衣长"], rows=[["S", "60"]])
+    command(service, "save_review", screenshot_sha256=old_hash, **args)
+    Image.new("RGB", (40, 40), "blue").save(screenshot)
+    if replacement_review:
+        command(service, "save_review", screenshot_sha256=content_fingerprint(screenshot), **args)
+        before = (path / "尺码表.json").read_bytes()
+        with pytest.raises(ValueError, match="磁盘审核身份"):
+            command(service, "invalidate_review", item_id=A, screenshot_sha256=old_hash, allow_source_changed=True)
+        assert (path / "尺码表.json").read_bytes() == before
+    else:
+        response = command(service, "invalidate_review", item_id=A, screenshot_sha256=old_hash, allow_source_changed=True)
+        assert response["source_changed"] is True
+        assert not json.loads((path / "尺码表.json").read_text(encoding="utf-8"))["approved"]
+
+
+def test_reload_source_change_does_not_swallow_write_failure(tmp_path, service_factory, monkeypatch):
+    service = service_factory()
+    path = material(tmp_path, A)
+    screenshot = path / "尺码表.png"
+    Image.new("RGB", (40, 40), "white").save(screenshot)
+    command(service, "add", item_id=A, material_dir=str(path))
+    old_hash = content_fingerprint(screenshot)
+    command(service, "save_review", item_id=A, screenshot_sha256=old_hash,
+            headers=["尺寸", "衣长"], rows=[["S", "60"]])
+    before = (path / "尺码表.json").read_bytes()
+    Image.new("RGB", (40, 40), "blue").save(screenshot)
+    def fail(*args):
+        raise OSError("disk full")
+    monkeypatch.setattr(service, "_write_json", fail)
+    with pytest.raises(OSError, match="disk full"):
+        command(service, "invalidate_review", item_id=A, screenshot_sha256=old_hash, allow_source_changed=True)
+    assert (path / "尺码表.json").read_bytes() == before
+
+
+
+def test_reload_source_change_does_not_bypass_machine_lock(tmp_path, service_factory):
+    from toolbox.core.lock import LockOccupied, SingleInstanceLock
+    service = service_factory()
+    path = material(tmp_path, A)
+    screenshot = path / "尺码表.png"
+    Image.new("RGB", (40, 40), "white").save(screenshot)
+    command(service, "add", item_id=A, material_dir=str(path))
+    old_hash = content_fingerprint(screenshot)
+    command(service, "save_review", item_id=A, screenshot_sha256=old_hash,
+            headers=["尺寸", "衣长"], rows=[["S", "60"]])
+    before = (path / "尺码表.json").read_bytes()
+    Image.new("RGB", (40, 40), "blue").save(screenshot)
+    with SingleInstanceLock(service._engine.lock_path):
+        with pytest.raises(LockOccupied, match="占用锁"):
+            command(service, "invalidate_review", item_id=A, screenshot_sha256=old_hash, allow_source_changed=True)
+    assert (path / "尺码表.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("recover_first", [False, True])
+def test_reload_after_source_change_can_repeat_before_save(tmp_path, service_factory, recover_first):
+    def parse(path):
+        from sizechart.parse_chart import Chart
+        return Chart(["尺寸", "衣长"], [["S", "60"]])
+    service = service_factory(ocr_parser=parse)
+    path = material(tmp_path, A)
+    screenshot = path / "尺码表.png"
+    Image.new("RGB", (40, 40), "white").save(screenshot)
+    command(service, "add", item_id=A, material_dir=str(path))
+    old_hash = content_fingerprint(screenshot)
+    command(service, "save_review", item_id=A, screenshot_sha256=old_hash,
+            headers=["尺寸", "衣长"], rows=[["S", "60"]])
+    Image.new("RGB", (40, 40), "blue").save(screenshot)
+    if recover_first:
+        command(service, "invalidate_review", item_id=A, screenshot_sha256=old_hash, allow_source_changed=True)
+    candidate = command(service, "ocr", item_id=A)
+    for _ in range(2):
+        command(service, "invalidate_review", item_id=A,
+                screenshot_sha256=candidate["screenshot_sha256"],
+                review_identity=candidate.get("review_identity"), allow_source_changed=True)
+        candidate = command(service, "ocr", item_id=A, force_ocr=True)
+    assert candidate["screenshot_sha256"] != old_hash
+
+
+def test_observed_review_identity_rejects_newer_same_source_review(tmp_path, service_factory):
+    def parse(path):
+        from sizechart.parse_chart import Chart
+        return Chart(["尺寸", "衣长"], [["S", "60"]])
+    service = service_factory(ocr_parser=parse)
+    path = material(tmp_path, A)
+    screenshot = path / "尺码表.png"
+    Image.new("RGB", (40, 40), "white").save(screenshot)
+    command(service, "add", item_id=A, material_dir=str(path))
+    candidate = command(service, "ocr", item_id=A)
+    command(service, "save_review", item_id=A, screenshot_sha256=candidate["screenshot_sha256"],
+            headers=["尺寸", "衣长"], rows=[["S", "61"]])
+    before = (path / "尺码表.json").read_bytes()
+    with pytest.raises(ValueError, match="磁盘审核身份"):
+        command(service, "invalidate_review", item_id=A,
+                screenshot_sha256=candidate["screenshot_sha256"],
+                review_identity=candidate.get("review_identity"), allow_source_changed=True)
+    assert (path / "尺码表.json").read_bytes() == before
+
+
+def test_delete_is_atomic_for_mixed_unresolved_and_preserves_files(tmp_path, service_factory):
+    service = service_factory()
+    paths = {key: material(tmp_path, key) for key in (A, B)}
+    for key, path in paths.items():
+        command(service, "add", item_id=key, material_dir=str(path))
+        (path / "generated.xls").write_bytes(b"generated evidence")
+    start(service, plan("auto"), [B], scenario="readback_mismatch").result(10)
+    before = {str(p): p.read_bytes() for path in paths.values() for p in path.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError, match="未解决提交意图"):
+        command(service, "delete", item_ids=[A, B])
+    with StateStore(service.db_path, readonly=True) as store:
+        assert {t.item_id for t in store.list_tasks()} == {A, B}
+    command(service, "delete", item_ids=[A])
+    assert all(Path(p).read_bytes() == data for p, data in before.items())
+
+
+def test_late_ocr_does_not_reinsert_archived_task(tmp_path, service_factory):
+    entered, release = threading.Event(), threading.Event()
+    def parser(filename):
+        from sizechart.parse_chart import Chart
+        entered.set(); assert release.wait(10)
+        return Chart(["尺寸", "衣长"], [["S", "60"]])
+    service = service_factory(ocr_parser=parser)
+    path = material(tmp_path, A)
+    Image.new("RGB", (100, 50)).save(path / "尺码表.png")
+    command(service, "add", item_id=A, material_dir=str(path))
+    future = service.submit("ocr", item_id=A)
+    try:
+        assert entered.wait(10)
+        command(service, "delete", item_ids=[A])
+    finally:
+        release.set()
+    future.result(10)
+    with StateStore(service.db_path, readonly=True) as store:
+        assert not store.list_tasks()
+    assert (path / "尺码表.png").is_file()
+    assert not (path / "尺码表.json").exists()
+
+
+def test_sizechart_integrated_offline_edit_run_reopen(tmp_path, service_factory):
+    from toolbox.gui.review import ReviewDraft
+    from sizechart.parse_chart import Chart
+    seen = []
+    def parser(filename):
+        with Image.open(filename) as image: seen.append(image.size)
+        return Chart(["尺寸", "体重", "衣长"], [["036", "100-120", "60"], ["3XL", "140", "70"]])
+    service = service_factory(ocr_parser=parser)
+    path = material(tmp_path, A)
+    Image.new("RGB", (100, 50)).save(path / "尺码表.png")
+    imported = command(service, "scan", root=str(tmp_path))
+    assert imported["imported"] == 1
+    initial = command(service, "ocr", item_id=A)
+    result = command(service, "ocr", item_id=A, force_ocr=True, crop_box=[5, 5, 85, 45], weight_jin_to_kg=True)
+    draft = ReviewDraft.from_result(result)
+    draft.delete_row(1); draft.set_cell(0, 2, "61"); draft.undo_delete()
+    draft.delete_column(1); draft.set_cell(0, 1, "62"); draft.undo_delete()
+    assert draft.rows == [["036", "50-60", "62"], ["3XL", "70", "70"]]
+    command(service, "save_review", **draft.approval_payload())
+    value = plan("auto")
+    for module in MODULE_ORDER:
+        value["modules"][module]["enabled"] = module == "size_chart"
+    checked = command(service, "precheck", plan=value)
+    assert checked["summary"]["runnable"] == 1
+    result = command(service, "start", plan=value, precheck_token=checked["token"], confirm_auto=True)
+    assert result["items"][0]["status"] == "done"
+    assert service._engine.driver.count("submit", A) == 1
+    service.close().result(10)
+    reopened = service_factory(ocr_parser=parser)
+    loaded = command(reopened, "ocr", item_id=A)
+    assert loaded["approved"] and loaded["rows"] == draft.rows
+    assert loaded["processing"] == draft.processing
+    assert seen == [(100, 50), (80, 40)]
+
+
+def test_source_changes_during_save_requires_honest_reload_identity(tmp_path, service_factory, monkeypatch):
+    import toolbox.gui.service as module
+    from sizechart.parse_chart import Chart
+    service = service_factory(ocr_parser=lambda p: Chart(["尺寸", "衣长"], [["S", "60"]]))
+    path = material(tmp_path, A); screenshot = path / "尺码表.png"
+    Image.new("RGB", (100, 50), "white").save(screenshot)
+    command(service, "add", item_id=A, material_dir=str(path))
+    candidate = command(service, "ocr", item_id=A)
+    original = module.save_reviewed_chart
+    def changed(*args, **kwargs):
+        saved = original(*args, **kwargs)
+        Image.new("RGB", (100, 50), "blue").save(screenshot)
+        return saved
+    monkeypatch.setattr(module, "save_reviewed_chart", changed)
+    with pytest.raises(ValueError, match="保存期间"):
+        command(service, "save_review", item_id=A, headers=candidate["headers"], rows=candidate["rows"], screenshot_sha256=candidate["screenshot_sha256"])
+    assert not json.loads((path / "尺码表.json").read_text(encoding="utf8"))["approved"]
+    with pytest.raises(ValueError, match="磁盘审核身份"):
+        command(service, "invalidate_review", item_id=A, screenshot_sha256=candidate["screenshot_sha256"], review_identity=candidate["review_identity"], allow_source_changed=True)
+    monkeypatch.setattr(module, "save_reviewed_chart", original)
+    # Reopening obtains the real current disk identity; never manufacture a CAS token.
+    reloaded = command(service, "ocr", item_id=A)
+    command(service, "invalidate_review", item_id=A, screenshot_sha256=reloaded["screenshot_sha256"], review_identity=reloaded["review_identity"], allow_source_changed=True)
+    fresh = command(service, "ocr", item_id=A, force_ocr=True)
+    command(service, "save_review", item_id=A, headers=fresh["headers"], rows=fresh["rows"], screenshot_sha256=fresh["screenshot_sha256"], processing=fresh["processing"])
+    assert command(service, "ocr", item_id=A)["approved"]

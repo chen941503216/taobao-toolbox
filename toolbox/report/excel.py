@@ -16,13 +16,18 @@ def _category(status):
 
 
 def relocated_report_paths(store, value):
-    """迁移后只映射模拟历史的返回副本，绝不重写只追加的审计记录。"""
-    if store.path.parent.name != "fake":
+    """只映射模拟/默认真实店铺的旧证据副本，不重写审计或跨店猜测。"""
+    parent = store.path.parent
+    if parent.name == "fake":
+        root = parent.parent
+        from toolbox.gui.data_layout import relocated_legacy_path as project
+    elif parent.name == "default" and parent.parent.name == "shops" and parent.parent.parent.name == "real":
+        root = parent.parent.parent.parent
+        from toolbox.gui.data_layout import relocated_real_legacy_path as project
+    else:
         return value
-    from toolbox.gui.data_layout import relocated_legacy_path
-    root = store.path.parent.parent
     if isinstance(value, dict):
-        return {key: (relocated_legacy_path(root, entry)
+        return {key: (project(root, entry)
                       if key in {"report_path", "baseline_path", "screenshot_path"}
                       and isinstance(entry, str) else relocated_report_paths(store, entry))
                 for key, entry in value.items()}
@@ -69,8 +74,15 @@ def _append(sheet, values):
 
 
 def export_report(store, run_id, path):
-    data = report_data(store, run_id)
+    return export_report_data(report_data(store, run_id), path)
+
+
+def export_report_data(data, path):
+    from toolbox.report.baseline import _baseline_data
+    from toolbox.report.artifacts import atomic_target
+    data = _baseline_data(data)
     run = data["run"]
+    run_id = run["run_id"]
     workbook = Workbook()
     summary = workbook.active
     summary.title = "汇总"
@@ -108,7 +120,9 @@ def export_report(store, run_id, path):
             width = max(len(str(cell.value or "")) for cell in column)
             sheet.column_dimensions[column[0].column_letter].width = min(max(width + 4, 14), 65)
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    workbook.save(target)
-    workbook.close()
+    try:
+        with atomic_target(target) as temporary:
+            workbook.save(temporary)
+    finally:
+        workbook.close()
     return target

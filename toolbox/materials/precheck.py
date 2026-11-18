@@ -1,7 +1,9 @@
 """七个模块的纯离线预检，复用上架侧与尺码表侧既有校验。"""
+import hashlib
+import io
+import os
 import json
 import math
-import re
 import struct
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -13,11 +15,14 @@ from PIL import Image
 from toolbox.compat import setup_legacy_paths
 from toolbox.core.validation import DEFAULT_MIN_ITEM_ID_DIGITS, validate_item_id, validate_min_item_id_digits
 from toolbox.models import MODULE_ORDER, Precheck
-from .naming import FingerprintCache, content_fingerprint, fingerprint_files, image_space_name, video_space_name
+from .naming import FingerprintCache, content_fingerprint, fingerprint_digests, fingerprint_files, image_space_name, video_space_name
+from .order_manifest import natural_key as _natural_key, system_file as _system_file, read_module_order
+from toolbox.gui.data_layout import checked_path
 
 setup_legacy_paths()
 from task_runner.executors import taobao_list_real as legacy_images
 from task_runner.executors import taobao_video as legacy_video
+from sizechart.image_crop import corrected_image, validate_processing
 from sizechart.parse_chart import Chart
 from sizechart.xls_surgery import validate_chart
 
@@ -42,19 +47,8 @@ class MaterialSettings:
 
 _FOLDERS = {"images_11": ("主图1x1", "1:1主图"),
             "images_34": ("主图3x4", "3:4主图"),
-            "detail": ("详情图",), "sku_images": ("SKU图",)}
+            "detail": ("详情图", "详情", "详情页"), "sku_images": ("SKU图",)}
 _RATIOS = {"images_11": 1.0, "images_34": 3 / 4, "long_image": 2 / 3}
-
-
-def _natural_key(path):
-    # 最后的原始名称打破 1/01 等数值相同的平局，避免依赖目录枚举顺序。
-    parts = tuple((1, int(part)) if part.isdigit() else (0, part.casefold())
-                  for part in re.split(r"([0-9]+)", path.name))
-    return parts, path.name
-
-
-def _system_file(path):
-    return path.name.casefold() in {"thumbs.db", "desktop.ini", ".ds_store"} or path.name.startswith((".", "~$"))
 
 
 def _files_fingerprint(files, cache):
@@ -62,7 +56,9 @@ def _files_fingerprint(files, cache):
     return fingerprint_files(files) if cache is None else fingerprint_files(files, cache=cache)
 
 
-def _choose(root, names, directory):
+def _choose(root, names, directory, module=None):
+    for name in names:
+        checked_path(root, root / name, directory=directory)
     candidates = [root / name for name in names if (root / name).exists()]
     if len(candidates) > 1:
         raise ValueError("新旧名称或多个素材同时存在，请只保留一套：{}".format("、".join(names)))
@@ -72,33 +68,53 @@ def _choose(root, names, directory):
     if directory:
         if not source.is_dir():
             raise ValueError("{} 应是素材目录".format(source.name))
-        return sorted((path for path in source.iterdir() if not _system_file(path)), key=_natural_key)
+        manifest = source / ".order.json"
+        if manifest.exists() or manifest.is_symlink():
+            if module == "sku_images":
+                raise ValueError("SKU图 按颜色文件名匹配，不支持 .order.json 排序文件")
+            state = read_module_order(source)
+            return [source / name for name in state["ordered_files"]]
+        files = sorted((path for path in source.iterdir() if not _system_file(path)), key=_natural_key)
+        for path in files:
+            checked_path(root, path)
+        return files
     if not source.is_file():
         raise ValueError("{} 应是素材文件".format(source.name))
     return candidates
 
 
 def _check_image(path, settings):
-    if not path.is_file():
-        raise ValueError("{} 不是可读的图片文件".format(path.name))
+    before = FingerprintCache._signature(path)
     with path.open("rb") as stream:
-        kind = legacy_images.sniff_image(stream.read(12))
-    disguised = legacy_images.disguised_image(path)
-    if disguised or kind not in ("jpeg", "png"):
-        raise ValueError("{} 的真实格式为 {}，只接受 JPG/PNG".format(path.name, disguised or kind or "未知"))
+        def opened_signature():
+            stat = os.fstat(stream.fileno())
+            return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino)
+        if opened_signature() != before:
+            raise ValueError(f"{path.name} 在图片校验期间发生变化，请重新预检")
+        raw = stream.read(settings.max_image_bytes + 1)
+        if opened_signature() != before:
+            raise ValueError(f"{path.name} 在图片校验期间发生变化，请重新预检")
+    if len(raw) > settings.max_image_bytes:
+        raise ValueError(f"{path.name} 超过图片大小上限 {settings.max_image_bytes} 字节")
+    kind = legacy_images.sniff_image(raw[:12])
+    if kind not in ("jpeg", "png"):
+        raise ValueError(f"{path.name} 的真实格式为 {kind or '未知'}，只接受 JPG/PNG")
     if path.suffix.lower() not in (".jpg", ".jpeg", ".png"):
-        raise ValueError("{} 扩展名不是 .jpg/.jpeg/.png".format(path.name))
-    if path.stat().st_size > settings.max_image_bytes:
-        raise ValueError("{} 超过图片大小上限 {} 字节".format(path.name, settings.max_image_bytes))
-    size = legacy_images.image_size(path)
-    if not size or min(size) <= 0:
-        raise ValueError("{} 读不出有效图片尺寸".format(path.name))
-    # 旧函数只查头。用已有 Pillow 依赖确认完整像素可读，避免截断图通过预检。
-    with Image.open(path) as image:
+        raise ValueError(f"{path.name} 扩展名不是 .jpg/.jpeg/.png")
+    with Image.open(io.BytesIO(raw)) as image:
+        width, height = image.size
         image.verify()
-    with Image.open(path) as image:
+    with Image.open(io.BytesIO(raw)) as image:
         image.load()
-    return size
+    if FingerprintCache._signature(path) != before:
+        raise ValueError(f"{path.name} 在图片校验期间发生变化，请重新预检")
+    return width, height, height / width > legacy_images.DETAIL_MAX_RATIO, hashlib.sha256(raw).hexdigest()
+
+
+def _image_check_info(path, settings, cache):
+    if cache is None:
+        return _check_image(path, settings)
+    return cache.check_image(path, settings.max_image_bytes, lambda: _check_image(path, settings))
 
 
 def _images(task, module, settings, cache=None):
@@ -106,17 +122,21 @@ def _images(task, module, settings, cache=None):
     root = task.material_dir
     files = []
     try:
-        files = _choose(root, ("长图.jpg", "长图.png", "长图.jpeg", "竖图.jpg"), False) if module == "long_image" else _choose(root, _FOLDERS[module], True)
+        files = _choose(root, ("长图.jpg", "长图.png", "长图.jpeg", "竖图.jpg"), False) if module == "long_image" else _choose(root, _FOLDERS[module], True, module)
         if not files:
+            if module in ("images_11", "images_34", "detail") and any(
+                    (root / name / ".order.json").exists() for name in _FOLDERS[module]):
+                result.reasons = ["全部图片已在 .order.json 中禁用，跳过"]
+                result.fingerprint = None
             return result
-        result.fingerprint = _files_fingerprint(files, cache)
-        accepted, notes = [], []
+        accepted, notes, ordered, accepted_digests = [], [], [], []
         colors = set()
         for path in files:
-            width, height = _check_image(path, settings)
+            width, height, too_tall, digest = _image_check_info(path, settings, cache)
+            ordered.append((path.name, digest))
             if module in _RATIOS and abs(width / height - _RATIOS[module]) / _RATIOS[module] > settings.ratio_tolerance:
                 raise ValueError("{} 宽高比不合格（{}×{}，目标 {}，容差 {:.1%}）".format(path.name, width, height, {"images_11": "1:1", "images_34": "3:4", "long_image": "2:3"}[module], settings.ratio_tolerance))
-            if module == "detail" and legacy_images.detail_too_tall(path):
+            if module == "detail" and too_tall:
                 notes.append("{} 高/宽 > 2，跳过超长图并备注".format(path.name))
                 continue
             if module == "sku_images":
@@ -125,6 +145,8 @@ def _images(task, module, settings, cache=None):
                     raise ValueError("SKU 颜色文件名重复：{}".format(color))
                 colors.add(color.casefold())
             accepted.append(path)
+            accepted_digests.append(digest)
+        result.fingerprint = fingerprint_digests(ordered)
         # 先验证文件，让混入的普通非图片明确报告文件名，不能被张数错误盖住。
         if module in ("images_11", "images_34") and not 1 <= len(files) <= 5:
             raise ValueError("主图必须有 1 至 5 张，当前 {} 张".format(len(files)))
@@ -135,8 +157,9 @@ def _images(task, module, settings, cache=None):
             return result
         result.status = "ready"
         result.payload = {"names": [image_space_name(task.item_id, module, i, path,
-                                  max_stem_length=settings.max_image_name_length, cache=cache)
-                                  for i, path in enumerate(accepted, 1)]}
+                                  max_stem_length=settings.max_image_name_length, digest=accepted_digests[i - 1])
+                                  for i, path in enumerate(accepted, 1)],
+                          "file_sha256s": accepted_digests}
         if module == "sku_images":
             result.payload["colors"] = [path.stem for path in accepted]
         return result
@@ -194,9 +217,11 @@ def _size_chart(task, settings, cache=None):
             raise ValueError("只有尺码截图，没有审核结果，请先人工审核")
         if not images:
             raise ValueError("缺少审核时使用的尺码截图，请恢复截图并重新审核")
-        _check_image(images[0], settings)
+        _image_check_info(images[0], settings, cache)
         data = json.loads(review.read_text(encoding="utf-8"))
         _review_data(data)
+        if "processing" in data:
+            validate_processing(data["processing"], corrected_image(images[0]).size)
         if data.get("screenshot_sha256") != content_fingerprint(images[0], cache):
             raise ValueError("尺码截图在审核后已变化或指纹缺失，请重新审核")
         result.status, result.reasons, result.files = "ready", [], files
@@ -207,7 +232,7 @@ def _size_chart(task, settings, cache=None):
     return result
 
 
-def save_reviewed_chart(screenshot, headers, rows, reviewed_at=None):
+def save_reviewed_chart(screenshot, headers, rows, reviewed_at=None, *, processing=None):
     """仅在调用方收到人工审核通过后调用。原样写数据，绝不生成占位值。"""
     screenshot = Path(screenshot)
     if screenshot.name not in ("尺码表.png", "尺码表.jpg"):
@@ -216,10 +241,15 @@ def save_reviewed_chart(screenshot, headers, rows, reviewed_at=None):
             "reviewed_at": reviewed_at or datetime.now(timezone.utc).isoformat(),
             "screenshot_sha256": content_fingerprint(screenshot),
             "headers": headers, "rows": rows}
+    if processing is not None:
+        data["processing"] = validate_processing(processing, corrected_image(screenshot).size)
     _review_data(data)
     path = screenshot.parent / "尺码表.json"
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if content_fingerprint(screenshot) != data["screenshot_sha256"]:
+        temporary.unlink()
+        raise ValueError("保存期间尺码截图发生变化，请重新审核")
     temporary.replace(path)
     return path
 

@@ -132,6 +132,19 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
 const source = fs.readFileSync(process.argv[2],'utf8'); vm.runInContext(source,context);
 const evaluate = code => vm.runInContext(code,context);
 async function idle() { for (let i = 0; i < 40; i++) { await tick(); if (!evaluate('queue.length || pumping')) return; } throw new Error('queue did not settle'); }
+async function assertCompositionEnterIgnored(field, endpoint) {
+  const value = field.value;
+  for (const composition of [{isComposing:true,keyCode:13}, {isComposing:false,keyCode:229}]) {
+    const before = requests.length;
+    let prevented = false;
+    await field.fire('keydown',{key:'Enter',...composition,preventDefault(){prevented = true;}});
+    await idle();
+    assert.ok(!requests.slice(before).some(({url}) => url.split('?')[0] === endpoint),
+      `${endpoint} ignores Enter during composition (${JSON.stringify(composition)})`);
+    assert.equal(field.value,value);
+    assert.equal(prevented,false,'allow the input method to commit its composition');
+  }
+}
 function moduleBox(module) { const n = find(ids.workspace,e => e.dataset.module === module); assert.ok(n,'module ' + module); return n; }
 function card(name, module = 'detail') { const n = find(moduleBox(module),e => e.classList.contains('card') && e.dataset.filename === name); assert.ok(n, 'card ' + name); return n; }
 function phoneNames() { return byClass(moduleBox('detail'),'phone').children.filter(n => n.tagName === 'IMG').map(n => n.alt); }
@@ -151,7 +164,9 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   const setup = byClass(ids.workspace,'setup'); setup.open = true; await setup.fire('toggle');
   const searchQuery = find(setup,n => n.placeholder === '搜索本店 ID / 款号 / 标题'); assert.ok(searchQuery); searchQuery.value = '黑色';
   await btn(setup,'搜索本店索引').click(); assert.ok(requests.some(r => r.url === '/api/catalog_search?query=' + encodeURIComponent('黑色') + '&scope=scope-a'));
-  searchQuery.value = '另一款'; await searchQuery.fire('keydown',{key:'Enter'}); await tick();
+  searchQuery.value = '另一款';
+  await assertCompositionEnterIgnored(searchQuery, '/api/catalog_search');
+  await searchQuery.fire('keydown',{key:'Enter',isComposing:false,keyCode:13}); await tick();
   assert.ok(requests.some(r => r.url === '/api/catalog_search?query=' + encodeURIComponent('另一款') + '&scope=scope-a'));
   assert.ok(byClass(setup,'search-results').textContent.includes('未找到匹配商品'));
   setup.open = false; await setup.fire('toggle');
@@ -251,9 +266,25 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   await windows.fire('mouseup',{clientX:110,clientY:120}); assert.equal(ids['crop-confirm'].disabled,false);
   await ids['crop-confirm'].click(); await idle(); const extract = requests.filter(r => r.url === '/api/size-chart/extract').at(-1); assert.deepEqual(extract.body.crop_box,[50,100,550,600]); assert.equal(extract.body.module,'size_chart');
   assert.equal(ids['crop-image'].src,undefined); assert.equal(ids['crop-image'].onload,null);
-  await btn(moduleBox('size_chart'),'框选提取').click(); assert.ok(ids['crop-image'].src && !ids['crop-image'].src.includes('&w=')); await ids['crop-cancel'].click(); assert.equal(ids['crop-image'].src,undefined);
+  await btn(moduleBox('size_chart'),'框选提取').click(); assert.ok(ids['crop-image'].src && !ids['crop-image'].src.includes('&w='));
+  await ids['crop-dialog'].fire('click',{clientX:250,clientY:50});
+  assert.equal(ids['crop-dialog'].open,true,'clicking outside keeps the crop dialog open');
+  await ids['crop-cancel'].click();
+  assert.equal(ids['crop-dialog'].open,false);
+  assert.equal(ids['crop-image'].src,undefined);
   // Closing the preview releases its image URL too, including repeated opens.
   for (let i = 0; i < 2; i++) { await btn(card('a.jpg'),'放大').click(); assert.ok(ids['lightbox-image'].src && !ids['lightbox-image'].src.includes('&w=')); await ids['lightbox-close'].click(); assert.equal(ids['lightbox-image'].src,undefined); }
+  await btn(card('a.jpg'),'放大').click();
+  const lightbox = ids['lightbox-dialog'], lightboxImage = ids['lightbox-image'];
+  assert.equal(lightbox.open,true);
+  assert.ok(lightboxImage.src);
+  await lightbox.fire('click',{clientX:50,clientY:50});
+  assert.equal(lightbox.open,true,'clicking inside the preview keeps it open');
+  await lightbox.fire('click',{target:lightboxImage,clientX:250,clientY:50});
+  assert.equal(lightbox.open,true,'a click on preview content is not a backdrop click');
+  await lightbox.fire('click',{clientX:250,clientY:50});
+  assert.equal(lightbox.open,false);
+  assert.equal(lightboxImage.src,undefined);
   // Focus, keyboard exclusions, counted filters, and conflict unlock are wired.
   await btn(ids.workspace,'收起上方看板').click(); assert.equal(find(ids.workspace,n => n.id === 'panorama').hidden,true); await btn(ids.workspace,'展开上方看板').click();
   await windows.fire('keydown',{key:'ArrowDown',target:ids.search}); assert.equal(evaluate('current.folder_name'),'款A'); ids['lightbox-dialog'].showModal(); await windows.fire('keydown',{key:'ArrowDown'}); assert.equal(evaluate('current.folder_name'),'款A'); ids['lightbox-dialog'].close(); await windows.fire('keydown',{key:'ArrowDown'}); assert.equal(evaluate('current.folder_name'),'款B');
@@ -309,6 +340,16 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   await ids['batch-bind'].click(); await tick(); assert.ok(requests.some(r => r.url === '/api/batch_bind'));
   await ids['sync-live-skus'].click(); await tick(); await tick(); assert.ok(requests.some(r => r.url === '/api/sync_live_skus')); assert.match(ids.message.textContent,/后台只读同步完成/);
   await btn(moduleBox('sku_images'),'恢复索引/后台颜色').click(); await idle(); assert.equal(requests.filter(r => r.url === '/api/sku_targets').at(-1).body.reset_to_catalog,true);
+  const skuNameInput = find(byClass(moduleBox('sku_images'),'sku-add-bar'), n => n.tagName === 'INPUT');
+  skuNameInput.value = '香槟金';
+  await assertCompositionEnterIgnored(skuNameInput, '/api/sku_targets');
+  const beforeSkuEnter = requests.length;
+  await skuNameInput.fire('keydown',{key:'Enter',isComposing:false,keyCode:13});
+  await idle();
+  const skuEnterRequests = requests.slice(beforeSkuEnter).filter(r => r.url === '/api/sku_targets');
+  assert.equal(skuEnterRequests.length,1);
+  assert.ok(skuEnterRequests[0].body.colors.includes('香槟金'));
+  assert.equal(skuNameInput.value,'');
   await ids.items.children[1].click(); await btn(moduleBox('sku_images'),'从后台读 SKU').click(); await tick(); await tick();
   assert.equal(requests.filter(r => r.url === '/api/sync_live_skus').at(-1).body.folder_name,'款B');
   assert.ok(find(moduleBox('sku_images'),n => n.dataset.color === '香槟金').classList.contains('picking'));
@@ -382,7 +423,9 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.deepEqual(bindRequests().map(r=>r.body.item_id),['9000000000001','9000000000002']);
   id = idField(); id.value = '123'; await id.fire('input'); await id.fire('blur'); await idle();
   assert.equal(bindRequests().length,2,'an incomplete ID never reaches the server');
-  id.value = '9000000000003'; await id.fire('input'); await id.fire('keydown',{key:'Enter'}); await idle();
+  id.value = '9000000000003'; await id.fire('input');
+  await assertCompositionEnterIgnored(id, '/api/bind');
+  await id.fire('keydown',{key:'Enter',isComposing:false,keyCode:13}); await idle();
   assert.deepEqual(bindRequests().map(r=>r.body.item_id),['9000000000001','9000000000002','9000000000003']);
   // The sync button waits for saves and stops on a rejected save.
   const syncButton = ids['sync-tasks'];
@@ -401,6 +444,22 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.equal(syncRequests().length,1);
   assert.equal(backend.items[1].item_id,'9000000000006','drain saves added while syncing waits');
   assert.ok(requests.indexOf(syncRequests()[0]) > requests.indexOf(bindRequests().at(-1)));
+  assert.equal(syncButton.disabled,false);
+  bindGate = new Promise(resolve => { releaseBind = resolve; }); failBind = true;
+  await idField().fire('paste',{clipboardData:{getData:()=>'9000000000007'}});
+  await tick();
+  const failedSave = evaluate('queue[0].promise').catch(error => error);
+  let syncError;
+  const assertSyncRejected = assert.rejects(evaluate('syncTasks()'),error => {
+    assert.match(error.message,/^同步已取消，自动保存失败。/);
+    assert.equal(error.cause?.message,'宝贝 ID 已绑定其他目录');
+    syncError = error;
+    return true;
+  });
+  assert.equal(syncButton.disabled,true);
+  releaseBind(); await assertSyncRejected; await idle();
+  assert.equal(syncError.cause,await failedSave,'sync preserves the original save error');
+  assert.equal(syncRequests().length,1);
   assert.equal(syncButton.disabled,false);
   bindGate = new Promise(resolve => { releaseBind = resolve; }); failBind = true;
   await idField().fire('paste',{clipboardData:{getData:()=>'9000000000005'}});
@@ -432,6 +491,17 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   ids.search.value = '款B'; await ids.search.fire('input');
   await ids['next-pending'].click(); assert.equal(evaluate('current.folder_name'),'款B','if current is filtered out, pick first visible pending item');
   assert.equal(ids['next-pending-status'].hidden,true);
+  const openingTag = id => html.match(new RegExp(`<[^>]+\\sid="${id}"[^>]*>`))[0];
+  assert.match(openingTag('lightbox-dialog'),/\sclosedby="any"(?:\s|>)/);
+  assert.doesNotMatch(openingTag('crop-dialog'),/\sclosedby(?:\s|=|>)/);
+  assert.equal([...html.matchAll(/\sclosedby(?:\s|=|>)/gi)].length,1);
+  for (const id of ['crop-confirm','crop-cancel','lightbox-close']) {
+    assert.match(openingTag(id),/\stype="button"(?:\s|>)/);
+  }
+  for (const [id,dialog] of [['crop-cancel','crop-dialog'],['lightbox-close','lightbox-dialog']]) {
+    assert.match(openingTag(id),new RegExp(`\\scommandfor="${dialog}"(?:\\s|>)`));
+    assert.match(openingTag(id),/\scommand="close"(?:\s|>)/);
+  }
   // Unsafe text is always text; static contracts are checked independently of event fixture.
   for (const sink of ['innerHTML','outerHTML','insertAdjacentHTML','document.write','eval(']) assert.ok(!source.includes(sink),sink);
   assert.ok(!/renderReview|review_save|api\('recognize'/.test(source)); assert.ok(!/https:\/\/|\son\w+\s*=/i.test(html));

@@ -384,4 +384,5 @@ def test_http_sku_targets_copy_sku_place_auto_organize_and_batch_actions(server)
     assert status == 200 and json.loads(body)['organized_count'] == 0
     status, _, body = request(server, 'POST', '/api/batch_bind', {'scope': scope, 'op_id': 'op-b-bind-1'})
     assert status == 200 and json.loads(body)['bound_count'] == 1
-    assert (root / '1000000000099_270176 枫糖裤').is_dir()
+    assert draft.is_dir()
+    assert server.workspace.inspect_item(draft.name)['item_id'] == '1000000000099'

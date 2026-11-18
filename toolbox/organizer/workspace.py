@@ -31,6 +31,7 @@ from toolbox.materials.order_manifest import (ORDERED_MODULES, inspect_module_or
     OrganizerRollbackError, file_signature)
 from toolbox.materials.precheck import (MaterialPrechecker, MaterialSettings, _FOLDERS, _RATIOS,
     _choose, _review_data, legacy_images, legacy_video)
+from toolbox.materials.scan import ORGANIZER_STATE_FILE, read_organizer_state
 from toolbox.models import MODULE_ORDER, Precheck, Task, ScanResult
 from .catalog import search_catalog
 
@@ -43,7 +44,6 @@ KEYWORDS = ('尺码', '尺寸', '号型', '身高', '体重', '胸围', '腰围'
 CLEARABLE_MODULES = ('images_34', 'images_11', 'detail', 'sku_images', 'long_image', 'size_chart')
 STAGE_OWNER = 'taobao-toolbox-organizer'
 SKU_TARGETS_FILE = '.sku_targets.json'
-ORGANIZER_STATE_FILE = '.organizer_state.json'
 RECYCLE_DIR_NAME = '备选'
 NAMED_LONG_RE = re.compile(r'^(?:2160(?:[-_\s].*)?|.*(?:长图|竖图).*)$', re.IGNORECASE)
 RAW_SUBFOLDER_RE = re.compile(r'(?:高清|原片|原图|拍摄|摄影|备份|素材原图|备选)', re.IGNORECASE)
@@ -98,7 +98,7 @@ def _header_orientation(image, path):
     return image.getexif().get(274)
 
 
-def _blob(path, content):
+def _blob(path, content, *, exclusive=False):
     """同目录原子发布；调用方持有工作区锁并已完成路径检查。"""
     fd, name = tempfile.mkstemp(prefix='.organizer-', dir=str(path.parent))
     try:
@@ -107,7 +107,12 @@ def _blob(path, content):
             stream.flush()
             os.fsync(stream.fileno())
         checked_path(path.parent, path)
-        os.replace(name, str(path))
+        if not exclusive:
+            os.replace(name, str(path))
+        elif os.name == 'nt':
+            os.rename(name, str(path))  # Windows 拒绝重命名到已存在的目标。
+        else:
+            os.link(name, str(path))  # POSIX 的 rename 会覆盖，使用同目录硬链接发布。
     finally:
         if os.path.exists(name):
             os.unlink(name)
@@ -160,9 +165,11 @@ class _Transaction:
             self._restored_signatures[(str(source), signature)] = file_signature(source)
         self.undo.append((str(target), restore))
 
-    def write(self, path, content):
+    def write(self, path, content, *, exclusive=False):
         self.ws._path(path)
         before = file_signature(path)
+        if exclusive and before is not None:
+            raise ValueError('目标已存在，未覆盖：' + path.name)
         original = path.read_bytes() if before is not None else None
         after = None
         def restore():
@@ -178,7 +185,15 @@ class _Transaction:
                 _blob(path, original)
             self._restored_signatures[(str(path), before)] = file_signature(path)
         self.undo.append((str(path), restore))
-        _blob(path, content)
+        if exclusive:
+            try:
+                _blob(path, content, exclusive=True)
+            except FileExistsError as exc:
+                # 目标是并发创建的，本次没有成功发布，也不应在回滚中处理它。
+                self.undo.pop()
+                raise ValueError('目标已存在，未覆盖：' + path.name) from exc
+        else:
+            _blob(path, content)
         after = file_signature(path)
         if path.suffix.lower() in IMAGE_EXTENSIONS:
             hash_cache = getattr(self.ws.prechecker, 'hash_cache', None)
@@ -187,6 +202,9 @@ class _Transaction:
 
     def write_json(self, path, data):
         self.write(path, (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
+
+    def write_new_image(self, source, target, content=None):
+        self.write(target, self.ws._path(source).read_bytes() if content is None else content, exclusive=True)
 
     def backup(self, path):
         target = self.ws._backup_target(self.item, path)
@@ -339,45 +357,56 @@ class MaterialWorkspace:
         return target
 
     def _read_organizer_state(self, item):
-        path = self._path(item / ORGANIZER_STATE_FILE)
-        if not path.exists():
-            return {'item_id': '', 'note': '', 'cleared_modules': set()}
-        data = json.loads(path.read_text(encoding='utf-8'))
-        if (not isinstance(data, dict) or type(data.get('schema_version')) is not int
-                or data['schema_version'] != 1):
-            raise ValueError('整理状态清单格式不合格')
-        item_id = data.get('item_id', '')
-        if not isinstance(item_id, str):
-            raise ValueError('整理状态宝贝 ID 格式不合格')
-        if item_id:
-            validate_item_id(item_id, self.settings.min_item_id_digits)
-        note = data.get('note', '')
-        if not isinstance(note, str):
-            raise ValueError('整理状态备注格式不合格')
+        data = read_organizer_state(item, min_item_id_digits=self.settings.min_item_id_digits)
         raw_cleared = data.get('cleared_modules', [])
         if not isinstance(raw_cleared, list) or any(m not in CLEARABLE_MODULES for m in raw_cleared):
             raise ValueError('整理状态已清空模块格式不合格')
-        return {'item_id': item_id, 'note': note, 'cleared_modules': set(raw_cleared)}
+        png_copies = data.get('png_copies', {})
+        if not isinstance(png_copies, dict):
+            raise ValueError('整理状态 PNG 副本格式不合格')
+        return {'item_id': data.get('item_id', ''), 'note': data.get('note', ''),
+                'cleared_modules': set(raw_cleared), 'png_copies': png_copies}
 
-    def _update_organizer_state(self, tx, item, *, item_id=None, note=None, add_cleared=(), remove_cleared=()):
+    def _update_organizer_state(self, tx, item, *, item_id=None, note=None, add_cleared=(), remove_cleared=(), png_copies=None):
         path = self._path(item / ORGANIZER_STATE_FILE)
         existing = self._read_organizer_state(item)
         new_item_id = existing['item_id'] if item_id is None else item_id
         new_note = existing['note'] if note is None else note
         new_cleared = (existing['cleared_modules'] | set(add_cleared)) - set(remove_cleared)
-        if path.exists() or new_item_id or new_cleared:
-            tx.write_json(path, {
+        copies = existing['png_copies'] if png_copies is None else png_copies
+        if path.exists() or new_item_id or new_cleared or copies:
+            state = {
                 'schema_version': 1,
                 'item_id': new_item_id,
                 'note': new_note,
                 'cleared_modules': sorted(new_cleared),
-            })
+            }
+            if copies:
+                state['png_copies'] = copies
+            tx.write_json(path, state)
+
+    def _current_png_copies(self, item, state):
+        copies = {}
+        for original_rel, record in state['png_copies'].items():
+            if not isinstance(record, list) or len(record) != 3:
+                continue
+            target_rel, original_sig, target_sig = record
+            try:
+                original = self._source(item, original_rel)
+                target = self._source(item, target_rel)
+                if (original.parent == target.parent and original.suffix.lower() == '.png'
+                        and target.suffix.lower() == '.jpg'
+                        and list(file_signature(original) or ()) == original_sig
+                        and list(file_signature(target) or ()) == target_sig):
+                    copies[original_rel] = record
+            except (OSError, ValueError):
+                continue  # 外部删除或修改文件后，原 PNG 可再次归位或转换。
+        return copies
 
     def _binding(self, item):
-        if item == self.root:
-            state = self._read_organizer_state(item)
-            if state['item_id']:
-                return state['item_id'], state['note']
+        state = self._read_organizer_state(item)
+        if state['item_id']:
+            return state['item_id'], state['note']
         return self._folder_name_binding(item.name)
 
     def _module_folder(self, item, module, create=False):
@@ -473,7 +502,7 @@ class MaterialWorkspace:
         dir_key = tuple(natural_key(Path(part)) for part in rel_dir.split('/') if part) if rel_dir else ()
         return (MaterialWorkspace._source_priority(rel_dir), dir_key, natural_key(Path(info['name'])))
 
-    def _scan_candidate_pool(self, item):
+    def _scan_candidate_pool(self, item, converted_pngs):
         pool = {'images_34': [], 'images_11': [], 'long_image': [], 'detail_groups': [], 'other': []}
         managed_dirs = {item / n for names in _FOLDERS.values() for n in names
                         if (item / n).exists() or (item / n).is_symlink()}
@@ -496,6 +525,8 @@ class MaterialWorkspace:
                     continue
                 if entry.is_file():
                     self._path(entry)
+                    if entry.relative_to(item).as_posix() in converted_pngs:
+                        continue
                     if directory == item and entry.name in managed_root:
                         continue
                     if entry.suffix.lower() in IMAGE_EXTENSIONS:
@@ -737,9 +768,12 @@ class MaterialWorkspace:
         loose = [self._info(item, p) for p in sorted(item.iterdir(), key=natural_key)
                  if p.is_file() and not system_file(p) and p.suffix.lower() in IMAGE_EXTENSIONS
                  and p.name not in LONG_NAMES + CHART_NAMES]
-        pngs = [p for p in self._images(item) if p.suffix.lower() == '.png' and p.name != '尺码表.png']
-        candidate_pool = self._scan_candidate_pool(item)
-        cleared_modules = sorted(self._read_organizer_state(item)['cleared_modules'])
+        state = self._read_organizer_state(item)
+        converted_pngs = self._current_png_copies(item, state)
+        pngs = [p for p in self._images(item) if p.suffix.lower() == '.png' and p.name != '尺码表.png'
+                and p.relative_to(item).as_posix() not in converted_pngs]
+        candidate_pool = self._scan_candidate_pool(item, converted_pngs)
+        cleared_modules = sorted(state['cleared_modules'])
         return {'folder_name': item.name, 'bound': bool(item_id), 'item_id': item_id, 'note': note,
                 'catalog_match': None, 'candidates': [],
                 'modules': modules, 'loose_files': loose, 'loose_count': len(loose), 'png_count': len(pngs),
@@ -863,20 +897,15 @@ class MaterialWorkspace:
         if not isinstance(note, str):
             raise ValueError('备注必须是文字')
         note = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', '_', note).replace('..', '_').strip(' .')
-        if self.single_item_mode:
+        if not self.single_item_mode:
+            for folder in self.root.iterdir():
+                if (folder != item and not system_file(folder) and not folder.is_symlink()
+                        and folder.is_dir() and self._binding(folder)[0] == item_id):
+                    raise ValueError('宝贝ID 已绑定其他目录，不能重复绑定')
+        if (item_id, note) != (old_id, old_note):
             with self._transaction(item) as tx:
                 self._update_organizer_state(tx, item, item_id=item_id, note=note)
-            return self.inspect_item(item.name)
-        target = self._path(self.root / (item_id + ('_' + note if note else '')), directory=True)
-        for folder in self.root.iterdir():
-            if folder != item and folder.is_dir() and self._binding(folder)[0] == item_id:
-                raise ValueError('宝贝ID 已绑定其他目录，不能重复绑定')
-        if target != item:
-            if target.exists():
-                raise ValueError('绑定目标目录已存在')
-            item.rename(target)
-            self.mutation_serial += 1
-        return self.inspect_item(target.name)
+        return self.inspect_item(item.name)
 
     def _images(self, item):
         result = []
@@ -937,33 +966,63 @@ class MaterialWorkspace:
         sources = [self._source(item, n) for n in files] if files is not None else [p for p in self._images(item) if p.suffix.lower() == '.png' and p.name != '尺码表.png']
         if len(set(sources)) != len(sources) or any(p.suffix.lower() != '.png' for p in sources):
             raise ValueError('请选择不重复的 PNG 文件')
+        managed_dirs = {item / name for names in _FOLDERS.values() for name in names}
+        copies = self._current_png_copies(item, self._read_organizer_state(item))
         plans, used, rewrites = [], {}, {}
+        new_copies = []
         for source in sources:
-            if source.parent != item and (source.parent / '.order.json').exists():
+            if source.relative_to(item).as_posix() in copies:
+                continue
+            managed = (source.parent in managed_dirs or
+                       source.parent == item and source.name in LONG_NAMES + CHART_NAMES)
+            if managed and source.parent != item and (source.parent / '.order.json').exists():
                 state = inspect_module_order(source.parent)
                 if state['warnings'] and not state['untracked_files']:
                     raise ValueError('请先修复排序文件：' + '；'.join(state['warnings']))
+            original_sig = file_signature(source)
+            content = self._jpeg(source)
+            if not managed:
+                derived_name = re.compile(re.escape(source.stem) + r'(?:_\d+)?\.jpg', re.IGNORECASE)
+                existing = next((p for p in sorted(source.parent.iterdir()) if derived_name.fullmatch(p.name)
+                                 and p.is_file() and self._path(p).read_bytes() == content), None)
+                if existing is not None:
+                    new_copies.append((source, existing, original_sig))
+                    continue
             names = used.setdefault(source.parent, {p.name.casefold() for p in source.parent.iterdir()})
             target = self._unique(source.with_suffix('.jpg'), names)
-            plans.append((source, target, self._jpeg(source)))
-            rewrites.setdefault(source.parent, {})[source.name] = target.name
+            plans.append((source, target, content, managed))
+            if managed and source.parent != item:
+                rewrites.setdefault(source.parent, {})[source.name] = target.name
+            if not managed:
+                new_copies.append((source, target, original_sig))
         with self._transaction(item) as tx:
-            for source, target, content in plans:
-                tx.backup(source)
-                tx.write(target, content)
+            for source, target, content, managed in plans:
+                if managed:
+                    tx.backup(source)
+                tx.write_new_image(source, target, content)
             for folder, mapping in rewrites.items():
                 self._rewrite_order(tx, folder, mapping)
+            if new_copies:
+                for source, target, original_sig in new_copies:
+                    target_sig = file_signature(target)
+                    if file_signature(source) != original_sig or target_sig is None:
+                        raise ValueError('转换时原图或副本已有变动，请刷新后重试')
+                    copies[source.relative_to(item).as_posix()] = [target.relative_to(item).as_posix(),
+                                                                   list(original_sig), list(target_sig)]
+                self._update_organizer_state(tx, item, png_copies=copies)
         return self.inspect_item(item.name)
 
     @_revision_guard
     def route_loose_files(self, folder_name, assignments=None, *, expected_revision=None):
         item = self._item(folder_name)
         automatic = assignments is None
+        loose_files = self.inspect_item(folder_name)['loose_files']
         if automatic:
+            copies = self._current_png_copies(item, self._read_organizer_state(item))
             assignments = [{'file': v['name'], 'target_module': v['recommended_module']}
-                           for v in self.inspect_item(folder_name)['loose_files'] if 'recommended_module' in v]
+                           for v in loose_files if 'recommended_module' in v and v['relpath'] not in copies]
         plans, seen, appends = [], set(), {}
-        loose = {v['name'] for v in self.inspect_item(folder_name)['loose_files']}
+        loose = {v['name'] for v in loose_files}
         for assignment in assignments:
             if assignment.get('skip'):
                 continue
@@ -980,10 +1039,12 @@ class MaterialWorkspace:
             content = None
             extension = '.jpg' if kind == 'WEBP' or module == 'sku_images' else source.suffix.lower()
             if module == 'long_image':
-                if (any((item / n).exists() for n in LONG_NAMES)
-                        or any(t.parent == item and t.name in LONG_NAMES for _, t, _ in plans)):
-                    raise ValueError('已有长图，请人工确认，未覆盖')
                 target = item / ('长图' + extension)
+                existing_long = [item / n for n in LONG_NAMES if (item / n).exists()]
+                if automatic and existing_long == [target] and self._path(target).read_bytes() == source.read_bytes():
+                    continue
+                if existing_long or any(t.parent == item and t.name in LONG_NAMES for _, t, _ in plans):
+                    raise ValueError('已有长图，请人工确认，未覆盖')
             elif module in ORDERED_MODULES:
                 folder = self._module_folder(item, module)
                 target_name = assignment.get('target_name') or source.with_suffix(extension).name
@@ -991,7 +1052,6 @@ class MaterialWorkspace:
                 if Path(target_name).suffix.lower() != extension:
                     raise ValueError('归档不能通过修改扩展名转换图片格式，请先转换 PNG')
                 target = folder / target_name
-                appends.setdefault(folder, []).append(target_name)
             elif module == 'sku_images':
                 color = self._color_name(assignment.get('color_name') or source.stem)
                 folder = self._module_folder(item, module)
@@ -1003,10 +1063,15 @@ class MaterialWorkspace:
             if kind == 'WEBP' or module == 'sku_images':
                 content = source.read_bytes() if kind == 'JPEG' and orientation in (None, 1) else self._jpeg(source)
             self._path(target)
-            if (target.parent.exists() and any(p.name.casefold() == target.name.casefold() for p in target.parent.iterdir())
-                    or any(str(t).casefold() == str(target).casefold() for _, t, _ in plans)):
+            existing = next((p for p in target.parent.iterdir() if p.name.casefold() == target.name.casefold()), None) if target.parent.exists() else None
+            if (automatic and existing is not None and existing.is_file() and
+                    self._path(existing).read_bytes() == (source.read_bytes() if content is None else content)):
+                continue
+            if existing is not None or any(str(t).casefold() == str(target).casefold() for _, t, _ in plans):
                 raise ValueError('归档目标已存在或重复，未覆盖')
             plans.append((source, target, content))
+            if module in ORDERED_MODULES:
+                appends.setdefault(target.parent, []).append(target.name)
         routed_modules = set(appends)
         for assignment in assignments:
             if not assignment.get('skip'):
@@ -1014,11 +1079,7 @@ class MaterialWorkspace:
         with self._transaction(item) as tx:
             for source, target, content in plans:
                 self._path(target.parent, directory=True).mkdir(exist_ok=True)
-                if content is None:
-                    tx.move(source, target)
-                else:
-                    tx.backup(source)
-                    tx.write(target, content)
+                tx.write_new_image(source, target, content)
             for folder, names in appends.items():
                 self._rewrite_order(tx, folder, append=names)
             if routed_modules and (self._read_organizer_state(item)['cleared_modules'] & routed_modules):
@@ -1046,7 +1107,12 @@ class MaterialWorkspace:
         item = self._item(folder_name)
         if module not in ORDERED_MODULES:
             raise ValueError('该模块不支持排序')
-        renumber_ordered_files(self._module_folder(item, module))
+        def backup(paths):
+            with self._transaction(item, material=False) as tx:
+                for path in paths:
+                    tx.write_new_image(path, self._backup_target(item, path))
+
+        renumber_ordered_files(self._module_folder(item, module), backup=backup)
         self.mutation_serial += 1
         return self.inspect_item(item.name)
 
@@ -1195,7 +1261,7 @@ class MaterialWorkspace:
             # 先读取全部源、再备份全部受影响文件，支持 A/B 互换且不自覆盖。
             affected = {target for _, target, _ in plans if target.exists()}
             if not copy_sources:
-                affected.update(sources)
+                affected.update(source for source in sources if source.parent == folder)
             affected.update(p for p in folder.iterdir() if not system_file(p)
                             and p.suffix.lower() in IMAGE_EXTENSIONS and p.stem.casefold() in seen)
             for path in sorted(affected):
@@ -1306,11 +1372,7 @@ class MaterialWorkspace:
                     tx.move(old_path, recycle_target)
             for source, target, content in plans:
                 self._path(target.parent, directory=True).mkdir(exist_ok=True)
-                if content is None:
-                    tx.move(source, target)
-                else:
-                    tx.backup(source)
-                    tx.write(target, content)
+                tx.write_new_image(source, target, content)
             for folder, fstate in folder_orders.items():
                 natural = [p.name for p in sorted((p for p in folder.iterdir() if not system_file(p)), key=natural_key)]
                 if fstate['has_manifest'] or fstate['disabled'] or fstate['ordered'] != natural:

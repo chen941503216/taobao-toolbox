@@ -128,7 +128,7 @@ def write_order_manifest(folder, ordered_files, disabled_files=()):
     return path
 
 
-def renumber_ordered_files(folder):
+def renumber_ordered_files(folder, *, backup=None):
     folder = Path(folder).absolute()
     state = read_module_order(folder)
     ordered, disabled = state["ordered_files"], state["disabled_files"]
@@ -145,6 +145,13 @@ def renumber_ordered_files(folder):
         targets.append(candidate)
     moves = []
     manifest = folder / ".order.json"
+    if targets == ordered:
+        return targets
+    if backup is not None:
+        paths = [folder / name for name in ordered]
+        if state["has_manifest"]:
+            paths.append(manifest)
+        backup(paths)
     original = manifest.read_bytes() if state["has_manifest"] else None
     manifest_before_sig, manifest_after_sig = file_signature(manifest), None
     temporaries = [folder / (".__renumber_{}_{}{}".format(uuid.uuid4().hex, i, Path(n).suffix))

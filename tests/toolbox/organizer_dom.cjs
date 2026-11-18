@@ -51,6 +51,7 @@ for (const value of ['all','draft','invalid','ready']) { const option = new Elem
 ids.filter.value = 'all'; ids['crop-confirm'].disabled = true;
 const backend = {space_name:attack,root:'/tmp/materials',scope:'scope-a',csrf_token:'csrf',write_locked:false,catalog_count:12,rollback_conflicts:[],active_uploads:[],items:[item('款A','rev-1'),item('款B','rev-b1')]};
 const requests = [], confirms = [], sessions = new Map(); let orderGate = null, failOrder = false, failBatch = null, failUploadStatus = 400, rev = 1;
+let bindGate = null, failBind = false;
 function currentBackend(body) { const row = backend.items.find(r => r.folder_name === body.folder_name); assert.ok(row, 'frozen folder exists'); return row; }
 function response(result, status = 200) { return {ok:status === 200,status,json:async () => clone(result)}; }
 const windows = new Element('window');
@@ -66,6 +67,7 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
     assert.equal(body.scope,'scope-a'); assert.equal(options.headers['X-Organizer-Token'],'csrf');
     if (url === '/api/batch_auto_organize') return response({organized_count:1,total_count:2,organized_folders:['款B']});
     if (url === '/api/batch_bind') return response({bound_count:1,skipped_count:0,bound:[{from:'草稿',to:'1234_草稿',item_id:'1234'}]});
+    if (url === '/api/sync_tasks') return response({imported:backend.items.filter(r=>r.bound).length,errors:[]});
     if (url === '/api/sync_live_skus') {
       if (body.folder_name) {
         const liveRow = currentBackend(body);
@@ -82,6 +84,8 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
     assert.equal(typeof body.expected_revision,'string'); assert.ok(body.op_id);
     if (url === '/api/order' && orderGate) { const gate = orderGate; orderGate = null; await gate; }
     if (url === '/api/order' && failOrder) { failOrder = false; row.revision = 'external-revision'; return response({error:'素材版本已改变'},409); }
+    if (url === '/api/bind' && bindGate) { const gate = bindGate; bindGate = null; await gate; }
+    if (url === '/api/bind' && failBind) { failBind = false; return response({error:'宝贝 ID 已绑定其他目录'},400); }
     assert.equal(body.expected_revision,row.revision, 'predecessor revision inherited');
     if (url === '/api/order') {
       const m = row.modules[body.module]; assert.equal(new Set([...body.ordered_files,...body.disabled_files]).size,m.files.length); m.ordered_files = [...body.ordered_files]; m.disabled_files = [...body.disabled_files]; m.untracked_files = []; m.accepted_files = m.ordered_files.filter(name => !m.files.find(f => f.name === name).too_tall); m.status = 'ready'; m.warnings = []; m.reasons = [];
@@ -118,7 +122,8 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
         } else { m.files.push(info(name, a.target_module)); m.ordered_files.push(name); m.accepted_files.push(name); m.status = 'ready'; }
         if (row.candidate_pool && Array.isArray(row.candidate_pool[a.target_module])) row.candidate_pool[a.target_module] = row.candidate_pool[a.target_module].filter(c => c.relpath !== a.relpath);
       });
-    } else if (url === '/api/auto_organize') { /* mock keeps row */ }
+    } else if (url === '/api/bind') { row.item_id = body.item_id; row.note = body.note; row.bound = true; }
+    else if (url === '/api/auto_organize') { /* mock keeps row */ }
     else if (url === '/api/size-chart/extract') { row.modules.size_chart.files = [info('尺码表.png')]; row.modules.size_chart.review_status = '已提取，待回桌面端「审核尺码」识别确认'; }
     else if (url === '/api/renumber') { /* fixture keeps names */ }
     else throw new Error('Unexpected write ' + url);
@@ -146,6 +151,9 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   const setup = byClass(ids.workspace,'setup'); setup.open = true; await setup.fire('toggle');
   const searchQuery = find(setup,n => n.placeholder === '搜索本店 ID / 款号 / 标题'); assert.ok(searchQuery); searchQuery.value = '黑色';
   await btn(setup,'搜索本店索引').click(); assert.ok(requests.some(r => r.url === '/api/catalog_search?query=' + encodeURIComponent('黑色') + '&scope=scope-a'));
+  searchQuery.value = '另一款'; await searchQuery.fire('keydown',{key:'Enter'}); await tick();
+  assert.ok(requests.some(r => r.url === '/api/catalog_search?query=' + encodeURIComponent('另一款') + '&scope=scope-a'));
+  assert.ok(byClass(setup,'search-results').textContent.includes('未找到匹配商品'));
   setup.open = false; await setup.fire('toggle');
   assert.equal(byClass(ids.workspace,'summary').children.length,7);
   assert.equal(byClass(moduleBox('images_11'),'slots').children.length,5);
@@ -332,11 +340,14 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   const cand6 = find(moduleBox('images_11'), n => n.dataset.relpath === '原片/cand6.jpg');
   assert.ok(cand6);
   let poolPayload = '';
-  const poolDt = {types:['application/x-organizer-cards'],setData(t,v){poolPayload=v;},getData(){return poolPayload;}};
+  const poolDt = {...transfer([file('thumbnail.jpg')]),types:['application/x-organizer-cards','Files'],setData(t,v){poolPayload=v;},getData(){return poolPayload;}};
+  const firstPoolRequest = requests.length;
   await cand6.fire('dragstart',{dataTransfer:poolDt});
   await card('m2.jpg','images_11').fire('dragover',{dataTransfer:poolDt,clientX:0});
   assert.ok(card('m2.jpg','images_11').classList.contains('drop-replace'));
   await drop(card('m2.jpg','images_11'),poolDt);
+  assert.ok(!requests.slice(firstPoolRequest).some(r => r.url === '/api/upload'),'an internal card must never import thumbnail bytes');
+  assert.equal(cand6.querySelector('img').draggable,false,'image preview cannot start a native file drag');
   assert.equal(moduleBox('detail'),detailSwapKeep,'replacing 5/5 main card keeps detail DOM intact');
   assert.equal(moduleBox('sku_images'),skuSwapKeep,'replacing 5/5 main card keeps sku DOM intact');
   assert.deepEqual(requests.filter(r => r.url === '/api/place').at(-1).body.assignments,[{relpath:'原片/cand6.jpg',target_module:'images_11',replace_file:'m2.jpg'}]);
@@ -350,6 +361,77 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.equal(moduleBox('detail'),detailSwapKeep,'replacing long image keeps detail DOM intact');
   assert.equal(requests.filter(r => r.url === '/api/place').at(-1).body.fast,true);
   assert.deepEqual(requests.filter(r => r.url === '/api/place').at(-1).body.assignments,[{relpath:'高清/long_alt.jpg',target_module:'long_image',replace:true}]);
+  // The ID field saves complete pasted values, or manual input when committed.
+  const bindRequests = () => requests.filter(r => r.url === '/api/bind');
+  const idField = () => find(byClass(ids.workspace,'setup'),n => n.placeholder === '宝贝 ID');
+  const noteField = () => find(byClass(ids.workspace,'setup'),n => n.placeholder === '目录备注');
+  let id = idField();
+  id.value = '123456789'; await id.fire('input'); await idle();
+  assert.equal(bindRequests().length,0,'typing a valid-length prefix must not bind it');
+  id.value = '9000000000001'; await id.fire('input');
+  await id.fire('blur',{relatedTarget:noteField()}); await idle();
+  assert.equal(bindRequests().length,0,'tabbing to the accompanying note does not bind before it is entered');
+  const note = noteField(); note.value = '自动保存备注'; await note.fire('input');
+  await note.fire('blur'); await idle();
+  assert.equal(bindRequests().at(-1).body.item_id,'9000000000001');
+  assert.equal(bindRequests().at(-1).body.note,'自动保存备注');
+  assert.equal(bindRequests().at(-1).body.folder_name,'款B');
+  id = idField();
+  await id.fire('paste',{clipboardData:{getData:()=>' 9000000000002\n'}});
+  await id.fire('blur'); await idle();
+  assert.deepEqual(bindRequests().map(r=>r.body.item_id),['9000000000001','9000000000002']);
+  id = idField(); id.value = '123'; await id.fire('input'); await id.fire('blur'); await idle();
+  assert.equal(bindRequests().length,2,'an incomplete ID never reaches the server');
+  id.value = '9000000000003'; await id.fire('input'); await id.fire('keydown',{key:'Enter'}); await idle();
+  assert.deepEqual(bindRequests().map(r=>r.body.item_id),['9000000000001','9000000000002','9000000000003']);
+  // The sync button waits for saves and stops on a rejected save.
+  const syncButton = ids['sync-tasks'];
+  const syncRequests = () => requests.filter(r => r.url === '/api/sync_tasks');
+  let releaseBind;
+  bindGate = new Promise(resolve => { releaseBind = resolve; });
+  await idField().fire('paste',{clipboardData:{getData:()=>'9000000000004'}});
+  await tick();
+  const syncDone = syncButton.click();
+  await tick();
+  assert.equal(syncRequests().length,0);
+  assert.equal(syncButton.disabled,true,'wait visibly with the button disabled');
+  await syncButton.click();
+  await idField().fire('paste',{clipboardData:{getData:()=>'9000000000006'}});
+  releaseBind(); await syncDone; await idle();
+  assert.equal(syncRequests().length,1);
+  assert.equal(backend.items[1].item_id,'9000000000006','drain saves added while syncing waits');
+  assert.ok(requests.indexOf(syncRequests()[0]) > requests.indexOf(bindRequests().at(-1)));
+  assert.equal(syncButton.disabled,false);
+  bindGate = new Promise(resolve => { releaseBind = resolve; }); failBind = true;
+  await idField().fire('paste',{clipboardData:{getData:()=>'9000000000005'}});
+  await tick();
+  const rejectedSync = syncButton.click();
+  releaseBind(); await rejectedSync; await idle();
+  assert.equal(syncRequests().length,1,'rejected saves must cancel the pending sync');
+  assert.match(ids.message.textContent,/同步.*保存失败/);
+  await syncButton.click();
+  assert.equal(syncRequests().length,1,'a remaining binding draft must not sync the old ID');
+  await idField().fire('paste',{clipboardData:{getData:()=>'9000000000006'}});
+  await syncButton.click();
+  assert.equal(syncRequests().length,2,'corrected draft allows sync again');
+  assert.match(ids.message.textContent,/已同步/);
+  // The only unfinished item in the filter is never selected as its own successor.
+  backend.items[0].bound = false; backend.items[1].bound = false;
+  await ids.refresh.click();
+  ids.filter.value = 'draft'; await ids.filter.fire('change');
+  await ids.items.children[0].click();
+  await ids['next-pending'].click(); assert.equal(evaluate('current.folder_name'),'款B');
+  await ids['next-pending'].click(); assert.equal(evaluate('current.folder_name'),'款A');
+  ids.search.value = '款A'; await ids.search.fire('input');
+  evaluate("message('其他款的错误提示',true)");
+  const beforeNext = byClass(ids.workspace,'setup');
+  await ids['next-pending'].click();
+  assert.equal(byClass(ids.workspace,'setup'),beforeNext,'do not render the same current item again');
+  assert.match(ids['next-pending-status'].textContent,/没有下一待处理款/);
+  assert.equal(ids.message.textContent,'其他款的错误提示');
+  ids.search.value = '款B'; await ids.search.fire('input');
+  await ids['next-pending'].click(); assert.equal(evaluate('current.folder_name'),'款B','if current is filtered out, pick first visible pending item');
+  assert.equal(ids['next-pending-status'].hidden,true);
   // Unsafe text is always text; static contracts are checked independently of event fixture.
   for (const sink of ['innerHTML','outerHTML','insertAdjacentHTML','document.write','eval(']) assert.ok(!source.includes(sink),sink);
   assert.ok(!/renderReview|review_save|api\('recognize'/.test(source)); assert.ok(!/https:\/\/|\son\w+\s*=/i.test(html));

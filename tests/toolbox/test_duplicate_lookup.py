@@ -6,6 +6,7 @@ import subprocess
 import pytest
 from playwright._impl._driver import compute_driver_executable
 
+from toolbox.drivers import preupload_adapter
 from toolbox.drivers.image_adapter import validate_image_names
 from toolbox.drivers.preupload_adapter import DUPLICATE_IMAGES_JS
 from toolbox.engine.driver import DriverError
@@ -53,8 +54,8 @@ def test_original_search_runs_once_for_module_without_upload_or_ledger(tmp_path,
         {'name': names[1], 'src': OTHER_URL},
         None,
     ]
-    for function in ('load_ledger', 'append_ledger', 'upload_product', 'find_in_library'):
-        monkeypatch.setattr(up.legacy, function, lambda *a, **kw: pytest.fail('must not upload/read/write ledger'))
+    for function in ('load_ledger', 'append_ledger'):
+        monkeypatch.setattr(preupload_adapter, function, lambda *a, **kw: pytest.fail('must not upload/read/write ledger'))
     result = asyncio.run(up.lookup_duplicates(page, ITEM, module, mat))
     assert result == {names[0]: [REAL_KEY, OTHER_KEY], names[1]: [OTHER_KEY]}
     assert len(page.visits) == 1

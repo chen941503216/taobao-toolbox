@@ -155,7 +155,7 @@ def test_every_module_accepts_real_local_materials(tmp_path):
     assert all(result.fingerprint for result in results.values())
 
 
-def test_images_call_existing_helpers_and_detect_webp_disguised_as_jpg(tmp_path, monkeypatch):
+def test_images_sniff_captured_bytes_without_reopening_and_reject_disguised_webp(tmp_path, monkeypatch):
     used = []
     for name in ("sniff_image", "disguised_image", "image_size", "detail_too_tall"):
         function = getattr(checks.legacy_images, name)
@@ -165,7 +165,7 @@ def test_images_call_existing_helpers_and_detect_webp_disguised_as_jpg(tmp_path,
         monkeypatch.setattr(checks.legacy_images, name, wrapped)
     picture(tmp_path / "详情图/1.jpg")
     assert precheck_task(Task("123456789", tmp_path))["detail"].status == "ready"
-    assert set(used) == {"sniff_image", "disguised_image", "image_size", "detail_too_tall"}
+    assert used == ["sniff_image"]
     picture(tmp_path / "主图1x1/1.jpg", kind="WEBP")
     result = precheck_task(Task("123456789", tmp_path))["images_11"]
     assert result.status == "invalid" and "webp" in result.reasons[0]

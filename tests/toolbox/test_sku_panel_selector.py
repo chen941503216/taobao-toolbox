@@ -54,3 +54,91 @@ async def test_panel_search_waits_for_exact_image_box_and_never_falls_back(monke
     adapter=sku.SkuImageAdapter(page,ITEM);adapter._check=AsyncMock()
     with pytest.raises(RuntimeError,match='exact search reached'):
         await adapter._pick_image(frame,{'name':'sample.jpg','key':'O1CN01x_!!123.jpg'})
+
+
+@pytest.mark.asyncio
+async def test_open_main_panel_waits_for_closing_dropdown_and_re_expands(monkeypatch):
+    def make_adapter(*, keep_closing=False):
+        state = {'now': 0.0, 'events': [], 'closing_ticks': 2, 'expanded': False,
+                 'panel_present': True, 'panel_class': 'next-overlay-inner expandOutUp fadeOutUpSmall sell-color-option-image-dropdown'}
+        monkeypatch.setattr(sku.time, 'monotonic', lambda: state['now'])
+
+        async def move(x, y):
+            state['events'].append(('move', x, y))
+
+        async def wait(ms):
+            state['now'] += ms / 1000.0
+            if not keep_closing and state['panel_present'] and 'expandOutUp' in state['panel_class']:
+                state['closing_ticks'] -= 1
+                if state['closing_ticks'] <= 0:
+                    state['panel_present'] = False
+
+        async def scroll():
+            state['events'].append('scroll')
+
+        async def hover():
+            state['events'].append('hover')
+            if not keep_closing:
+                state['expanded'] = True
+                state['panel_present'] = True
+                state['panel_class'] = 'next-overlay-inner sell-color-option-image-dropdown'
+
+        class Trigger:
+            async def count(self):
+                return 1
+
+            async def get_attribute(self, attr):
+                assert attr == 'aria-expanded'
+                return 'true' if state['expanded'] else 'false'
+
+            async def scroll_into_view_if_needed(self):
+                await scroll()
+
+            async def hover(self):
+                await hover()
+
+        trigger = Trigger()
+        row = SimpleNamespace(locator=lambda selector: trigger)
+
+        class Panel:
+            @property
+            def first(self):
+                return self
+
+            async def count(self):
+                return 1 if state['panel_present'] else 0
+
+            async def get_attribute(self, attr):
+                assert attr == 'class'
+                return state['panel_class']
+
+        panel = Panel()
+        page = SimpleNamespace(mouse=SimpleNamespace(move=move), wait_for_timeout=wait,
+                               locator=lambda selector: panel)
+        adapter = sku.SkuImageAdapter(page, ITEM)
+        adapter.scope = page
+        adapter._check = AsyncMock()
+        adapter._visible_rows = AsyncMock(return_value={
+            '卡其': {'key': 'O1CN01x_!!123.jpg', 'image_route': 'panel', 'row': row}
+        })
+        reads = []
+
+        async def fake_read(color, expected_key):
+            assert state['expanded'] is True and 'expandOut' not in state['panel_class']
+            reads.append((color, expected_key))
+            return 'img', 'src', 'body'
+
+        adapter._read_main_panel = fake_read
+        return adapter, state, reads
+
+    adapter, state, reads = make_adapter(keep_closing=False)
+    assert await adapter._open_main_panel('卡其', 'O1CN01x_!!123.jpg') == ('img', 'src', 'body')
+    assert reads == [('卡其', 'O1CN01x_!!123.jpg')]
+    assert state['events'][0] == ('move', 0, 0)
+    assert state['events'].index(('move', 0, 0)) < state['events'].index('hover')
+
+    stuck_adapter, _, stuck_reads = make_adapter(keep_closing=True)
+    with pytest.raises(DriverError) as exc:
+        await stuck_adapter._open_main_panel('卡其', 'O1CN01x_!!123.jpg')
+    assert exc.value.kind == 'timeout'
+    assert not stuck_reads

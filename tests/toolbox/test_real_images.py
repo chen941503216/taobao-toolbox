@@ -8,7 +8,7 @@ import pytest
 from PIL import Image
 
 from toolbox.drivers import real
-from toolbox.drivers.image_adapter import IMAGE_CARDS, IMAGE_MODULES, ImagePublisherAdapter
+from toolbox.drivers.image_adapter import IMAGE_CARDS, IMAGE_MODULES, ImagePublisherAdapter, append_ledger, image_file_key, md5_of, validate_image_names
 from toolbox.engine import Engine
 from toolbox.engine.driver import DriverError
 from toolbox.engine.plan import default_plan
@@ -183,10 +183,15 @@ def virtual_legacy_sleep(monkeypatch):
     monkeypatch.setattr(legacy, '_sleep', sleep)
 
 
-def mark_prepared(value, module, item):
-    """本文件只测换图事务；实际预传前置步骤另由 test_real_preupload 覆盖。"""
-    value._preuploaded_keys[module] = [None] * len(item.files)
+def mark_prepared(value, module, item, sources=None):
+    """Use strong receipts even when the rest of the upload is stubbed."""
+    sources = sources if sources is not None else [NEW, OTHER][:len(item.files)]
+    value._preuploaded_keys[module] = [image_file_key(src) for src in sources]
     value._prepared_image_fingerprints[module] = item.fingerprint
+    value._prepared_images[module] = item
+    for name, path, url in zip(validate_image_names(value.item_id, module, item), item.files, sources):
+        append_ledger({'type': 'file', 'status': 'ok', 'via': 'response', 'name': name,
+                       'url': url, 'md5': md5_of(path), 'size': path.stat().st_size}, value.preupload_ledger_path)
 
 
 @pytest.fixture(autouse=True)
@@ -247,7 +252,7 @@ async def test_actions_identity_order_and_same_key_note(tmp_path, monkeypatch, m
     baseline = await value.read_current(module)
     assert baseline == dict(count=1, sources=[OLD], file_keys=['O1CN01old_!!3066501817.jpg'],
                             **({'replacement': '由填写步骤先清空'} if module == 'detail' else {}))
-    mark_prepared(value, module, item)
+    mark_prepared(value, module, item, [OLD])
     await value.delete(module)
     if module == 'detail':
         assert value.page.sources[module] == [OLD]
@@ -293,6 +298,7 @@ async def test_missing_entry_and_unknown_key_cannot_authorize_delete(tmp_path, m
 @pytest.mark.parametrize('module', sorted(IMAGE_CARDS))
 async def test_delete_must_return_empty_and_read_empty(tmp_path, monkeypatch, module):
     value = driver(tmp_path)
+    mark_prepared(value, module, material(tmp_path, module))
     value.page.stuck_delete = True
     with pytest.raises(DriverError) as error:
         await value.delete(module)

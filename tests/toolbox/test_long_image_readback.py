@@ -6,7 +6,7 @@ from PIL import Image
 
 from toolbox.drivers.image_adapter import image_file_key
 from toolbox.engine.driver import DriverError
-from .test_real_images import ITEM, NEW, driver, material, uploads
+from .test_real_images import ITEM, NEW, driver, mark_prepared, material, uploads
 
 
 SAVED = '//img.alicdn.com/imgextra/i1/3066501817/O1CN01saved_!!4611686018427380763-0-item_pic.jpg_320x320q80_.webp'
@@ -44,8 +44,7 @@ class Requests:
 async def prepared(tmp_path, monkeypatch, module='long_image'):
     value = driver(tmp_path)
     item = material(tmp_path, module)
-    value._preuploaded_keys[module] = [image_file_key(NEW)]
-    value._prepared_image_fingerprints[module] = item.fingerprint
+    mark_prepared(value, module, item)
     value.page.sources[module] = []
     uploads(monkeypatch, sources=[NEW])
     await value.add(module, item)
@@ -164,3 +163,17 @@ async def test_evidence_changed_during_download_cannot_pass(tmp_path, monkeypatc
     requests.after_get = change
     with pytest.raises(DriverError):
         await value.readback('long_image', item)
+
+
+@pytest.mark.asyncio
+async def test_same_name_duplicate_evidence_cannot_authorize_saved_alias(tmp_path, monkeypatch):
+    from toolbox.drivers.image_adapter import validate_image_names
+    value, item, requests = await prepared(tmp_path, monkeypatch)
+    expected = value.expected_image_keys['long_image'][0]
+    wrong = 'O1CNwrong_123.jpg'
+    name = validate_image_names(ITEM, 'long_image', item)[0]
+    value._preuploaded_keys['long_image'] = [wrong]
+    value._duplicate_keys['long_image'] = {name: [wrong, expected]}
+    with pytest.raises(DriverError) as caught:
+        await value.readback('long_image', item)
+    assert caught.value.kind == 'mismatch' and requests.urls == []

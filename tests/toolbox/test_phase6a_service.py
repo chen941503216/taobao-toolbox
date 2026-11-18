@@ -423,3 +423,61 @@ def test_real_confirm_chart_cells_never_cross_event_channel(service_factory, tmp
     assert confirm["evidence"]["modules"][0]["current_summary"]["count"] == 1
     cmd(service, "confirm", request_id=confirm["request_id"], decision="skip")
     assert running.result(timeout=10)["items"][0]["status"] == "skipped"
+
+
+@pytest.mark.parametrize('case', ['only_main', 'skip_note', 'zero_entries', 'already_done'])
+def test_selfcheck_reads_only_executable_modules(service_factory, tmp_path, case):
+    registry = tmp_path / 'selfcheck-registry.json'
+    registry.write_text(json.dumps({m: {'verified': True, 'verified_at': 'test', 'evidence': 'offline'}
+                                   for m in ('images_11', 'size_chart')}))
+    service = service_factory(registry_path=registry)
+    real(service)
+    add(service, tmp_path)
+    add(service, tmp_path, OTHER)
+    value = plan()
+    value['no_entry'] = 'skip_note'
+    value['modules']['size_chart']['enabled'] = True
+    driver = service._engine.driver
+    seen, validated = [], []
+    original_read = driver.read_current
+    original_prechecker = service._engine.prechecker
+    if case in ('skip_note', 'zero_entries', 'already_done'):
+        from toolbox.models import Precheck
+        chart_check = Precheck('size_chart', 'ready', fingerprint='chart', files=[])
+        def precheck(task):
+            checks = original_prechecker(task)
+            checks['size_chart'] = chart_check
+            return checks
+        service._engine.prechecker = precheck
+        if case == 'already_done':
+            with StateStore(service.db_path) as store:
+                store.set_module(ITEM, 'size_chart', 'done', fingerprint='chart')
+    async def read(module):
+        seen.append(module)
+        if case == 'zero_entries' or module == 'size_chart':
+            raise DriverError('no_entry', '测试缺入口')
+        return await original_read(module)
+    async def validate(task, modules):
+        validated.append(list(modules))
+    driver.read_current, driver.validate_materials = read, validate
+    running = begin(service, value)
+    if case == 'zero_entries':
+        with pytest.raises(DriverError) as caught:
+            running.result(timeout=10)
+        assert caught.value.kind == 'no_entry'
+    else:
+        found = event(service, 'selfcheck_confirmation')
+        evidence = {m['module']: m for m in found['evidence']['modules']}
+        assert evidence['images_11']['entry'] is True
+        if case == 'skip_note':
+            assert evidence['size_chart']['entry'] is False and '按方案跳过' in evidence['size_chart']['summary']
+        else:
+            assert 'size_chart' not in evidence
+        cmd(service, 'selfcheck_confirm', request_id=found['request_id'], confirmed=False)
+        assert running.result(timeout=10)['status'] == 'stopped'
+    expected = ['images_11', 'size_chart'] if case in ('skip_note', 'zero_entries') else ['images_11']
+    assert set(seen) == set(expected) and len(seen) == len(expected)
+    assert len(validated) == 1 and set(validated[0]) == set(expected)
+    assert driver.count('open', OTHER) == 0
+    with StateStore(service.db_path, readonly=True) as store:
+        assert not store.list_runs()

@@ -30,6 +30,7 @@ class FingerprintCache:
             if len(self._image_checks) >= 4096:
                 self._image_checks.pop(next(iter(self._image_checks)))
             self._image_checks[key] = value
+            self.seed_fingerprint(path, value[3], before)
         return value
 
     @staticmethod
@@ -96,6 +97,10 @@ def content_fingerprint(path, cache=None):
 def fingerprint_files(files, cache=None):
     """调用者提供顺序；路径搬家不变，文件名和内容变化会改变指纹。"""
     ordered = [[Path(path).name, content_fingerprint(path, cache)] for path in files]
+    return fingerprint_digests(ordered)
+
+
+def fingerprint_digests(ordered):
     encoded = json.dumps(ordered, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -109,7 +114,7 @@ _IMAGE_CODES = {"images_34": "m34", "images_11": "m11", "long_image": "lg",
                 "detail": "dt", "sku_images": "sku"}
 
 
-def image_space_name(item_id, module, index, path, *, max_stem_length=32, cache=None):
+def image_space_name(item_id, module, index, path, *, max_stem_length=32, cache=None, digest=None):
     """ID_种类短码_两位序号_8位内容指纹。默认上限未经真实页面确认。"""
     _item_id(item_id)
     if module not in _IMAGE_CODES:
@@ -119,7 +124,7 @@ def image_space_name(item_id, module, index, path, *, max_stem_length=32, cache=
     if isinstance(max_stem_length, bool) or not isinstance(max_stem_length, int) or max_stem_length <= 0:
         raise ValueError("图片空间名长度上限必须是大于零的整数")
     stem = "{}_{}_{:02d}_{}".format(item_id, _IMAGE_CODES[module], index,
-                                   content_fingerprint(path, cache)[:8])
+                                   (digest or content_fingerprint(path, cache))[:8])
     if len(stem) > max_stem_length:
         raise ValueError("{} 图片空间名主干 {} 字符，超过设置上限 {}；不能截断宝贝ID或指纹".format(
             Path(path).name, len(stem), max_stem_length))

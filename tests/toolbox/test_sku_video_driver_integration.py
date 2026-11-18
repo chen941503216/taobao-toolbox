@@ -55,6 +55,8 @@ class Page:
     async def evaluate(self, script, arg=None):
         if 'toolbox-smart-discount-read' in script:
             return []  # 本组媒体事务夹具的商品没有智能优惠字段。
+        if 'toolbox-validation-text' in script:
+            return ''
         raise AssertionError('未定义的假页面脚本：' + script)
 
     async def inner_text(self, selector):
@@ -90,7 +92,7 @@ class Session:
 
 
 class SkuStub:
-    def __init__(self, page, item_id, guard=None, log=None):
+    def __init__(self, page, item_id, guard=None, log=None, *, recent=None, confirm_missing=None):
         self.page, self.guard = page, guard
         self.calls = page.calls
         self.snapshot = {'route': 'drawer', 'images': [
@@ -364,8 +366,10 @@ async def test_authorized_media_submit_clicks_once_and_refuses_repeat(wired, mod
         driver._sku_expected = [SKU_KEY]
     else:
         driver._video_expected = VIDEO_ID
-    async def pending(*args):
-        return object()
+    async def pending(page, *_args):
+        return SimpleNamespace(page=page, edit_url=page.url, verification_token='test-save-token')
+    async def proof(page):
+        return {'token': 'test-save-token', 'url': page.url, 'clicked': ('submit_click',) in calls}
     async def errors():
         return set()
     class Button:
@@ -374,6 +378,7 @@ async def test_authorized_media_submit_clicks_once_and_refuses_repeat(wired, mod
         async def click(self):
             calls.append(('submit_click',))
     monkeypatch.setattr(real, 'pending_result', pending)
+    monkeypatch.setattr(real, 'read_save_proof', proof)
     monkeypatch.setattr(driver, '_mandatory_messages', errors)
     driver.page.get_by_role = lambda role, name: Button()
     await driver.submit()
@@ -456,6 +461,7 @@ async def test_service_selfcheck_reads_and_closes_without_preparing_or_mutating(
     service._closing = threading.Event()
     service._loop = asyncio.get_running_loop()
     service._session = session
+    service._store = SimpleNamespace(get_module=lambda *_: {"status": "pending"})
     service._engine = SimpleNamespace(driver=driver, prechecker=lambda task: checks,
                                      _stopped=threading.Event())
     service._task = lambda item_id: task

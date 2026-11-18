@@ -72,7 +72,7 @@ def collect_env_checks(root_path=None, *, platform_name=None, browser_candidates
         lock_parent = Path('/private/tmp')
     errors = [message for message in (_directory_error(root), _directory_error(lock_parent)) if message]
     add('data_and_lock_paths', 'error' if errors else 'ok', '；'.join(errors) if errors else '数据目录及单实例锁父目录可写且无符号链接。')
-    add('qianniu_prerequisite', 'warn', '请逐店人工确认：千牛「图片空间」根目录已建立「自动上架」文件夹；本离线自检不能验证店铺、登录或远程目录。')
+    add('qianniu_prerequisite', 'warn', '请逐店人工确认千牛登录正常（缺失根目录「自动上架」文件夹时预传会自动新建）；本离线自检不能验证店铺、登录或远程目录。')
     return dict(checks=checks, ok=not any(c['status'] == 'error' for c in checks),
                 exit_code=int(any(c['status'] == 'error' for c in checks)))
 

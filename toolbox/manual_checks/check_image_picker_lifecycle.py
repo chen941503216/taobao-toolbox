@@ -18,8 +18,7 @@ from PIL import Image
 from playwright.async_api import async_playwright,Keyboard
 from toolbox.compat import setup_legacy_paths
 setup_legacy_paths()
-from toolbox.drivers.image_adapter import ImagePublisherAdapter
-from toolbox.drivers.preupload_adapter import load_preupload_module
+from toolbox.drivers.image_adapter import ImagePublisherAdapter, append_ledger, md5_of
 from toolbox.materials.naming import fingerprint_files
 from toolbox.models import Precheck
 from task_runner.executors import taobao_list_real as listing
@@ -34,6 +33,7 @@ iframe {position:fixed;left:40px;top:260px;width:1050px;height:400px;border:1px 
 <script>
 window.fixtureEvents=[];window.active=null;window.generation=0;
 window.delay=Number(new URL(location.href).searchParams.get('delay'));
+window.closeEach=new URL(location.href).searchParams.get('close_each')==='1';
 window.openPicker=()=>{
  if(active && active.isConnected && active.style.opacity!=='0'){
    active.contentWindow.resetQuery();fixtureEvents.push({kind:'reuse',generation});return;
@@ -55,9 +55,10 @@ window.confirmPick=()=>{if(pending)land(...pending);};
 window.land=(generation,index)=>{
  if(!active || Number(active.dataset.generation)!==generation){fixtureEvents.push({kind:'stale_pick',generation,index});return;}
  const tile=document.createElement('div');tile.className='drag-item';tile.dataset.index=index;
- const img=document.createElement('img');img.src='data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"/>#'+index;
+ const img=document.createElement('img');img.src='/O1CN01test_!!123.jpg#'+index;
  tile.append(img);document.getElementById('images').insertBefore(tile,document.querySelector('.upload-text'));
- fixtureEvents.push({kind:'selected',generation,index});active.style.opacity='0';active.style.pointerEvents='none';
+ fixtureEvents.push({kind:'selected',generation,index});
+ if(closeEach){active.style.opacity='0';active.style.pointerEvents='none';}
  if(document.querySelectorAll('.drag-item').length===5)setTimeout(()=>active.remove(),10);
 };
 </script>'''
@@ -68,13 +69,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed=urlsplit(self.path)
+        if parsed.path=='/O1CN01test_!!123.jpg':
+            self.send_response(200);self.send_header('Content-Type','image/svg+xml');self.end_headers()
+            self.wfile.write(b'<svg xmlns="http://www.w3.org/2000/svg"/>');return
+        if parsed.path=='/picturecenter.console.file.query':
+            word=parse_qs(parsed.query).get('word',[''])[0]
+            self.server.queries.append({'kind':'query','word':word})
+            total=sum(1 for name in self.server.names if word and word in name)
+            body=json.dumps({'ret':['SUCCESS::调用成功'],'data':{'success':True,'data':{'total':total}}}).encode('utf-8')
+            self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
         if parsed.path=='/sucai-selector-ng':
             generation=int(parse_qs(parsed.query)['generation'][0])
             html='''<style>.PicList_PicturesShow_main-show{display:inline-block;width:170px;height:100px;margin:8px;background:#ddd;vertical-align:top}.tip_title{font-size:12px}</style><input placeholder="搜索图片名称"><div id="grid"></div><script>
             const names=JSON_NAMES;const generation=GENERATION;
             const input=document.querySelector('input');
-            function render(word){document.getElementById('grid').innerHTML='';if(!word)return;names.forEach((name,index)=>{if(!name.includes(word))return;const card=document.createElement('div');card.className='PicList_PicturesShow_main-show';const title=document.createElement('span');title.className='tip_title';title.textContent=name;card.append(title);card.onclick=()=>parent.pick(generation,index+1);document.getElementById('grid').append(card);});}
-            input.addEventListener('keydown',e=>{if(e.key==='Enter')render(input.value);});
+            function render(word){document.getElementById('grid').innerHTML='';if(!word)return;names.forEach((name,index)=>{if(!name.includes(word))return;const card=document.createElement('div');card.className='PicList_PicturesShow_main-show';const title=document.createElement('span');title.className='tip_title';title.textContent=name;const img=document.createElement('img');img.src='/O1CN01test_!!123.jpg';img.style.width='40px';img.style.height='40px';card.append(title,img);card.onclick=()=>parent.pick(generation,index+1);document.getElementById('grid').append(card);});}
+            input.addEventListener('keydown',e=>{if(e.key==='Enter')fetch('/picturecenter.console.file.query?word='+encodeURIComponent(input.value)).then(()=>render(input.value));});
             window.showConfirm=()=>{const b=document.createElement('button');b.textContent='确定（1）';b.onclick=()=>parent.confirmPick();document.body.append(b);};
             window.resetQuery=()=>{input.value='';render('');};
             </script>'''.replace('JSON_NAMES',json.dumps(self.server.names)).replace('GENERATION',str(generation))
@@ -102,19 +112,19 @@ async def run(output_root):
         Keyboard.type=fixture_type
         async with async_playwright() as pw:
             browser=await pw.chromium.launch(channel='chrome',headless=True)
-            for label,delay,module,count in [('normal',10,'images_34',5),('stale_frame_overlap',1500,'images_34',5),('confirm_long_image',10,'long_image',1)]:
+            for label,delay,module,count,close_each in [('continuous_normal',10,'images_34',5,False),('stale_frame_overlap',1500,'images_34',5,True),('confirm_long_image',10,'long_image',1,True)]:
                 page=await browser.new_page(viewport={'width':1200,'height':900})
                 material=Precheck(module,'ready',files=files[:count],fingerprint=fingerprint_files(files[:count]))
                 adapter=ImagePublisherAdapter(page,'1234567890',module,material,output_root/label,log=lambda message:None)
                 server.card_label='宝贝长图' if module=='long_image' else '3:4主图'
                 server.names=list(adapter.names)
-                pre=load_preupload_module(adapter.ledger_path,adapter.out/'fixture-preupload')
+                server.queries=[]
                 adapter.ledger_path.parent.mkdir(parents=True,exist_ok=True)
                 for name,source in zip(adapter.names,adapter.files):
-                    pre.append_ledger({'type':'file','status':'ok','name':name,'md5':pre.md5_of(source),'url':'https://fixture.invalid/O1CN01test_!!123.jpg','via':'offline-fixture'})
-                await page.goto('http://127.0.0.1:{}/main?delay={}&confirm={}'.format(server.server_port,delay,int(module=='long_image')))
+                    append_ledger({'type':'file','status':'ok','name':name,'md5':md5_of(source),'url':'https://fixture.invalid/O1CN01test_!!123.jpg','via':'response'},adapter.ledger_path)
+                await page.goto('http://127.0.0.1:{}/main?delay={}&confirm={}&close_each={}'.format(server.server_port,delay,int(module=='long_image'),int(close_each)))
                 errors=[]
-                code=getattr(listing.RealPublisher._upload_card_images,'__wrapped__',listing.RealPublisher._upload_card_images).__code__
+                code=ImagePublisherAdapter._upload_card_images.__code__
                 def trace(frame,event,arg):
                     if frame.f_code is not code:return None
                     if event=='exception' and arg[0] not in (StopIteration,StopAsyncIteration,GeneratorExit):
@@ -127,9 +137,15 @@ async def run(output_root):
                 finally:sys.settrace(previous_trace)
                 events=await page.evaluate('fixtureEvents')
                 selected=[e['index'] for e in events if e['kind']=='selected']
-                results.append({'case':label,'count':got,'selected':selected,'exceptions':errors,'events':events})
+                opens=sum(e['kind']=='open' for e in events)
+                queries=list(server.queries)
+                results.append({'case':label,'count':got,'selected':selected,'opens':opens,'queries':len(queries),'exceptions':errors,'events':events})
                 assert got == count and selected == list(range(1,count+1)), results[-1]
-                assert sum(e['kind']=='open' for e in events) == count, events
+                assert not any(e['kind']=='stale_pick' for e in events), results[-1]
+                expected_opens = 1 if (not close_each or count == 1) else count
+                assert opens == expected_opens, results[-1]
+                if not close_each:
+                    assert len(queries) == 1, results[-1]
                 await page.close()
             await browser.close()
     finally:

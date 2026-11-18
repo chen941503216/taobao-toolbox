@@ -10,7 +10,8 @@ import pytest
 from PIL import Image
 
 from toolbox.drivers.image_adapter import (
-    IMAGE_CARDS, ImagePublisherAdapter, image_file_key, validate_image_names,
+    DETAIL_PICK_JS, IMAGE_CARDS, ImagePublisherAdapter, MissingPreuploadedError,
+    append_ledger, image_file_key, md5_of, validate_image_names,
 )
 from toolbox.engine.driver import DriverError
 from toolbox.materials.naming import fingerprint_files
@@ -117,7 +118,33 @@ class Locator:
         return self
 
     async def count(self):
-        return 0 if self.selector == '.next-dialog:visible' else 1
+        if self.selector == '.next-dialog:visible' or '[aria-busy=' in self.selector:
+            return 0
+        if 'PicList_PicturesShow_main-show' in self.selector and not hasattr(self, 'title'):
+            return len(self.page.library)
+        return 1
+
+    async def is_enabled(self):
+        return True
+
+    async def input_value(self):
+        return self.page.word
+
+    def nth(self, index):
+        card = Locator(self.page, self.selector)
+        card.title = self.page.library[index]
+        return card
+
+    def locator(self, selector):
+        child = Locator(self.page, selector)
+        child.title = self.title
+        return child
+
+    async def inner_text(self):
+        return self.title
+
+    async def get_attribute(self, name):
+        return REAL_URL if name == 'src' else None
 
     async def is_visible(self):
         return True
@@ -198,17 +225,21 @@ class Page:
     def __init__(self):
         self.filled, self.detail, self.uploads, self.selected = [], [], [], []
         self.library = []
+        self.word = ""
         self.url = 'https://item.upload.taobao.com/sell/v2/publish.htm?itemId=' + ITEM
         self.card_label = '3:4主图'
         self.frames = [Selector(self)]
         self.mouse = SimpleNamespace(move=self.mouse_action, click=self.open_picker)
-        self.keyboard = SimpleNamespace(press=self.mouse_action, type=self.mouse_action)
+        self.keyboard = SimpleNamespace(press=self.mouse_action, type=self.type_word)
+
+    async def type_word(self, word, **kwargs):
+        self.word = word
 
     async def mouse_action(self, *args, **kwargs):
         pass
 
     async def open_picker(self, *args, **kwargs):
-        self.frames = [Selector(self)]
+        self.frames.append(Selector(self))
 
     def locator(self, selector, has_text=None):
         return Locator(self, selector, has_text)
@@ -238,6 +269,7 @@ class Page:
             self.detail = []
             return True
         if "desc.querySelectorAll" in script and "=== '图片'" in script:
+            self.frames.append(Selector(self))
             return True
         if "#sell-field-descRepublicOfSell img').length" in script:
             return len(self.detail)
@@ -266,44 +298,33 @@ def virtual_sleep(monkeypatch):
     return waits
 
 
-def test_adapter_inherits_original_methods_without_running_legacy_constructor(tmp_path, monkeypatch):
+def test_native_adapter_does_not_inherit_legacy_publisher_or_create_dirs(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError('must not read 商品信息.json or inspect old material folders')
     monkeypatch.setattr(legacy.RealPublisher, '__init__', forbidden)
     adapter = ImagePublisherAdapter(Page(), ITEM, 'images_34', output_dir=tmp_path)
+    assert ImagePublisherAdapter.__bases__ == (object,)
     for name in ('_card_tile_srcs', '_clear_card', '_upload_card_images', 'fill_detail'):
-        assert getattr(type(adapter), name) is getattr(legacy.RealPublisher, name)
+        assert hasattr(adapter, name)
     assert not adapter.out.exists()
-    assert adapter.timings == []
 
 
 def record_preuploaded(adapter):
-    from toolbox.drivers.preupload_adapter import load_preupload_module
-    preupload = load_preupload_module(adapter.ledger_path, adapter.out / 'preupload')
     adapter.ledger_path.parent.mkdir(parents=True, exist_ok=True)
     for name, source in zip(adapter.names, adapter.files):
-        preupload.append_ledger({'type': 'file', 'status': 'ok', 'name': name,
-                                 'md5': preupload.md5_of(source), 'url': REAL_URL, 'via': 'response'})
+        append_ledger({'type': 'file', 'status': 'ok', 'name': name,
+                       'md5': md5_of(source), 'url': REAL_URL, 'via': 'response'}, adapter.ledger_path)
     adapter.page.library = adapter.names
 
 
 @pytest.mark.parametrize('module', list(IMAGE_CARDS))
-def test_original_card_read_delete_upload_with_isolated_ledger(tmp_path, monkeypatch, virtual_sleep, module):
+def test_original_card_read_delete_upload_without_env_ledger_mutation(tmp_path, monkeypatch, virtual_sleep, module):
     mat = material(tmp_path, module)
     page = Page()
     page.filled = [REAL_URL]
     adapter = ImagePublisherAdapter(page, ITEM, module, mat, tmp_path / 'data')
     record_preuploaded(adapter)
     label, kind = IMAGE_CARDS[module]
-    ledger_reads = []
-    original_read = legacy.preuploaded_names
-    def read_only_own_ledger(path=None):
-        target = path or legacy.preupload_ledger_path()
-        ledger_reads.append(target)
-        assert target == adapter.ledger_path
-        assert target.exists()
-        return original_read(path)
-    monkeypatch.setattr(legacy, 'preuploaded_names', read_only_own_ledger)
     monkeypatch.setenv('PREUPLOAD_LEDGER', '/forbidden/scripts/preupload_ledger.jsonl')
 
     async def exercise():
@@ -313,12 +334,10 @@ def test_original_card_read_delete_upload_with_isolated_ledger(tmp_path, monkeyp
         assert await adapter.upload() == len(mat.files)
     asyncio.run(exercise())
 
-    assert ledger_reads == [adapter.ledger_path]
     assert os.environ['PREUPLOAD_LEDGER'] == '/forbidden/scripts/preupload_ledger.jsonl'
     assert adapter.ledger_path.exists()
-    assert page.uploads == []  # 原函数已预传分支只点取，不打开本地上传。
+    assert page.uploads == []
     assert virtual_sleep[:4] == [0.8, 0.4, 1.0, 1.0]
-    assert any(record['step'] == '_upload_card_images' and record['ok'] for record in adapter.timings)
 
 
 def test_original_detail_receives_only_accepted_files_in_precheck_order(tmp_path, monkeypatch, virtual_sleep):
@@ -329,32 +348,137 @@ def test_original_detail_receives_only_accepted_files_in_precheck_order(tmp_path
     page = Page()
     adapter = ImagePublisherAdapter(page, '1234567890', 'detail', mat, tmp_path / 'data')
     record_preuploaded(adapter)
-    ledger_reads = []
-    original_read = legacy.preuploaded_names
-    def read_only_own_ledger(path=None):
-        assert legacy.preupload_ledger_path() == adapter.ledger_path
-        ledger_reads.append(legacy.preupload_ledger_path())
-        return original_read(path)
-    monkeypatch.setattr(legacy, 'preuploaded_names', read_only_own_ledger)
+    monkeypatch.setenv('PREUPLOAD_LEDGER', '/forbidden/scripts/preupload_ledger.jsonl')
     result = asyncio.run(adapter.upload())
     assert result == {'uploaded': 3, 'picked': 3, 'module_imgs': 3}
-    assert ledger_reads == [adapter.ledger_path]
+    assert os.environ['PREUPLOAD_LEDGER'] == '/forbidden/scripts/preupload_ledger.jsonl'
     assert page.uploads == []
     assert [path.read_bytes() for path in sorted((adapter.folder / '详情图').iterdir())] == [path.read_bytes() for path in mat.files]
     assert [path.name for path in sorted((adapter.folder / '详情图').iterdir())] == ['001.jpg', '002.jpg', '003.jpg']
-    assert adapter.timings[-1]['step'] == 'fill_detail'
-    assert adapter.timings[-1]['ok']
     assert adapter.ledger_path.exists()
 
 
-def test_ledger_environment_restored_after_failure_and_without_previous_value(tmp_path, monkeypatch):
-    adapter = ImagePublisherAdapter(Page(), ITEM, 'images_34', output_dir=tmp_path)
-    monkeypatch.delenv('PREUPLOAD_LEDGER', raising=False)
-    with pytest.raises(RuntimeError):
-        with adapter.isolated_ledger():
-            assert Path(os.environ['PREUPLOAD_LEDGER']) == adapter.ledger_path
-            raise RuntimeError('simulated original operation failure')
-    assert 'PREUPLOAD_LEDGER' not in os.environ
+def test_select_card_disambiguates_duplicate_titles_by_expected_key(tmp_path):
+    wrong_key = 'O1CN01OLD_!!123.jpg'
+    want_key = 'O1CN01WANT_!!123.jpg'
+    stem = ITEM + '_abc123_m34_01'
+
+    class FakeCard:
+        def __init__(self, title_text, src_url):
+            self.title_text = title_text
+            self.src_url = src_url
+
+        def locator(self, selector):
+            class Child:
+                def __init__(self, parent, sel):
+                    self.parent, self.sel = parent, sel
+
+                async def count(self):
+                    return 1
+
+                async def inner_text(self):
+                    return self.parent.title_text
+
+                async def get_attribute(self, attr):
+                    assert attr == 'src'
+                    return self.parent.src_url
+            return Child(self, selector)
+
+    class FakeCollection:
+        def __init__(self, items):
+            self.items = items
+
+        async def count(self):
+            return len(self.items)
+
+        def nth(self, index):
+            return self.items[index]
+
+    fallback = FakeCard(stem + '.jpg', '//img.alicdn.com/' + wrong_key)
+    wanted = FakeCard(stem + '.jpg', '//img.alicdn.com/' + want_key)
+    sel = SimpleNamespace(locator=lambda selector, **kw: FakeCollection([fallback, wanted]))
+    old_exact = legacy.exact_title_card
+    legacy.exact_title_card = lambda s, st: fallback
+    try:
+        adapter = ImagePublisherAdapter(Page(), ITEM, 'images_34', material(tmp_path), tmp_path / 'data')
+        picked = asyncio.run(adapter._select_card(sel, stem + ".jpg", expected_key=want_key))
+        assert picked is wanted
+    finally:
+        legacy.exact_title_card = old_exact
+
+
+def test_detail_pick_js_selects_ascending_names_and_matching_keys():
+    import subprocess
+    from playwright._impl._driver import compute_driver_executable
+
+    js = r"""
+    const fn = eval('(' + process.argv[1] + ')');
+    class El {
+        constructor(title, src, checked = false) {
+            this.offsetParent = {};
+            this._title = title;
+            this._src = src;
+            this.cb = {checked, clicks: 0, click() { this.checked = !this.checked; this.clicks++; }};
+        }
+        querySelector(sel) {
+            if (sel.includes('tip_title')) return {textContent: this._title};
+            if (sel === 'img') return {getAttribute: () => this._src, src: this._src};
+            if (sel === 'input[type=checkbox]') return this.cb;
+            return null;
+        }
+    }
+    const staleWrong = new El('a_detail_01.jpg', '//img.alicdn.com/O1CN01OLD_!!1.jpg', true);
+    const goodFirst = new El('a_detail_01.jpg', '//img.alicdn.com/O1CN01NEW1_!!1.jpg', false);
+    const goodSecond = new El('a_detail_02.jpg', '//img.alicdn.com/O1CN01NEW2_!!1.jpg', false);
+    const unreadable = new El('a_detail_03.jpg', '', true);
+    const unrelated = new El('other.jpg', '//img.alicdn.com/O1CN01OTHER_!!1.jpg', true);
+    const cards = [staleWrong, goodFirst, goodSecond, unrelated, unreadable];
+    global.document = {querySelectorAll: () => cards};
+    const count = fn({
+        names: ['a_detail_02.jpg', 'a_detail_01.jpg', 'a_detail_03.jpg'],
+        keys: {'a_detail_01.jpg': 'O1CN01NEW1_!!1.jpg', 'a_detail_02.jpg': 'O1CN01NEW2_!!1.jpg', 'a_detail_03.jpg': 'O1CN01NEW3_!!1.jpg'},
+    });
+    console.log(JSON.stringify({
+        count,
+        picked: cards.map(card => card.cb.checked),
+    }));
+    """
+    node, _ = compute_driver_executable()
+    res = subprocess.run([node, '-e', js, DETAIL_PICK_JS], text=True, capture_output=True, check=True)
+    assert json.loads(res.stdout) == {'count': 2, 'picked': [False, True, True, False, False]}
+
+
+def test_fill_detail_ignores_stale_iframe_and_preexisting_dialog(tmp_path, virtual_sleep):
+    mat = material(tmp_path, 'detail', 2)
+
+    class GuardedDetailPage(Page):
+        def __init__(self):
+            super().__init__()
+            self.stale_frame = Selector(self)
+            self.fresh_frame = Selector(self)
+            self.frames = [self.stale_frame]
+            self.confirm_calls = []
+
+        async def evaluate(self, script, arg=None):
+            if 'getBoundingClientRect().height > 60).length' in script:
+                return 1  # pre-existing unrelated dialog
+            if '(baseline)' in script:
+                self.confirm_calls.append(arg)
+                return False  # no newly opened dialog
+            if "desc.querySelectorAll" in script and "=== '图片'" in script:
+                self.frames.append(self.fresh_frame)
+                return True
+            return await super().evaluate(script, arg)
+
+    page = GuardedDetailPage()
+    adapter = ImagePublisherAdapter(page, '1234567890', 'detail', mat, tmp_path / 'data')
+    record_preuploaded(adapter)
+    async def fail_stale(*a, **kw):
+        raise AssertionError('stale cached iframe must not be evaluated')
+    page.stale_frame.evaluate = fail_stale
+    res = asyncio.run(adapter.upload())
+    assert res == {'uploaded': 2, 'picked': 2, 'module_imgs': 2}
+    assert page.confirm_calls == [1]
 
 
 def test_adapter_rejects_output_inside_old_scripts_without_reading_or_writing():
@@ -383,9 +507,9 @@ def test_selector_missing_names_never_falls_back_to_local_upload(tmp_path, virtu
     record_preuploaded(adapter)
     adapter.page.library = []
     original_find = legacy.find_preuploaded_in_selector
-    with pytest.raises(DriverError, match='选择器搜不到图片') as caught:
+    with pytest.raises(DriverError, match='搜索未确认') as caught:
         asyncio.run(adapter.upload())
-    assert caught.value.kind == 'deterministic'
+    assert caught.value.kind == 'timeout'
     assert adapter.page.uploads == []
     assert legacy.find_preuploaded_in_selector is original_find
 
@@ -405,5 +529,28 @@ def test_original_detail_error_survives_screenshot_and_log_failure(tmp_path, vir
     adapter = ImagePublisherAdapter(FailedShotPage(), ITEM, 'detail', material(tmp_path, 'detail'),
                                     output_dir=tmp_path / 'data', log=log)
     record_preuploaded(adapter)
-    with pytest.raises(RuntimeError, match=reason):
+    with pytest.raises(DriverError, match=reason) as caught:
         asyncio.run(adapter.upload())
+    assert caught.value.kind == 'invalid_material'
+    assert caught.value.module == 'detail'
+    assert caught.value.item_failure is True
+
+
+def test_detail_prefix_grid_shortfall_does_not_recover_confirmed_files(tmp_path, virtual_sleep, monkeypatch):
+    from unittest.mock import AsyncMock
+    adapter = ImagePublisherAdapter(Page(), ITEM, 'detail', material(tmp_path, 'detail'), output_dir=tmp_path / 'data')
+    record_preuploaded(adapter)
+    adapter.page.library = adapter.names[:1]
+    checked = AsyncMock(return_value=object())
+    adapter._search_card = checked
+    original_eval = Selector.evaluate
+    async def evaluate(self, script, arg=None):
+        if script == DETAIL_PICK_JS:
+            return 1
+        return await original_eval(self, script, arg)
+    monkeypatch.setattr(Selector, 'evaluate', evaluate)
+    with pytest.raises(DriverError) as caught:
+        asyncio.run(adapter.upload())
+    assert caught.value.kind == 'add_failed'
+    assert not isinstance(caught.value, MissingPreuploadedError)
+    assert checked.await_args.args[2:] == (adapter.names[1], REAL_KEY)

@@ -5,7 +5,9 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from toolbox.drivers import preupload_adapter
 from toolbox.drivers.image_adapter import ImagePublisherAdapter, validate_image_names
+from toolbox.drivers.preupload_adapter import append_ledger, load_ledger, md5_of
 from toolbox.drivers.real import RealDriver
 from toolbox.engine.driver import DriverError
 from toolbox.materials.naming import fingerprint_files
@@ -28,36 +30,36 @@ def sku_material(tmp_path, colors=('雾蓝', '米白'), suffix='.jpeg', image_fo
                     fingerprint=fingerprint_files(files), payload={'colors': list(colors)})
 
 
-@pytest.mark.parametrize('mode,keys', [('response', [REAL_KEY, REAL_KEY]),
-                                     ('mixed', [REAL_KEY, None]), ('search', [None, None])])
-def test_sku_preupload_uses_original_names_order_bytes_and_resume(tmp_path, monkeypatch, mode, keys):
+def test_sku_preupload_uses_original_names_order_bytes_and_resume(tmp_path, monkeypatch):
     up = uploader(tmp_path, monkeypatch)
     mat = sku_material(tmp_path)
     before = [path.read_bytes() for path in mat.files]
     prefix = ITEM + '_' + mat.fingerprint[:6]
     names = [prefix + '_sku_01.jpg', prefix + '_sku_02.jpg']
     assert validate_image_names(ITEM, 'sku_images', mat) == names
-    page = Page(mode)
-    assert asyncio.run(up.prepare(page, ITEM, {'sku_images': mat})) == {'sku_images': keys}
+    page = Page('response')
+    assert asyncio.run(up.prepare(page, ITEM, {'sku_images': mat})) == {'sku_images': [REAL_KEY, REAL_KEY]}
     assert page.names == names
-    assert [Path(path).read_bytes() for path in page.rounds[0]] == before
+    assert [p["buffer"] for p in page.rounds[0]] == before
     assert [path.read_bytes() for path in mat.files] == before
-    records = list(up.legacy.load_ledger().values())
+    records = list(load_ledger(up.ledger_path).values())
     assert [record['kind'] for record in records] == ['sku', 'sku']
     assert [record['src'] for record in records] == [str(path) for path in mat.files]
-    assert all(Path(path).is_relative_to(up.staging_dir) for path in page.rounds[0])
-    if keys[1] is None:
-        assert records[1]['via'] == 'search' and 'url' not in records[1]
+    assert [p["name"] for p in page.rounds[0]] == names
     resumed = Page()
-    resumed.names = list(page.names)
-    if None in keys:
-        # 只按名字补记的旧记录没有响应键，不能用同名图片冒充已核对的原图。
-        with pytest.raises(DriverError, match='无法确认远端图片'):
-            asyncio.run(up.prepare(resumed, ITEM, {'sku_images': mat}))
-    else:
-        assert asyncio.run(up.prepare(resumed, ITEM, {'sku_images': mat})) == {'sku_images': keys}
+    assert asyncio.run(up.prepare(resumed, ITEM, {'sku_images': mat})) == {'sku_images': [REAL_KEY, REAL_KEY]}
+    assert resumed.visits == []
     assert resumed.rounds == []
     assert any(7 <= wait <= 11 for wait in up.waits)
+
+    # 旧 search 弱记录不含响应键，必须触发补传以获取强响应回执。
+    weak = uploader(tmp_path / 'weak', monkeypatch)
+    for name, src in zip(names, mat.files):
+        append_ledger({'type': 'file', 'status': 'ok', 'name': name, 'md5': md5_of(src), 'via': 'search'}, weak.ledger_path)
+    weak_page = Page('response')
+    assert asyncio.run(weak.prepare(weak_page, ITEM, {'sku_images': mat})) == {'sku_images': [REAL_KEY, REAL_KEY]}
+    assert len(weak_page.rounds) == 1
+    assert all(rec['via'] == 'response' for rec in load_ledger(weak.ledger_path).values())
 
 
 @pytest.mark.parametrize('colors', [None, (), [], ['雾蓝'], ['雾蓝', '米白', '黑'],
@@ -84,7 +86,7 @@ def test_invalid_precheck_is_rejected_before_navigation(tmp_path, monkeypatch, f
     page = Page()
     with pytest.raises(DriverError) as caught:
         asyncio.run(up.prepare(page, ITEM, {'sku_images': mat}))
-    assert caught.value.kind == 'invalid_material'
+    assert caught.value.kind == ('material_changed' if field == 'fingerprint' or (field == 'files' and value) else 'invalid_material')
     assert page.visits == page.rounds == []
 
 
@@ -114,7 +116,7 @@ def test_non_jpeg_unreadable_or_changed_source_is_rejected_before_navigation(tmp
     page = Page()
     with pytest.raises(DriverError) as caught:
         asyncio.run(up.prepare(page, ITEM, {'sku_images': mat}))
-    assert caught.value.kind == 'invalid_material'
+    assert caught.value.kind == ('material_changed' if corruption in ('missing', 'changed') else 'invalid_material')
     assert page.visits == page.rounds == []
 
 
@@ -139,28 +141,33 @@ def test_conflicting_sku_ledger_md5_is_rejected_before_navigation(tmp_path, monk
     up = uploader(tmp_path, monkeypatch)
     mat = sku_material(tmp_path)
     asyncio.run(up.prepare(Page(), ITEM, {'sku_images': mat}))
-    record = next(iter(up.legacy.load_ledger().values()))
+    record = next(iter(load_ledger(up.ledger_path).values()))
     record['md5'] = 'different'
-    up.legacy.append_ledger(record)
+    append_ledger(record, up.ledger_path)
     page = Page()
-    with pytest.raises(DriverError, match='md5 不一致'):
+    with pytest.raises(DriverError, match='md5 不一致') as caught:
         asyncio.run(up.prepare(page, ITEM, {'sku_images': mat}))
+    assert caught.value.item_failure is True
     assert page.visits == page.rounds == []
 
 
-def test_source_change_during_md5_is_rejected_before_navigation(tmp_path, monkeypatch):
+def test_source_change_during_plan_hash_is_rejected_before_navigation(tmp_path, monkeypatch):
     up = uploader(tmp_path, monkeypatch)
     mat = sku_material(tmp_path)
-    original = up.legacy.md5_of
-    def change_after_md5(path):
-        digest = original(path)
-        Image.new('RGB', (32, 32), 'red').save(path, 'JPEG')
-        return digest
-    monkeypatch.setattr(up.legacy, 'md5_of', change_after_md5)
+    signature = preupload_adapter.FingerprintCache._signature
+    calls = []
+    def change_after_initial_stat(path):
+        if not calls:
+            calls.append(path)
+            before = signature(path)
+            Image.new('RGB', (32, 32), 'red').save(path, 'JPEG')
+            return before
+        return signature(path)
+    monkeypatch.setattr(preupload_adapter.FingerprintCache, '_signature', staticmethod(change_after_initial_stat))
     page = Page()
     with pytest.raises(DriverError) as caught:
         asyncio.run(up.prepare(page, ITEM, {'sku_images': mat}))
-    assert caught.value.kind == 'invalid_material'
+    assert caught.value.kind == 'material_changed'
     assert page.visits == page.rounds == []
 
 
@@ -202,11 +209,13 @@ def test_sku_uses_dedicated_page_adapter_not_main_image_cards(tmp_path):
     assert driver.page is None
 
 
-@pytest.mark.parametrize('mode', ['search', 'mixed'])
-def test_sku_page_use_refuses_search_only_identity(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize('via', ['search', 'unknown'])
+def test_sku_page_use_refuses_search_only_identity(tmp_path, monkeypatch, via):
     up = uploader(tmp_path, monkeypatch)
     mat = sku_material(tmp_path)
-    asyncio.run(up.prepare(Page(mode), ITEM, {'sku_images': mat}))
+    names = validate_image_names(ITEM, 'sku_images', mat)
+    for name, src in zip(names, mat.files):
+        append_ledger({'type': 'file', 'status': 'ok', 'name': name, 'md5': md5_of(src), 'via': via}, up.ledger_path)
     with pytest.raises(DriverError, match='上传响应'):
         up.response_keys(ITEM, 'sku_images', mat)
 
@@ -216,8 +225,8 @@ def test_sku_page_use_requires_response_source_and_matching_content(tmp_path, mo
     mat = sku_material(tmp_path)
     asyncio.run(up.prepare(Page(), ITEM, {'sku_images': mat}))
     assert up.response_keys(ITEM, 'sku_images', mat) == [REAL_KEY, REAL_KEY]
-    records = up.legacy.load_ledger()
+    records = load_ledger(up.ledger_path)
     next(iter(records.values()))['via'] = 'unknown'
-    monkeypatch.setattr(up.legacy, 'load_ledger', lambda: records)
+    monkeypatch.setattr(preupload_adapter, 'load_ledger', lambda path: records)
     with pytest.raises(DriverError, match='上传响应'):
         up.response_keys(ITEM, 'sku_images', mat)

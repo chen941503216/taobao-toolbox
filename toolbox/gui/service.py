@@ -22,7 +22,7 @@ from toolbox.core.browser import BrowserSettings, BrowserSession
 from toolbox.engine import Engine, FakeDriver, Fault
 from toolbox.engine.plan import checked_plan, default_plan, load_plan, save_plan
 from toolbox.engine.tasks import register_tasks
-from toolbox.engine.selection import select_tasks
+from toolbox.engine.selection import module_done, select_tasks
 from toolbox.engine.driver import DriverError, ATTENTION_KINDS
 from toolbox.engine.real_gate import guard_driver_plan, verified_modules
 from toolbox.materials import import_tasks, scan_root
@@ -1076,7 +1076,10 @@ class ToolboxService:
         try:
             checks = self._engine.prechecker(task)
             ready = {m: checks[m] for m in MODULE_ORDER
-                     if current["plan"]["modules"][m]["enabled"] and checks[m].status == "ready"}
+                     if current["plan"]["modules"][m]["enabled"] and checks[m].status == "ready"
+                     and not module_done(self._store.get_module(task.item_id, m), checks[m])}
+            if not ready:
+                raise ValueError("首件商品已无待执行模块，请重新预检")
             await driver.validate_materials(task, ready)
             await driver.open(task.item_id)
             await driver.check_page(readonly=True)
@@ -1089,12 +1092,22 @@ class ToolboxService:
                 self._profiles.check_binding(self.active_shop_id, shop)
             except ValueError as exc:
                 raise DriverError("account_mismatch", str(exc)) from None
-            for module in MODULE_ORDER:
-                if current["plan"]["modules"][module]["enabled"]:
+            missing = []
+            for module in ready:
+                try:
                     existing = await driver.read_current(module)
-                    summary = self._current_summary(module, existing)
-                    modules.append({"module": module, "entry": True,
-                                    "current_summary": summary, "summary": summary["summary"]})
+                except DriverError as exc:
+                    if exc.kind != "no_entry" or current["plan"]["no_entry"] != "skip_note":
+                        raise
+                    missing.append(exc)
+                    modules.append({"module": module, "entry": False,
+                                    "summary": "缺入口，按方案跳过：" + str(exc)})
+                    continue
+                summary = self._current_summary(module, existing)
+                modules.append({"module": module, "entry": True,
+                                "current_summary": summary, "summary": summary["summary"]})
+            if len(missing) == len(ready):
+                raise missing[0]
             await driver.check_page(readonly=True)
         except Exception as exc:
             failure = exc

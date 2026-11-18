@@ -106,7 +106,7 @@ def test_file_changed_during_complete_validation_is_never_cached(tmp_path, monke
     assert not cache._image_checks
     monkeypatch.setattr(precheck, '_check_image', original)
     assert precheck_module(task, 'detail', hash_cache=cache).status == 'ready'
-    assert next(iter(cache._image_checks.values())) == (100, 60, False)
+    assert next(iter(cache._image_checks.values()))[:3] == (100, 60, False)
 
 
 @pytest.mark.parametrize('orientation', [None, 1, 5, 6, 7, 8])
@@ -136,3 +136,22 @@ def test_png_headers_never_decode_pixels_even_with_late_exif(tmp_path, monkeypat
     info = MaterialWorkspace(tmp_path)._info(item, path)
     expected = (60, 80) if orientation in (5, 6, 7, 8) else (80, 60)
     assert (info['width'], info['height']) == expected
+
+
+def test_image_validation_uses_captured_bytes_and_rejects_disk_aba(tmp_path, monkeypatch):
+    from io import BytesIO
+    folder = tmp_path / '详情图'
+    folder.mkdir()
+    path = folder / 'one.jpg'
+    Image.new('RGB', (80, 80), 'red').save(path)
+    original = path.read_bytes()
+    open_image, seen = Image.open, []
+    def open_and_swap(source, *args, **kwargs):
+        assert isinstance(source, BytesIO) and source.getvalue() == original
+        seen.append(source.getvalue())
+        path.write_bytes(b'B' if len(seen) == 1 else original)
+        return open_image(source, *args, **kwargs)
+    monkeypatch.setattr(precheck.Image, 'open', open_and_swap)
+    cache = FingerprintCache()
+    result = precheck_module(Task('123456789', tmp_path), 'detail', hash_cache=cache)
+    assert result.status == 'invalid' and len(seen) == 2 and not cache._image_checks

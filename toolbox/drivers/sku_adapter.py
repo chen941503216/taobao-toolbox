@@ -9,8 +9,9 @@ from PIL import Image
 
 from toolbox.compat import sanitize
 from toolbox.core.validation import validate_item_id
-from toolbox.engine.driver import DriverError
+from toolbox.engine.driver import ATTENTION_KINDS, DriverError
 from .image_adapter import image_file_key, validate_image_names
+from .image_search import exact_image_card
 from .page_evidence import read_current_field, require_anchored_menu, validate_anchored_menu
 from task_runner.executors.taobao_list_real import (
     CARD_IMAGE_SOURCES_JS, guard_page, risk_widget_visible, selector_search,
@@ -28,11 +29,12 @@ COLOR_EMPTY = '.sell-color-option-image-empty:visible'
 COLOR_ENTRY = '.sell-color-option-image-upload:visible .sell-color-option-image-entry:visible'
 COLOR_BADGE = '.sell-color-option-image-upload:visible .image-count-badge'
 COLOR_PANEL = '.sell-color-option-image-dropdown:visible'
+PANEL_CLOSING_RE = re.compile(r'(?:expandOut|fadeOut)')
 IMAGE_MENU = 'ul.sell-component-material-item-media-operator'
 COLOR_PROP = 'p-1627207'
 SALE_PROP_RE = re.compile(r'^p-[1-9][0-9]*$')
 EXIT_TEXT = '您本次执行的操作未提交生效，确认退出？'
-INPUTS_JS = """es => es.filter(e => !e.closest('.next-drawer')).map(e => ({
+INPUTS_JS = """es => es.filter(e => !e.closest('.next-drawer') && !e.closest('.next-select-search') && e.type !== 'hidden' && e.type !== 'file').map(e => ({
     name:e.name, type:e.type, placeholder:e.placeholder, value:e.value,
     checked:e.checked, disabled:e.disabled
 }))"""
@@ -287,10 +289,11 @@ def expected_mapping(item_id, material, keys):
 
 
 class SkuImageAdapter:
-    def __init__(self, page, item_id, guard=None, log=None):
+    def __init__(self, page, item_id, guard=None, log=None, *, recent=None, confirm_missing=None):
         validate_item_id(item_id, min_item_id_digits=1)
         self.page, self.item_id = page, item_id
         self.guard = guard
+        self._recent, self._confirm_missing = recent, confirm_missing
         self._color_prop = None
         self.log = log or (lambda message: None)
         self.baseline = None
@@ -424,44 +427,55 @@ class SkuImageAdapter:
         return found
 
     async def read(self):
-        await self._check()
-        field = self.page.locator('#sell-field-sku')
-        if await field.count() != 1:
-            fail('未找到唯一 SKU 字段', 'no_entry')
-        if await self.page.locator('.next-drawer:visible').count():
-            fail('存在未关闭的规格抽屉，停止读取主 SKU 结果')
-        model = await read_current_field(self.page, 'sku')
-        rows = await self._visible_rows(self.page)
-        edit = field.get_by_text('编辑规格', exact=True)
-        if rows:
-            route = 'inline'
-            prop = resolve_color_prop(model, prop_name=self._color_prop, visible_names=set(rows))
-            colors = model_colors(model, prop_name=prop)
-            self._check_rows(rows, colors)
-        elif await edit.count() == 1 and await edit.is_visible():
-            route = 'drawer'
-            # 无 img/pix 且非默认属性时，必须从真实带图编辑行取得身份。
-            try:
-                prop = resolve_color_prop(model, prop_name=self._color_prop)
-            except DriverError:
-                common, image_props = _sale_properties(model)
-                if self._color_prop is not None or image_props or COLOR_PROP in common:
-                    raise
-                inputs = await self._inputs()
-                await self._open_drawer()
-                rows = await self._visible_rows(self.drawer)
-                prop = resolve_color_prop(model, visible_names=set(rows))
-                self._check_rows(rows, model_colors(model, prop_name=prop))
-                await self._cancel_drawer()
-                if await read_current_field(self.page, 'sku') != model or await self._inputs() != inputs:
-                    fail('取消规格读取后原 SKU 或表单值发生变化')
-            colors = model_colors(model, prop_name=prop)
-        else:
-            fail('当前 SKU 图片入口未接入；仅支持主页面颜色行或编辑规格抽屉', 'no_entry')
-        self._color_prop = prop
-        return {'entry': True, 'route': route, 'colors': list(colors), 'color_prop': prop,
-                'images': list(colors.values()), 'model': model, 'inputs': await self._inputs(),
-                'sku_inputs': await field.locator('input,textarea').evaluate_all(INPUTS_JS)}
+        try:
+            await self._check()
+            field = self.page.locator('#sell-field-sku')
+            if await field.count() != 1:
+                fail('未找到唯一 SKU 字段', 'no_entry')
+            if await self.page.locator('.next-drawer:visible').count():
+                fail('存在未关闭的规格抽屉，停止读取主 SKU 结果')
+            model = await read_current_field(self.page, 'sku')
+            rows = await self._visible_rows(self.page)
+            edit = field.get_by_text('编辑规格', exact=True)
+            if rows:
+                route = 'inline'
+                prop = resolve_color_prop(model, prop_name=self._color_prop, visible_names=set(rows))
+                colors = model_colors(model, prop_name=prop)
+                self._check_rows(rows, colors)
+            elif await edit.count() == 1 and await edit.is_visible():
+                route = 'drawer'
+                # 无 img/pix 且非默认属性时，必须从真实带图编辑行取得身份。
+                try:
+                    prop = resolve_color_prop(model, prop_name=self._color_prop)
+                except DriverError:
+                    common, image_props = _sale_properties(model)
+                    if self._color_prop is not None or image_props or COLOR_PROP in common:
+                        raise
+                    inputs = await self._inputs()
+                    await self._open_drawer()
+                    rows = await self._visible_rows(self.drawer)
+                    prop = resolve_color_prop(model, visible_names=set(rows))
+                    self._check_rows(rows, model_colors(model, prop_name=prop))
+                    await self._cancel_drawer()
+                    if await read_current_field(self.page, 'sku') != model or await self._inputs() != inputs:
+                        fail('取消规格读取后原 SKU 或表单值发生变化')
+                colors = model_colors(model, prop_name=prop)
+            else:
+                fail('当前 SKU 图片入口未接入；仅支持主页面颜色行或编辑规格抽屉', 'no_entry')
+            self._color_prop = prop
+            return {'entry': True, 'route': route, 'colors': list(colors), 'color_prop': prop,
+                    'images': list(colors.values()), 'model': model, 'inputs': await self._inputs(),
+                    'sku_inputs': await field.locator('input,textarea').evaluate_all(INPUTS_JS)}
+        except DriverError as exc:
+            if exc.kind not in ATTENTION_KINDS and exc.kind not in ('target_mismatch', 'timeout') and not exc.item_failure:
+                raise DriverError(
+                    exc.kind,
+                    str(exc),
+                    exc.screenshot_path,
+                    module=exc.module or 'sku_images',
+                    item_failure=True,
+                ) from exc
+            raise
 
     async def _open_drawer(self):
         edit = self.page.locator('#sell-field-sku').get_by_text('编辑规格', exact=True)
@@ -534,32 +548,22 @@ class SkuImageAdapter:
             return None
         return await self._wait_until(fresh_selector, message='SKU 图片选择器未新建')
 
+    async def _search_wait(self, seconds):
+        await self.page.wait_for_timeout(int(seconds * 1000))
+
     async def _pick_image(self, frame, expected):
-        if getattr(frame, 'name', '') == 'salePropsDropdownMain':
-            box = frame.locator(SELECTOR_IMAGE_SEARCH + ':visible')
-            await self._wait_until(lambda: self._button_ready(box), message='SKU 主图图片搜索框未就绪')
-            await selector_search(self.page, frame, expected['name'].rsplit('.', 1)[0], search_box=box)
-        else:
-            await selector_search(self.page, frame, expected['name'].rsplit('.', 1)[0])
-        await self._check()
-        cards = frame.locator('[class*="PicList_PicturesShow_main-show"]:visible')
-        matches = []
-        for index in range(await cards.count()):
-            card = cards.nth(index)
-            title = card.locator('[class*="tip_title"]')
-            if await title.count() == 1 and (await title.inner_text()).strip() == expected['name']:
-                matches.append(card)
-        if len(matches) != 1:
-            fail('SKU 图片精确标题结果缺失或不唯一：' + expected['name'])
-        card = matches[0]
-        img = card.locator('img')
-        if await img.count() != 1 or image_file_key(await img.get_attribute('src')) != expected['key']:
-            fail('SKU 图片搜索结果与本次预传文件键不一致')
+        box = frame.locator(SELECTOR_IMAGE_SEARCH + ':visible')
+        await self._wait_until(lambda: self._button_ready(box), message='SKU 图片搜索框未就绪')
+        card = await exact_image_card(
+            self.page, frame, box, expected['name'], expected['key'], module='sku_images',
+            file_key=image_file_key, search=selector_search, guard=self._check,
+            wait=self._search_wait, recent=self._recent, confirm_missing=self._confirm_missing)
         await card.click()
+
         async def selected():
             # 仅供独立卡片测试桩；真实页面总有外层定位上下文。
             if not hasattr(self.page, 'locator'):
-                return image_file_key(await img.get_attribute('src')) == expected['key']
+                return image_file_key(await card.locator('img').get_attribute('src')) == expected['key']
             if parse_qs(urlsplit(frame.url).query).get('realTimeSelect') == ['true']:
                 dialog = self.page.locator('.batch-fill-sku-image-dialog:visible')
                 if not await self._unique(dialog):
@@ -728,10 +732,31 @@ class SkuImageAdapter:
         if color not in rows or rows[color]['key'] != expected_key or rows[color].get('image_route') != 'panel':
             fail('SKU 图片面板入口身份已变化')
         trigger = rows[color]['row'].locator(COLOR_ENTRY)
+        panel = self.page.locator(COLOR_PANEL)
+        if hasattr(self.page, 'mouse'):
+            await self.page.mouse.move(0, 0)
+
+        async def settled():
+            if not await panel.count():
+                return True
+            if await trigger.count() != 1 or await trigger.get_attribute('aria-expanded') != 'true':
+                return False
+            cls = await panel.first.get_attribute('class') or ''
+            return not PANEL_CLOSING_RE.search(cls)
+
+        await self._wait_until(settled, message='SKU 旧主图面板未收起')
         await trigger.scroll_into_view_if_needed()
         await trigger.hover()
-        panel = self.page.locator(COLOR_PANEL)
-        await self._wait_until(lambda: self._unique(panel), message='SKU 主图面板未打开')
+
+        async def opened():
+            if not await self._unique(panel):
+                return False
+            if await trigger.count() != 1 or await trigger.get_attribute('aria-expanded') != 'true':
+                return False
+            cls = await panel.get_attribute('class') or ''
+            return not PANEL_CLOSING_RE.search(cls)
+
+        await self._wait_until(opened, message='SKU 主图面板未打开')
         return await self._read_main_panel(color, expected_key)
 
     async def _read_main_panel(self, color, expected_key):
@@ -746,8 +771,8 @@ class SkuImageAdapter:
             fail('SKU 图片面板与当前颜色入口不匹配')
         a, b = await trigger.bounding_box(), await panel.bounding_box()
         if (not a or not b or min(a['width'], a['height'], b['width'], b['height']) <= 0
-                or min(abs(a['x'] - b['x']), abs(a['x'] + a['width'] - b['x'] - b['width'])) > 12
-                or min(abs(a['y'] + a['height'] - b['y']), abs(b['y'] + b['height'] - a['y'])) > 12):
+                or min(a['x'] + a['width'], b['x'] + b['width']) - max(a['x'], b['x']) <= 0
+                or min(abs(a['y'] + a['height'] - b['y']), abs(b['y'] + b['height'] - a['y'])) > 24):
             fail('SKU 图片面板不在当前颜色入口锚点')
         sections = panel.locator(':scope > .dropdown-section')
         main, body = None, None

@@ -54,6 +54,11 @@ window.addEventListener('message',e=>{
 # 在原监听器前设置其闭包 target，复用旧夹具的精确回填/字段保护。
 PANEL_JS=PANEL_JS.replace("window.panelColor='白色';", "window.panelColor='白色';target='白色';")
 NEW_HTML=HTML.replace("table();if(cfg.route==='inline')",PANEL_JS+"\ntable();if(cfg.route==='inline')")
+CLOSING_HTML=(NEW_HTML
+    .replace("function openPanel(entry){",
+             "function openPanel(entry){if(document.querySelector('.sell-color-option-image-dropdown.expandOutUp'))return;")
+    .replace("document.querySelectorAll('.sell-color-option-image-dropdown').forEach(e=>e.remove());window.panelColor=null;",
+             "document.querySelectorAll('.sell-color-option-image-dropdown').forEach(d=>{d.className+=' expandOutUp fadeOutUpSmall';setTimeout(()=>d.remove(),250);});document.querySelectorAll('.sell-color-option-image-entry').forEach(en=>en.setAttribute('aria-expanded','false'));window.panelColor=null;"))
 
 async def main():
  async def sleep(seconds):await asyncio.sleep(0)
@@ -64,6 +69,8 @@ async def main():
    with tempfile.TemporaryDirectory(prefix='sku-panel-local-') as temp:
     for route in ('inline','drawer'):
      await case(browser,Path(temp),route,write_pix=True,html_template=NEW_HTML)
+     await case(browser,Path(temp),route,write_pix=True,html_template=CLOSING_HTML)
+     print('PASS panel closingAnimation',route,flush=True)
      for fault in ('offset','wrongMain','duplicateMain','duplicatePanel','wrongFrame','bodyMutation','lateBody'):
       await case(browser,Path(temp),route,write_pix=True,html_template=NEW_HTML,panel_fault=fault)
       print('PASS panel protection',route,fault,flush=True)

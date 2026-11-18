@@ -18,6 +18,15 @@ class DriverError(Exception):
         self.item_failure = item_failure
 
 
+class MissingPreuploadedError(DriverError):
+    """已预传但在选择器内搜不到对应文件名，供外层单次补传恢复。"""
+
+    def __init__(self, module, missing_names, message=None):
+        self.missing_names = list(missing_names)
+        text = message or ("已预传但选择器搜不到图片，停止点取，不提交：" + "、".join(self.missing_names))
+        super().__init__("deterministic", text, module=module)
+
+
 class PageDriver(Protocol):
     is_fake: bool
 

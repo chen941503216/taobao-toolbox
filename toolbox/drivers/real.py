@@ -32,6 +32,7 @@ from task_runner.executors.taobao_list_real import (
     EDIT_URL, guard_page, risk_widget_visible, required_fields_from_errors,
     sniff_image,
 )
+from task_runner.executors.taobao_video import VIDEO_BLOCK
 from .size_chart_verification import pending_result, confirm_saved, verify_filled, read_save_proof
 from .size_chart_upload import bind_chart_to_page, validate_upload_chart
 from .image_adapter import (IMAGE_CARDS, IMAGE_MODULES, ImagePublisherAdapter,
@@ -44,6 +45,63 @@ from .video_material import prepare_video_material
 
 
 MEDIA_MODULES = IMAGE_PREPARATION_MODULES | frozenset(('video',))
+
+VALIDATION_TEXT_JS = r"""({excludeSelectors = [], excludeCardLabels = []} = {}) => { // toolbox-validation-text
+    const root = document.documentElement && document.documentElement.querySelector('body');
+    if (!root) return '';
+    const norm = s => (s || '').replace(/[*\s]/g, '');
+    const skipLabels = new Set(excludeCardLabels);
+    const visible = el => {
+        for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+            const st = getComputedStyle(cur);
+            if (st.display === 'none' || st.visibility === 'hidden') return false;
+        }
+        return el.getClientRects().length > 0;
+    };
+    const excluded = el => {
+        if (el.closest('script,style,noscript,template,input,textarea,select,option,[contenteditable="true"]')) {
+            return true;
+        }
+        for (const sel of excludeSelectors) {
+            try { if (el.closest(sel)) return true; } catch (e) {}
+        }
+        if (skipLabels.size) {
+            const wrap = el.closest('.sell-component-info-wrapper-wrap');
+            if (wrap) {
+                const lab = wrap.querySelector('.sell-component-info-wrapper-label');
+                if (lab && skipLabels.has(norm(lab.textContent))) return true;
+            }
+        }
+        return false;
+    };
+    const blockOf = el => {
+        let cur = el;
+        while (cur && cur !== root) {
+            const disp = getComputedStyle(cur).display;
+            if (disp && !disp.startsWith('inline') && disp !== 'contents') return cur;
+            cur = cur.parentElement;
+        }
+        return root;
+    };
+    const groups = new Map();
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+        const text = node.nodeValue;
+        if (!text || !text.trim()) continue;
+        const el = node.parentElement;
+        if (!el || excluded(el) || !visible(el)) continue;
+        const block = blockOf(el);
+        if (!groups.has(block)) groups.set(block, []);
+        groups.get(block).push(text);
+    }
+    const lines = [];
+    for (const parts of groups.values()) {
+        const line = parts.join('').replace(/\s+/g, ' ').trim();
+        if (line) lines.push(line);
+    }
+    return lines.join('\n');
+}"""
 
 
 def map_error(exc):
@@ -77,9 +135,13 @@ def operation(fn):
             return result
         except Exception as exc:
             driver = args[0]
-            module = args[1] if len(args) > 1 and args[1] in MEDIA_MODULES else None
+            module = getattr(exc, 'module', None) or (
+                args[1] if len(args) > 1 and isinstance(args[1], str) and args[1] in MEDIA_MODULES else None
+            )
             error = map_error(exc)
-            if module or driver._preuploaded_keys or driver._has_media_expectations():
+            if error.module is None and module is not None:
+                error.module = module
+            if module in MEDIA_MODULES or driver._preuploaded_keys or driver._has_media_expectations():
                 error = await driver._image_failure(error, fn.__name__, module=module)
             if error is exc:
                 raise
@@ -103,6 +165,7 @@ async def wait_publish_ready(page, clock=time.monotonic):
 
 class RealDriver:
     is_fake = False
+    supports_edit_preflight = True
     implemented_modules = frozenset(('size_chart',)) | MEDIA_MODULES
 
     def __init__(self, session=None, *, output_dir=None, status_callback=None,
@@ -124,6 +187,8 @@ class RealDriver:
         self.pending = None
         self.upload_path = ''
         self._submitted = False
+        self._submit_prepared = False
+        self._submit_button = None
         self._smart_discount = None
         self._guides_cleared = False
         self._before_errors = set()
@@ -133,9 +198,12 @@ class RealDriver:
         self._long_image_source = None
         self._old_image_keys = {}
         self.preupload_ledger_path = self.output_dir / 'preupload_ledger.jsonl'
+        self.session_uploaded_receipts = set()
+        self._material_recovery_available = True
         self.run_directory = self.output_dir / 'runs' / uuid4().hex
         self._preuploaded_keys = {}
         self._prepared_image_fingerprints = {}
+        self._prepared_images = {}
         self._preupload_page = None
         self._duplicate_page = None
         self._duplicate_keys = {}
@@ -152,6 +220,7 @@ class RealDriver:
     def set_run_directory(self, path):
         """由引擎指定本次运行目录；台账跨运行保留，截图和暂存按运行隔离。"""
         self.run_directory = own_data_path(path)
+        self.session_uploaded_receipts.clear()
 
     def preparation_uses_page(self, materials):
         return any(module in IMAGE_PREPARATION_MODULES for module in materials)
@@ -170,10 +239,21 @@ class RealDriver:
             raise DriverError('account_mismatch', '店铺身份无法核对或已变化，停止整批')
         self._target()
 
+    async def _guard_image_picker(self):
+        expected = (getattr(getattr(self.session, 'settings', None), 'expected_shop_name', None)
+                    or self.shop_name or '').strip()
+        if expected:
+            await self._guard_media_page()
+        else:
+            self._target()
+            await self._guard()
+
     def _sku_adapter(self):
         if self._sku_adapter_instance is None:
             self._sku_adapter_instance = SkuImageAdapter(
-                self.page, self.item_id, guard=self._guard_media_page, log=self._say)
+                self.page, self.item_id, guard=self._guard_media_page, log=self._say,
+                recent=self._uploaded_this_run,
+                confirm_missing=lambda name, key: self._confirm_image_missing('sku_images', name, key))
         return self._sku_adapter_instance
 
     def _video_adapter(self):
@@ -214,9 +294,19 @@ class RealDriver:
         if await risk_widget_visible(page):
             raise DriverError('captcha', '页面或 iframe 出现验证码/风控元素：请人工处理后继续')
 
-    async def prepare_materials(self, task, materials):
-        """删图前在同一会话的新标签页预传；原预传代码执行所有素材中心动作。"""
-        if self.page is not None or self._preupload_page is not None or self._duplicate_page is not None:
+    async def _prepare_materials_impl(self, task, materials, *, force_names=None):
+        """删图前在同一会话的新标签页预传；强缓存命中直接复用，不额外开页搜库。"""
+        same_unmutated_edit = (
+            not force_names
+            and self.page is not None
+            and self.item_id == task.item_id
+            and not self._submitted
+            and self.expected_chart is None
+            and not self._has_media_expectations()
+        )
+        if ((not same_unmutated_edit and self.page is not None)
+                or self._preupload_page is not None
+                or self._duplicate_page is not None):
             raise DriverError('attention', '上一张操作页尚未关闭，停止准备素材')
         await self.validate_materials(task, {m: value for m, value in materials.items() if m in MEDIA_MODULES})
         self._long_image_source = None
@@ -231,6 +321,7 @@ class RealDriver:
         if not images:
             self._preuploaded_keys = {}
             self._prepared_image_fingerprints = {}
+            self._prepared_images = {}
             self.expected_image_keys = {}
             self._image_fingerprints = {}
             return
@@ -238,22 +329,45 @@ class RealDriver:
         self._image_fingerprints = {}
         self._preuploaded_keys = {}
         self._prepared_image_fingerprints = {}
+        self._prepared_images = {}
         self._duplicate_keys = {}
         # 构造适配器先验证独立路径，不能因环境变量或默认参数读写 scripts 台账。
         uploader = ImagePreuploader(self.preupload_ledger_path,
                                    self.run_directory / 'preupload-staging' / uuid4().hex,
-                                   log=self._say)
+                                   log=self._say, uploaded_receipts=self.session_uploaded_receipts)
+        if not force_names:
+            needs_upload = getattr(uploader, 'needs_upload', None)
+            if callable(needs_upload):
+                try:
+                    must_upload = needs_upload(task.item_id, images)
+                    if not must_upload:
+                        keys = uploader.cached_keys(task.item_id, images)
+                        if 'sku_images' in images:
+                            keys['sku_images'] = uploader.response_keys(task.item_id, 'sku_images', images['sku_images'])
+                        self._preuploaded_keys = keys
+                        self._prepared_image_fingerprints = {m: value.fingerprint for m, value in images.items()}
+                        self._prepared_images = dict(images)
+                        return
+                except Exception as exc:
+                    failure = await self._image_failure(
+                        exc, 'prepare_materials', module=getattr(exc, 'module', None), page=self.page,
+                    )
+                    raise failure from exc
         failure = None
         try:
             self._preupload_page = await self.session.new_page()
             await self.session.ensure_login(self._preupload_page)
             await self._guard_image_page(self._preupload_page)
-            keys = await uploader.prepare(self._preupload_page, task.item_id, images)
+            if force_names:
+                keys = await uploader.prepare(self._preupload_page, task.item_id, images, force_names=force_names)
+            else:
+                keys = await uploader.prepare(self._preupload_page, task.item_id, images)
             if 'sku_images' in images:
                 keys['sku_images'] = uploader.response_keys(task.item_id, 'sku_images', images['sku_images'])
             await self._guard_image_page(self._preupload_page)
             self._preuploaded_keys = keys
             self._prepared_image_fingerprints = {m: value.fingerprint for m, value in images.items()}
+            self._prepared_images = dict(images)
         except Exception as exc:
             failure = await self._image_failure(exc, 'prepare_materials',
                                                 module=getattr(exc, 'module', None), page=self._preupload_page)
@@ -278,7 +392,18 @@ class RealDriver:
         if failure is not None:
             self._preuploaded_keys = {}
             self._prepared_image_fingerprints = {}
+            self._prepared_images = {}
             raise failure
+
+    async def prepare_materials(self, task, materials):
+        return await self._prepare_materials_impl(task, materials)
+
+    async def recover_missing_materials(self, task, materials, missing_names):
+        if self.page is not None or self._preupload_page is not None or self._duplicate_page is not None:
+            raise DriverError('attention', '上一张操作页尚未关闭，停止补传素材')
+        if self._submitted:
+            raise DriverError('unknown', '当前链接已提交，禁止补传')
+        return await self._prepare_materials_impl(task, materials, force_names=list(missing_names))
 
     async def validate_materials(self, task, materials):
         """仅本地检查审核数据和图片，先于任何开页或删除。"""
@@ -466,6 +591,7 @@ class RealDriver:
         if item_id != self.item_id:
             self._preuploaded_keys = {}
             self._prepared_image_fingerprints = {}
+            self._prepared_images = {}
             if self._video_prepared is not None and self._video_prepared['item_id'] != item_id:
                 self._video_prepared = None
         self._sku_adapter_instance = self._video_adapter_instance = None
@@ -476,6 +602,8 @@ class RealDriver:
         self.pending = None
         self.upload_path = ''
         self._submitted = False
+        self._submit_prepared = False
+        self._submit_button = None
         self._guides_cleared = False
         self._before_errors = set()
         try:
@@ -559,6 +687,96 @@ class RealDriver:
         await page.evaluate("document.querySelectorAll('.next-overlay-wrapper.opened').forEach(e => e.remove())")
         await page.wait_for_timeout(300)
 
+    @operation
+    async def preflight_item(self, task, materials, plan):
+        """进入任何删改或素材预传前，在已打开的编辑页做完整只读兼容性 preflight。"""
+        if self.page is None:
+            raise DriverError('add_failed', '没有打开编辑页')
+        self._target()
+        await self._guard()
+        await self.validate_materials(
+            task, {m: value for m, value in materials.items() if m in MEDIA_MODULES or m == 'size_chart'}
+        )
+        from .smart_discount import SmartDiscount
+        choice = plan.get('smart_discount', 'decline')
+        await SmartDiscount(self.page, self._guard_media_page).check(choice)
+        errors = await self._mandatory_messages(
+            exclude_modules=tuple(materials),
+            exclude_smart_discount=(choice == 'decline'),
+        )
+        if errors:
+            raise DriverError('mandatory_fields', '\n'.join(sorted(errors)))
+        executable = {}
+        skipped = {}
+        for module in MODULE_ORDER:
+            if module not in materials:
+                continue
+            material = materials[module]
+            try:
+                if module in IMAGE_MODULES:
+                    await self._image_snapshot(module, strict=False)
+                elif module == 'sku_images':
+                    snapshot = await self._sku_adapter().read()
+                    page_colors = (
+                        snapshot.get('colors')
+                        if 'colors' in snapshot
+                        else [
+                            item['color']
+                            for item in snapshot.get('images', [])
+                            if isinstance(item, dict) and 'color' in item
+                        ]
+                    )
+                    expected_colors = (material.payload or {}).get('colors') or []
+                    missing = set(expected_colors) - set(page_colors)
+                    if missing:
+                        raise DriverError(
+                            'invalid_material',
+                            '素材颜色未精确匹配页面：' + '、'.join(sorted(missing)),
+                            module='sku_images',
+                            item_failure=True,
+                        )
+                elif module == 'video':
+                    before = await self._video_adapter().read()
+                    videos = before.get('videos', [])
+                    types = before.get('types', ['宝贝讲解'] * len(videos))
+                    slots = before.get('slots', 1)
+                    if len(videos) > 1 or any(kind != '宝贝讲解' for kind in types):
+                        raise DriverError(
+                            'no_entry',
+                            '当前只接入一个宝贝讲解视频，其他视频结构须另行探查',
+                            module='video',
+                            item_failure=True,
+                        )
+                    if not slots:
+                        raise DriverError(
+                            'no_entry',
+                            '商品视频没有可用槽位',
+                            module='video',
+                            item_failure=True,
+                        )
+                elif module == 'size_chart':
+                    await self._entry()
+                    self._target()
+                    chart = self._chart(material)
+                    snapshot = await self.page.evaluate(FORM_READER)
+                    self._target()
+                    if snapshot is None:
+                        raise DriverError('mismatch', '商品尺寸表现状无法读取，停止更换', module='size_chart', item_failure=True)
+                    try:
+                        bind_chart_to_page(chart, snapshot)
+                    except ValueError as exc:
+                        raise DriverError('invalid_material', str(exc), module='size_chart', item_failure=True) from exc
+            except DriverError as exc:
+                if exc.module is None:
+                    exc.module = module
+                if exc.kind == 'no_entry' and plan.get('no_entry') == 'skip_note':
+                    skipped[module] = exc
+                    continue
+                raise
+            else:
+                executable[module] = material
+        return executable, skipped
+
     async def _entry(self):
         self._target()
         await self._guard()
@@ -587,7 +805,8 @@ class RealDriver:
             self._old_image_keys[module] = list(snapshot['file_keys'])
             if module in self._preuploaded_keys:
                 snapshot['preuploaded_file_keys'] = list(self._preuploaded_keys[module])
-                snapshot['verification_note'] = self._image_verification_note(module)
+                snapshot['verification_note'] = ('更换前逐槽核对预传回执文件键' if all(self._preuploaded_keys[module])
+                                                 else '预传文件键不完整，禁止更换')
             if module == 'detail':
                 snapshot['replacement'] = '由填写步骤先清空'
             return snapshot
@@ -618,7 +837,7 @@ class RealDriver:
                 self.notes.append('详情页图片：由填写步骤先清空')
                 self._say(self.notes[-1])
                 return
-            adapter = self._image_adapter(module)
+            adapter = self._verified_image_adapter(module)
             if not await self._image_call(adapter._clear_card(IMAGE_CARDS[module][0])):
                 raise DriverError('delete_failed', '图片卡没有删空，停止更换')
             if (await self._image_snapshot(module, strict=False))['count'] != 0:
@@ -631,16 +850,65 @@ class RealDriver:
     def _image_adapter(self, module, material=None):
         return ImagePublisherAdapter(self.page, self.item_id, module, material,
                                      self.run_directory / 'images', log=self._say,
-                                     ledger_path=self.preupload_ledger_path)
+                                     ledger_path=self.preupload_ledger_path,
+                                     expected_keys=self._preuploaded_keys.get(module),
+                                     guard=self._guard_image_picker, recent=self._uploaded_this_run,
+                                     confirm_missing=lambda name, key: self._confirm_image_missing(module, name, key))
 
-    def _image_verification_note(self, module):
-        expected = self._preuploaded_keys.get(module, [])
-        missing = sum(key is None for key in expected)
-        if not missing:
-            return '每张图均按上传响应文件键核对'
-        if missing == len(expected):
-            return '本次核对较弱：所有图片均无上传响应文件键（如查库补记），图片空间里可能有同名副本；以添加后读到的键为准，未完成上传身份核对'
-        return '本次核对较弱：{} 张图无上传响应文件键（如查库补记），图片空间里可能有同名副本；仅这些槽以添加后读到的键为准；其余槽仍逐个核对上传响应'.format(missing)
+    def _uploaded_this_run(self, name, key):
+        return (self.item_id, name, key) in self.session_uploaded_receipts
+
+    def set_material_recovery_available(self, available):
+        self._material_recovery_available = available
+
+    async def _confirm_image_missing(self, module, name, key):
+        if not self._material_recovery_available or self._uploaded_this_run(name, key):
+            return False
+        if self._duplicate_page is not None:
+            raise DriverError('attention', '上一张素材查询页未关闭', module=module)
+        uploader = ImagePreuploader(self.preupload_ledger_path,
+                                   self.run_directory / 'missing-query' / uuid4().hex, log=self._say)
+        found_missing, failure = False, None
+        try:
+            self._duplicate_page = await self.session.new_page()
+            await self.session.ensure_login(self._duplicate_page)
+            await self._guard_image_page(self._duplicate_page)
+            found_missing = await uploader.confirms_missing(self._duplicate_page, module, name)
+        except Exception as exc:
+            error = map_error(exc)
+            if error.kind in ATTENTION_KINDS:
+                failure = error
+        finally:
+            if self._duplicate_page is not None:
+                try:
+                    await self._duplicate_page.close()
+                except Exception as exc:
+                    failure = DriverError(failure.kind if failure else 'attention',
+                                          (str(failure) + '；' if failure else '') + '素材查询页关闭失败：' + str(exc),
+                                          failure.screenshot_path if failure else '', module=module)
+                else:
+                    self._duplicate_page = None
+        if failure is not None:
+            raise failure
+        return found_missing
+
+    @operation
+    async def verify_delete_material(self, module, material):
+        self._verified_image_adapter(module, material)
+
+    def _verified_image_adapter(self, module, material=None):
+        if module not in IMAGE_MODULES:
+            return None
+        material = material if material is not None else self._prepared_images.get(module)
+        expected = self._preuploaded_keys.get(module)
+        if (material is None or not expected or len(expected) != len(material.files)
+                or any(not key or image_file_key(key) != key for key in expected)
+                or self._prepared_image_fingerprints.get(module) != material.fingerprint):
+            raise DriverError('mismatch', '缺少本次素材的完整预传文件键，停止更换', module=module)
+        adapter = self._image_adapter(module, material)
+        if adapter.verified_keys() != expected:
+            raise DriverError('mismatch', '预期文件键与预传回执键不一致', module=module)
+        return adapter
 
     def _image_key_evidence(self, module, actual):
         expected = self.expected_image_keys.get(module, self._preuploaded_keys.get(module))
@@ -741,15 +1009,13 @@ class RealDriver:
         # 直接调用驱动时也不能绕过本地限制；引擎已在开页前做过同样检查。
         from toolbox.models import Task
         await self.validate_materials(Task(self.item_id, self.output_dir), {module: material})
-        expected = self._preuploaded_keys.get(module)
-        if (expected is None or len(expected) != len(material.files)
-                or self._prepared_image_fingerprints.get(module) != material.fingerprint):
-            raise DriverError('deterministic', '本链接图片尚未完成预传，或素材已变化；停止添加')
+        adapter = self._verified_image_adapter(module, material)
+        expected = self._preuploaded_keys[module]
         self._target()
         await self._guard()
         if module in IMAGE_CARDS and (await self._image_snapshot(module, strict=False))['count']:
             raise DriverError('add_failed', '图片卡未完全清空，拒绝添加')
-        result = await self._image_call(self._image_adapter(module, material).upload())
+        result = await self._image_call(adapter.upload())
         snapshot = await self._image_snapshot(module)
         evidence = self._image_key_evidence(module, snapshot['file_keys'])
         if module == 'detail':
@@ -759,32 +1025,13 @@ class RealDriver:
             raise DriverError('add_failed', '图片填入张数不符：{}/{}'.format(result, len(material.files)) + evidence)
         if snapshot['count'] != len(material.files):
             raise DriverError('add_failed', '添加后图片张数不符：{}/{}'.format(snapshot['count'], len(material.files)) + evidence)
-        mismatched = [index for index, (key, actual) in enumerate(zip(expected, snapshot['file_keys']))
-                      if key is not None and key != actual]
-        if mismatched:
-            try:
-                copies = await self._lookup_image_duplicates(module, material)
-            except DriverError as exc:
-                exc.args = (str(exc) + evidence,)
-                raise
-            names = validate_image_names(self.item_id, module, material)
-            if any(snapshot['file_keys'][index] not in copies.get(names[index], []) for index in mismatched):
-                raise DriverError('mismatch', module + ' 添加后文件键与预传上传响应不一致（含槽位顺序），'
-                                  '同名副本证据不足，不提交' + evidence)
-            details = ['第 {} 槽 {}（本次搜索可见 {} 份）'.format(
-                index + 1, names[index], len(copies[names[index]])) for index in mismatched]
-            note = module + '：点到了同名副本：' + '、'.join(details) + '；后续核对及回读以添加后文件键为准'
-            self.notes.append(note)
-            self._say(note)
-        # 已知键仅在严格同名证据通过时接受另一份；缺响应的槽仍沿用原弱核对。
-        self.expected_image_keys[module] = list(snapshot['file_keys'])
+        if snapshot['file_keys'] != expected:
+            raise DriverError('mismatch', module + ' 添加后的文件键或槽位顺序与预传不符' + evidence, module=module)
+        self.expected_image_keys[module] = list(expected)
         self._image_fingerprints[module] = material.fingerprint
         if module == 'long_image':
             self._long_image_source = snapshot['sources'][0]
-        verification_note = self._image_verification_note(module)
-        if mismatched and all(expected):
-            verification_note = '不一致槽已按同名副本证据核对，其余槽按上传响应核对'
-        note = module + '：' + verification_note
+        note = module + '：每张图均按上传响应文件键核对'
         self.notes.append(note)
         self._say(note)
         if self._old_image_keys.get(module) == snapshot['file_keys']:
@@ -794,11 +1041,15 @@ class RealDriver:
 
     async def _saved_long_image_matches(self, snapshot, material):
         """保存可能重写长图键；只认已验收源地址与回读原图的完整内容相同。"""
-        receipts = self._preuploaded_keys.get('long_image')
+        expected_list = self.expected_image_keys.get('long_image', [])
         if (not self._long_image_source or len(material.files) != 1
-                or len(self.expected_image_keys.get('long_image', [])) != 1
-                or not receipts or len(receipts) != 1 or not receipts[0]
-                or image_file_key(self._long_image_source) != self.expected_image_keys['long_image'][0]):
+                or len(expected_list) != 1 or not expected_list[0]
+                or image_file_key(self._long_image_source) != expected_list[0]):
+            return False
+        expected_key = expected_list[0]
+        receipts = self._preuploaded_keys.get('long_image')
+        has_receipt = bool(receipts and len(receipts) == 1 and receipts[0] == expected_key)
+        if not has_receipt:
             return False
         matched = False
         try:
@@ -851,9 +1102,12 @@ class RealDriver:
         return True
 
     async def _verify_images(self, module, material, *, saved=False):
+        self._verified_image_adapter(module, material)
         snapshot = await self._image_snapshot(module)
         expected = self.expected_image_keys.get(module)
-        complete = (expected and material.module == module and material.status == 'ready'
+        complete = (expected and expected == self._preuploaded_keys.get(module)
+                    and len(expected) == len(material.files)
+                    and all(key and image_file_key(key) == key for key in expected) and material.module == module and material.status == 'ready'
                     and self._image_fingerprints.get(module) == material.fingerprint
                     and snapshot['count'] == len(material.files))
         if complete and snapshot['file_keys'] == expected:
@@ -1083,11 +1337,29 @@ class RealDriver:
             return False
         return True
 
-    async def _mandatory_messages(self, text=None):
+    async def _mandatory_messages(self, text=None, *, exclude_modules=(), exclude_smart_discount=False):
         import re
 
+        if text is None:
+            exclude_selectors = ['#sell-field-descRepublicOfSell']
+            if exclude_smart_discount:
+                exclude_selectors.append('#sell-field-storeCoupons')
+            exclude_labels = []
+            for module in exclude_modules:
+                if module in IMAGE_CARDS:
+                    exclude_labels.append(IMAGE_CARDS[module][0])
+                elif module == 'sku_images':
+                    exclude_selectors.append('#sell-field-sku')
+                elif module == 'video':
+                    exclude_selectors.append(VIDEO_BLOCK)
+            evaluated = await self.page.evaluate(
+                VALIDATION_TEXT_JS,
+                {'excludeSelectors': exclude_selectors, 'excludeCardLabels': exclude_labels},
+            )
+            body = evaluated if isinstance(evaluated, str) else await self.page.inner_text('body')
+        else:
+            body = text
         # 读取可见正文。只认明确校验句，不把“必填”标签或影响提示当错误。
-        body = await self.page.inner_text('body') if text is None else text
         lines = [line.strip() for line in body.splitlines() if line.strip()]
         explicit = re.compile(
             r'(?:[^\s:：，,。！？]{1,20}[:：]\s*|[^\s:：，,。！？]{1,20})?'
@@ -1128,8 +1400,30 @@ class RealDriver:
         if errors:
             raise DriverError('mandatory_fields', '\n'.join(sorted(errors)))
 
-    @operation
-    async def submit(self):
+    async def inspect_pending_submit(self):
+        pending, page = self.pending, self.page
+        if pending is None or page is None:
+            return 'unknown'
+        try:
+            if page is not pending.page:
+                return 'unknown'
+            proof = await read_save_proof(page)
+            if (not proof or proof.get('token') != pending.verification_token
+                    or proof.get('url') != pending.edit_url or page.url != pending.edit_url):
+                return 'unknown'
+            if proof.get('clicked') is True:
+                return 'clicked'
+            if proof.get('clicked') is False:
+                return 'unclicked'
+        except Exception:
+            pass
+        return 'unknown'
+
+    async def capture_pending_submit_issue(self, reason):
+        error = await self._image_failure(DriverError('attention', reason), 'save-proof')
+        return error.screenshot_path
+
+    async def _prepare_submit(self):
         self._target()
         await self._guard()
         await self.verify_smart_discount()
@@ -1141,15 +1435,48 @@ class RealDriver:
         if self._before_errors:
             raise DriverError('mandatory_fields', '\n'.join(sorted(self._before_errors)))
         # 保存监听在点击前安装，旧提示不算本次保存。
-        self.pending = await pending_result(self.page, self.expected_chart, self.upload_path, '等待本次保存确认')
+        if self.pending is None:
+            self.pending = await pending_result(self.page, self.expected_chart, self.upload_path, '等待本次保存确认')
+        elif await self.inspect_pending_submit() != 'unclicked':
+            raise DriverError('unknown', '原保存监听已记录点击或已失配，禁止重建监听')
         # 历史来源（H2 已退役同步壳）：taobao_flow.upload(submit=True)，只保留一次点击，绝无补填/重提。
         button = self.page.get_by_role('button', name='提交宝贝信息')
         await button.scroll_into_view_if_needed()
+        self._submit_button = button
+        self._submit_prepared = True
+
+    async def _click_submit(self):
+        if self._submitted:
+            raise DriverError('unknown', '这个编辑副本已经尝试提交，禁止重复提交')
+        if not self._submit_prepared or self._submit_button is None:
+            raise DriverError('add_failed', '提交前检查未完成，拒绝直接点击提交')
+        button = self._submit_button
+        self._submit_button = None
+        self._submit_prepared = False
+        self._target()
+        state = await self.inspect_pending_submit()
         self._submitted = True
+        if state == 'clicked':
+            return  # 保留监听，交给提交收尾读取人工点击证据。
+        if state != 'unclicked':
+            raise DriverError('attention', '点击前保存监听无法核对，未自动点击，需人工确认')
         try:
             await button.click()
         except Exception as exc:
             raise DriverError('unknown', '已尝试提交但点击结果无法确认，必须回读，禁止重提') from exc
+
+    @operation
+    async def prepare_submit(self):
+        return await self._prepare_submit()
+
+    @operation
+    async def click_submit(self):
+        return await self._click_submit()
+
+    @operation
+    async def submit(self):
+        await self._prepare_submit()
+        await self._click_submit()
 
     @operation
     async def confirm_saved(self):
@@ -1204,7 +1531,10 @@ class RealDriver:
             # 历史来源（H2 已退役同步壳）：taobao_flow.upload 演练关闭；只关闭本驱动新建的标签页，不保存。
             await self.page.close()
             self.page = None
+        self._submit_prepared = False
+        self._submit_button = None
         self._sku_adapter_instance = self._video_adapter_instance = None
+        self.pending = None
 
     async def shutdown(self):
         """CLI/拥有会话的调用方在批次结束时释放会话，不影响已有 CDP 标签页。"""

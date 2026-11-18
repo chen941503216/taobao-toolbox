@@ -1,4 +1,7 @@
 """七个模块的纯离线预检，复用上架侧与尺码表侧既有校验。"""
+import hashlib
+import io
+import os
 import json
 import math
 import struct
@@ -12,7 +15,7 @@ from PIL import Image
 from toolbox.compat import setup_legacy_paths
 from toolbox.core.validation import DEFAULT_MIN_ITEM_ID_DIGITS, validate_item_id, validate_min_item_id_digits
 from toolbox.models import MODULE_ORDER, Precheck
-from .naming import FingerprintCache, content_fingerprint, fingerprint_files, image_space_name, video_space_name
+from .naming import FingerprintCache, content_fingerprint, fingerprint_digests, fingerprint_files, image_space_name, video_space_name
 from .order_manifest import natural_key as _natural_key, system_file as _system_file, read_module_order
 from toolbox.gui.data_layout import checked_path
 
@@ -81,33 +84,37 @@ def _choose(root, names, directory, module=None):
 
 
 def _check_image(path, settings):
-    if not path.is_file():
-        raise ValueError("{} 不是可读的图片文件".format(path.name))
+    before = FingerprintCache._signature(path)
     with path.open("rb") as stream:
-        kind = legacy_images.sniff_image(stream.read(12))
-    disguised = legacy_images.disguised_image(path)
-    if disguised or kind not in ("jpeg", "png"):
-        raise ValueError("{} 的真实格式为 {}，只接受 JPG/PNG".format(path.name, disguised or kind or "未知"))
+        def opened_signature():
+            stat = os.fstat(stream.fileno())
+            return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino)
+        if opened_signature() != before:
+            raise ValueError(f"{path.name} 在图片校验期间发生变化，请重新预检")
+        raw = stream.read(settings.max_image_bytes + 1)
+        if opened_signature() != before:
+            raise ValueError(f"{path.name} 在图片校验期间发生变化，请重新预检")
+    if len(raw) > settings.max_image_bytes:
+        raise ValueError(f"{path.name} 超过图片大小上限 {settings.max_image_bytes} 字节")
+    kind = legacy_images.sniff_image(raw[:12])
+    if kind not in ("jpeg", "png"):
+        raise ValueError(f"{path.name} 的真实格式为 {kind or '未知'}，只接受 JPG/PNG")
     if path.suffix.lower() not in (".jpg", ".jpeg", ".png"):
-        raise ValueError("{} 扩展名不是 .jpg/.jpeg/.png".format(path.name))
-    if path.stat().st_size > settings.max_image_bytes:
-        raise ValueError("{} 超过图片大小上限 {} 字节".format(path.name, settings.max_image_bytes))
-    size = legacy_images.image_size(path)
-    if not size or min(size) <= 0:
-        raise ValueError("{} 读不出有效图片尺寸".format(path.name))
-    # 旧函数只查头。用已有 Pillow 依赖确认完整像素可读，避免截断图通过预检。
-    with Image.open(path) as image:
+        raise ValueError(f"{path.name} 扩展名不是 .jpg/.jpeg/.png")
+    with Image.open(io.BytesIO(raw)) as image:
+        width, height = image.size
         image.verify()
-    with Image.open(path) as image:
+    with Image.open(io.BytesIO(raw)) as image:
         image.load()
-    return size
+    if FingerprintCache._signature(path) != before:
+        raise ValueError(f"{path.name} 在图片校验期间发生变化，请重新预检")
+    return width, height, height / width > legacy_images.DETAIL_MAX_RATIO, hashlib.sha256(raw).hexdigest()
 
 
 def _image_check_info(path, settings, cache):
-    def validate():
-        width, height = _check_image(path, settings)
-        return width, height, legacy_images.detail_too_tall(path)
-    return validate() if cache is None else cache.check_image(path, settings.max_image_bytes, validate)
+    if cache is None:
+        return _check_image(path, settings)
+    return cache.check_image(path, settings.max_image_bytes, lambda: _check_image(path, settings))
 
 
 def _images(task, module, settings, cache=None):
@@ -122,11 +129,11 @@ def _images(task, module, settings, cache=None):
                 result.reasons = ["全部图片已在 .order.json 中禁用，跳过"]
                 result.fingerprint = None
             return result
-        result.fingerprint = _files_fingerprint(files, cache)
-        accepted, notes = [], []
+        accepted, notes, ordered, accepted_digests = [], [], [], []
         colors = set()
         for path in files:
-            width, height, too_tall = _image_check_info(path, settings, cache)
+            width, height, too_tall, digest = _image_check_info(path, settings, cache)
+            ordered.append((path.name, digest))
             if module in _RATIOS and abs(width / height - _RATIOS[module]) / _RATIOS[module] > settings.ratio_tolerance:
                 raise ValueError("{} 宽高比不合格（{}×{}，目标 {}，容差 {:.1%}）".format(path.name, width, height, {"images_11": "1:1", "images_34": "3:4", "long_image": "2:3"}[module], settings.ratio_tolerance))
             if module == "detail" and too_tall:
@@ -138,6 +145,8 @@ def _images(task, module, settings, cache=None):
                     raise ValueError("SKU 颜色文件名重复：{}".format(color))
                 colors.add(color.casefold())
             accepted.append(path)
+            accepted_digests.append(digest)
+        result.fingerprint = fingerprint_digests(ordered)
         # 先验证文件，让混入的普通非图片明确报告文件名，不能被张数错误盖住。
         if module in ("images_11", "images_34") and not 1 <= len(files) <= 5:
             raise ValueError("主图必须有 1 至 5 张，当前 {} 张".format(len(files)))
@@ -148,8 +157,9 @@ def _images(task, module, settings, cache=None):
             return result
         result.status = "ready"
         result.payload = {"names": [image_space_name(task.item_id, module, i, path,
-                                  max_stem_length=settings.max_image_name_length, cache=cache)
-                                  for i, path in enumerate(accepted, 1)]}
+                                  max_stem_length=settings.max_image_name_length, digest=accepted_digests[i - 1])
+                                  for i, path in enumerate(accepted, 1)],
+                          "file_sha256s": accepted_digests}
         if module == "sku_images":
             result.payload["colors"] = [path.stem for path in accepted]
         return result

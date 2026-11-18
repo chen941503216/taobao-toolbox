@@ -78,8 +78,12 @@ async def test_pick_image_waits_until_single_confirm_or_focused_batch_row_ready(
     card.children = {'[class*="tip_title"]': title, 'img': image}
     cards = Node()
     cards.nth = lambda index: card
+    box = Node()
+    box.input_value = AsyncMock(return_value='expected')
+    empty = Node(count=lambda: 0)
     frame = SimpleNamespace(url=SELECTOR.replace('false', 'true') if batch else SELECTOR,
-                            locator=lambda selector: cards)
+                            locator=lambda selector: (box if selector.startswith('input') else
+                                                      empty if '[aria-busy=' in selector else cards))
     confirm = Node(count=lambda: int(page.ticks >= 3))
     frame.get_by_role = lambda *args, **kwargs: confirm
     dialog = Node()

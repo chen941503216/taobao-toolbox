@@ -100,7 +100,7 @@ function enqueueWrite({target, action, buildBody = () => ({}), execute = null, o
   const frozen = Object.freeze({...target});
   try { assertWritable(frozen); } catch (error) { return Promise.reject(error); }
   const task = {target:frozen, action, buildBody, execute, onSuccess, opId:uniqueId(), expectedRevision:null};
-  task.promise = new Promise((resolve, reject) => { task.resolve = resolve; task.reject = reject; });
+  Object.assign(task, Promise.withResolvers());
   queue.push(task); message('自动保存已排队…'); pump(); return task.promise;
 }
 async function pump() {
@@ -168,7 +168,7 @@ async function syncTasks() {
     while (queue.length) {
       control.textContent = '等待自动保存…';
       try { await Promise.all(queue.map(task => task.promise)); }
-      catch (error) { throw new Error('同步已取消，自动保存失败。' + error.message); }
+      catch (error) { throw new Error('同步已取消，自动保存失败。' + error.message, { cause: error }); }
       if (state.scope !== scope || csrf !== token) throw new Error('工作区已切换，请在当前工作区重新点同步。');
     }
     const unsaved = state.items.find(row => {
@@ -525,7 +525,7 @@ function renderSetup(row, parent) {
       if (event.relatedTarget !== id && event.relatedTarget !== note) run(saveBinding);
     });
     field.addEventListener('keydown',event => {
-      if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); run(saveBinding); }
+      if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); run(saveBinding); }
     });
   }
   id.addEventListener('paste',event => {
@@ -559,7 +559,7 @@ function renderSetup(row, parent) {
     entries.forEach(entry => results.appendChild(button(`${entry.item_id} · ${entry.title}`, () => bindCatalog(entry.item_id))));
   }
   query.addEventListener('keydown',event => {
-    if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); run(searchCatalog); }
+    if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); run(searchCatalog); }
   });
   bar(box,query,button('搜索本店索引',searchCatalog)); box.appendChild(results);
   bar(box, button('本款按比例自动归位', () => mutate(target, 'auto_organize')), el('span', '仅填充当前无素材的空槽（不覆盖已整理槽位，原片留作参考）', 'hint'));
@@ -1015,7 +1015,7 @@ function renderSKU(row, parent) {
       },
     });
   }
-  skuInput.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); run(addSkuNames); } });
+  skuInput.addEventListener('keydown', event => { if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); run(addSkuNames); } });
   const addBar = el('div', undefined, 'sku-add-bar');
   append(addBar, skuInput, button('添加 SKU 名称', addSkuNames, 'primary'), button('从后台读 SKU', async () => {
     if (!row.bound || !row.item_id) throw new Error('请先在上方绑定本款宝贝 ID，再从后台读取 SKU');
@@ -1188,9 +1188,19 @@ $('crop-confirm').addEventListener('click',() => run(async () => {
   if (!cropSession || !cropSession.ready || !cropSession.box || $('crop-confirm').disabled) return;
   const {target,info,box} = cropSession; $('crop-dialog').close(); cropSession = null; return mutate(target,'size-chart/extract',{source_relpath:info.relpath,crop_box:[...box]});
 }));
-$('crop-cancel').addEventListener('click',() => $('crop-dialog').close());
+if (typeof HTMLButtonElement === 'undefined' || !('commandForElement' in HTMLButtonElement.prototype)) {
+  $('crop-cancel').addEventListener('click', () => $('crop-dialog').close());
+  $('lightbox-close').addEventListener('click', () => $('lightbox-dialog').close());
+}
 $('crop-dialog').addEventListener('close',() => { cropSession = null; $('crop-image').onload = null; $('crop-image').onerror = null; });
-$('lightbox-close').addEventListener('click',() => $('lightbox-dialog').close());
+if (typeof HTMLDialogElement === 'undefined' || !('closedBy' in HTMLDialogElement.prototype)) {
+  $('lightbox-dialog').addEventListener('click', event => {
+    if (event.target !== $('lightbox-dialog')) return;
+    const rect = $('lightbox-dialog').getBoundingClientRect();
+    if (rect.top <= event.clientY && event.clientY <= rect.top + rect.height && rect.left <= event.clientX && event.clientX <= rect.left + rect.width) return;
+    $('lightbox-dialog').close();
+  });
+}
 ['crop-dialog','lightbox-dialog'].forEach(id => $(id).addEventListener('close',() => {
   $(id === 'crop-dialog' ? 'crop-image' : 'lightbox-image').removeAttribute('src');
   const previous = dialogFocus.get(id), target = previous && previous.isConnected ? previous : $('workspace');

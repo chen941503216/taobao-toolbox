@@ -17,6 +17,7 @@ from toolbox.core.validation import DEFAULT_MIN_ITEM_ID_DIGITS, validate_item_id
 from toolbox.models import MODULE_ORDER, Precheck
 from .naming import FingerprintCache, content_fingerprint, fingerprint_digests, fingerprint_files, image_space_name, video_space_name
 from .order_manifest import natural_key as _natural_key, system_file as _system_file, read_module_order
+from .scan import read_organizer_state
 from toolbox.gui.data_layout import checked_path
 
 setup_legacy_paths()
@@ -267,6 +268,12 @@ def precheck_module(task, module, settings=None, hash_cache=None):
         return Precheck(module, "invalid", reasons=[str(exc)])
     if not task.material_dir.is_dir():
         return Precheck(module, "invalid", reasons=["素材目录不存在或不是目录：{}".format(task.material_dir)])
+    try:
+        binding = read_organizer_state(task.material_dir, min_item_id_digits=settings.min_item_id_digits).get('item_id')
+        if binding and binding != task.item_id:
+            raise ValueError('素材目录已绑定宝贝 ID {}，请从整理台重新同步任务'.format(binding))
+    except (OSError, ValueError) as exc:
+        return Precheck(module, "invalid", reasons=[str(exc)])
     if module == "video":
         return _video(task, hash_cache)
     if module == "size_chart":

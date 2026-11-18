@@ -1,4 +1,6 @@
-# taobao-toolbox v0.7.5：淘宝链接优化工具
+# taobao-toolbox v0.7.6：淘宝链接优化工具
+
+> **2026-11-18 v0.7.6：** 包含方案 B 单编辑页流程、连续主图选择、明确上传响应凭据、缺失素材恢复、自动创建图片空间根目录“自动上架”、店铺核对及 SKU 面板关闭动画兼容。并包含智能优惠选项（默认放弃机会）及提交前必填检查；开启优惠须本人在平台同意协议。未扩大真实保存验证范围。
 
 > **2026-11-17 v0.7.5 新流程修复：** SKU 按每个颜色控件识别直达菜单或“主图/上身图”面板，新增面板内主图替换及准确搜索框等待。二姨 TTS 指定商品不提交替换、关闭重开核对已通过，未做真实保存。见 [新旧流程验证](docs/archive/toolbox/修复-SKU新旧面板替换-2026-11-17.md)。
 
@@ -46,10 +48,10 @@ macOS/开发环境：
 维护者在 Windows 使用带 Tk 的独立 Python 3.11 x64 及已安装根依赖的环境，构建免安装目录：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools/build_windows_bundle.ps1 -PythonDir C:\Python311 -Version 0.7.5 -Zip
+powershell -ExecutionPolicy Bypass -File tools/build_windows_bundle.ps1 -PythonDir C:\Python311 -Version 0.7.6 -Zip
 ```
 
-默认从根 `.venv\Lib\site-packages` 取运行依赖；可指定 `-SitePackagesDir`。`-EmbedZip` 可叠加本地 3.11 x64 Embeddable ZIP，仍需完整 PythonDir 提供 Tk/标准库。没有网络下载或自动安装步骤。输出默认 `dist/taobao-toolbox-win64-v0.7.5/`，拒绝覆盖旧产物；自校验通过才交付。构建方法与边界见 [交付说明](docs/archive/toolbox/阶段7-任务包E与A-交付说明.md)。
+默认从根 `.venv\Lib\site-packages` 取运行依赖；可指定 `-SitePackagesDir`。`-EmbedZip` 可叠加本地 3.11 x64 Embeddable ZIP，仍需完整 PythonDir 提供 Tk/标准库。没有网络下载或自动安装步骤。输出默认 `dist/taobao-toolbox-win64-v0.7.6/`，拒绝覆盖旧产物；自校验通过才交付。构建方法与边界见 [交付说明](docs/archive/toolbox/阶段7-任务包E与A-交付说明.md)。
 
 ## 文档导航
 

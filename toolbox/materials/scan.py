@@ -1,6 +1,7 @@
 """从目录或两列表格创建任务，不访问平台。"""
 import csv
 import io
+import json
 import re
 import zipfile
 from pathlib import Path
@@ -9,6 +10,29 @@ from xml.etree.ElementTree import ParseError
 from toolbox.models import ScanResult, Task
 from toolbox.core.validation import (DEFAULT_MIN_ITEM_ID_DIGITS, validate_item_id,
                                      validate_min_item_id_digits)
+from toolbox.gui.data_layout import checked_path
+
+
+ORGANIZER_STATE_FILE = '.organizer_state.json'
+
+
+def read_organizer_state(folder, *, min_item_id_digits=DEFAULT_MIN_ITEM_ID_DIGITS):
+    """读取整理台记录的绑定，可供任务扫描和预检共用。"""
+    path = folder / ORGANIZER_STATE_FILE
+    if not path.exists() and not path.is_symlink():
+        return {}
+    data = json.loads(checked_path(folder, path).read_text(encoding='utf-8'))
+    if (not isinstance(data, dict) or type(data.get('schema_version')) is not int
+            or data['schema_version'] != 1):
+        raise ValueError('整理状态清单格式不合格')
+    item_id = data.get('item_id', '')
+    if not isinstance(item_id, str):
+        raise ValueError('整理状态宝贝 ID 格式不合格')
+    if item_id:
+        validate_item_id(item_id, min_item_id_digits)
+    if not isinstance(data.get('note', ''), str):
+        raise ValueError('整理状态备注格式不合格')
+    return data
 
 
 def _deduplicate(result):
@@ -31,24 +55,29 @@ def scan_root(root, *, min_item_id_digits=DEFAULT_MIN_ITEM_ID_DIGITS):
         result.errors.append("素材根目录不存在或不是目录：{}".format(root))
         return result
     try:
+        state = read_organizer_state(root, min_item_id_digits=min_item_id_digits)
+        if state.get('item_id'):
+            result.tasks.append(Task(state['item_id'], root, state.get('note', '')))
+            return result
         children = sorted(root.iterdir(), key=lambda path: path.name)
         for folder in children:
             if not folder.is_dir():
                 continue
-            match = re.fullmatch(r"([0-9]+)(?:_(.*))?", folder.name)
-            if match is None:
-                result.unrecognized.append(str(folder))
-                result.errors.append("目录 {} 无法识别：名称须为 <宝贝ID> 或 <宝贝ID>_<备注>，ID 后只能是结尾或下划线".format(folder))
-                continue
-            item_id, note = match.groups()
             try:
-                validate_item_id(item_id, min_item_id_digits)
-            except ValueError as exc:
+                state = read_organizer_state(folder, min_item_id_digits=min_item_id_digits)
+                item_id, note = state.get('item_id'), state.get('note', '')
+                if not item_id:
+                    match = re.fullmatch(r"([0-9]+)(?:_(.*))?", folder.name)
+                    if match is None:
+                        raise ValueError('名称须为 <宝贝ID> 或 <宝贝ID>_<备注>，ID 后只能是结尾或下划线')
+                    item_id, note = match.groups()
+                    validate_item_id(item_id, min_item_id_digits)
+            except (OSError, ValueError) as exc:
                 result.unrecognized.append(str(folder))
                 result.errors.append("目录 {} 无法识别：{}".format(folder, exc))
                 continue
             result.tasks.append(Task(item_id, folder, note or ""))
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         result.errors.append("读取素材根目录失败：{}".format(exc))
     return _deduplicate(result)
 

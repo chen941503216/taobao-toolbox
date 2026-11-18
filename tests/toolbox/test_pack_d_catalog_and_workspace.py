@@ -96,18 +96,43 @@ def test_catalog_refuses_symlink_and_hardlink(tmp_path, make_symlink):
 
 def test_bind_draft_scan_and_duplicate_id_conflict(tmp_path):
     ws,item=workspace(tmp_path)
-    image(item/'a.png')
+    original = image(item/'a.png')
+    original_bytes = original.read_bytes()
     entries=[{'item_id':ITEM,'title':'肖邦','outer_id':'A2305','colors':['黑色']}]
     view=ws.inspect_item(item.name,entries)
     assert not view['bound'] and view['candidates'][0]['item_id']==ITEM
     assert view['png_count']==1 and view['loose_count']==1
     assert set(view['modules'])==set(('images_34','images_11','long_image','video','detail','sku_images','size_chart'))
     result=ws.bind_item_id(item.name,ITEM)
-    assert result['folder_name']==ITEM+'_肖邦_新图'
-    assert len(ws.scan_bound_tasks().tasks)==1
+    assert result['folder_name']==item.name and result['item_id']==ITEM
+    assert original.read_bytes() == original_bytes
+    assert ws.scan_bound_tasks().tasks == [Task(ITEM, item, item.name)]
     (ws.root/'另一款').mkdir()
     with pytest.raises(ValueError,match='重复绑定'):ws.bind_item_id('另一款',ITEM)
     with pytest.raises(ValueError):ws.bind_item_id('另一款','../bad')
+
+
+def test_rebind_keeps_legacy_material_path_and_blocks_old_task(tmp_path):
+    from toolbox.materials.scan import scan_root
+
+    new_id = '1234567890987'
+    ws, item = workspace(tmp_path, ITEM+'_旧备注')
+    original = image(item/'主图1x1/a.jpg')
+    original_bytes = original.read_bytes()
+    stale = scan_root(ws.root).tasks[0]
+    assert stale.item_id == ITEM
+    assert precheck_module(stale, 'images_11').status == 'ready'
+
+    bound = ws.bind_item_id(item.name, new_id, note='新备注')
+    assert (bound['folder_name'], bound['item_id'], bound['note']) == (item.name, new_id, '新备注')
+    assert original.read_bytes() == original_bytes
+    task = Task(new_id, item, '新备注')
+    assert ws.scan_bound_tasks().tasks == [task]
+    assert scan_root(ws.root).tasks == [task]
+    assert scan_root(item).tasks == [task]
+    assert precheck_module(task, 'images_11').status == 'ready'
+    blocked = precheck_module(stale, 'images_11')
+    assert blocked.status == 'invalid' and any('重新同步任务' in reason for reason in blocked.reasons)
 
 
 def test_rgba_png_conversion_white_background_backup_and_order_positions(tmp_path):
@@ -133,17 +158,57 @@ def test_conversion_disambiguates_existing_jpg_and_rolls_back_publish_failure(tm
     import toolbox.organizer.workspace as module
     ws,item=workspace(tmp_path,ITEM)
     source=image(item/'a.png');existing=image(item/'a.jpg',color='blue')
-    original=existing.read_bytes()
+    original=existing.read_bytes(); source_bytes=source.read_bytes()
     ws.convert_pngs(item.name)
     assert existing.read_bytes()==original and (item/'a_2.jpg').exists()
+    assert source.read_bytes()==source_bytes
+    ws.convert_pngs(item.name)
+    assert sorted(p.name for p in item.glob('a*.jpg'))==['a.jpg','a_2.jpg']
     source=image(item/'b.png');before=source.read_bytes()
     real=module._blob
-    def failing(path,content):
+    def failing(path,content,**kwargs):
         if path.name=='b.jpg':raise OSError('publish failed')
-        return real(path,content)
+        return real(path,content,**kwargs)
     monkeypatch.setattr(module,'_blob',failing)
     with pytest.raises(OSError):ws.convert_pngs(item.name)
     assert source.read_bytes()==before and not (item/'b.jpg').exists()
+
+
+@pytest.mark.parametrize('competing_write', ['source_read', 'temporary_sync'])
+def test_candidate_copy_does_not_replace_concurrently_created_target(tmp_path, monkeypatch, competing_write):
+    ws, item = workspace(tmp_path, ITEM)
+    source = image(item/'素材原图/新图.jpg')
+    old = image(item/'主图1x1/原槽.jpg', color='blue')
+    target = old.with_name(source.name)
+    original_source, original_slot = source.read_bytes(), old.read_bytes()
+    external = b'written by another process'
+    if competing_write == 'source_read':
+        real_read = Path.read_bytes
+
+        def competing_read(path):
+            if path == source:
+                target.write_bytes(external)
+            return real_read(path)
+
+        monkeypatch.setattr(Path, 'read_bytes', competing_read)
+    else:
+        real_fsync = os.fsync
+
+        def competing_fsync(handle):
+            real_fsync(handle)
+            if not target.exists():
+                target.write_bytes(external)
+
+        monkeypatch.setattr(os, 'fsync', competing_fsync)
+
+    with pytest.raises(ValueError, match='目标已存在'):
+        ws.place_candidates(item.name, [{'relpath': '素材原图/新图.jpg',
+                                        'target_module': 'images_11', 'replace_file': old.name}])
+    monkeypatch.undo()
+    assert target.read_bytes() == external
+    assert old.read_bytes() == original_slot
+    assert source.read_bytes() == original_source
+    assert not list(old.parent.glob('.organizer-*'))
 
 
 @pytest.mark.parametrize('directory', ['主图3x4', pytest.param('3:4主图',
@@ -155,12 +220,28 @@ def test_ratio_recommendations_alias_route_and_manifest_append(tmp_path, directo
     write_order_manifest(item/directory,['old.jpg'])
     view=ws.inspect_item(item.name)
     assert {v['name']:v['recommended_module'] for v in view['loose_files']}=={'square.jpg':'images_11','portrait.jpg':'images_34','long.jpg':'long_image','detail.jpg':'detail'}
+    originals={p:p.read_bytes() for p in item.glob('*.jpg')}
     ws.route_loose_files(item.name)
+    ws.route_loose_files(item.name)
+    assert {p:p.read_bytes() for p in originals}==originals
     assert (item/'主图1x1/square.jpg').exists() and (item/'长图.jpg').exists()
     assert (item/'详情图/detail.jpg').exists()
     if directory != '主图3x4':
         assert not (item/'主图3x4').exists()
     assert read_module_order(item/directory)['ordered_files']==['old.jpg','portrait.jpg']
+
+
+def test_physical_renumber_keeps_original_slot_bytes_and_previous_order(tmp_path):
+    ws, item = workspace(tmp_path, ITEM)
+    slot = image(item/'主图1x1/a.jpg')
+    order = write_order_manifest(slot.parent, ['a.jpg'])
+    slot_bytes, order_bytes = slot.read_bytes(), order.read_bytes()
+    ws.renumber_files(item.name, 'images_11')
+    assert (slot.parent/'01_a.jpg').read_bytes() == slot_bytes
+    archived = {p.name: p.read_bytes() for p in (item/'.originals').iterdir()}
+    assert {data for data in archived.values()} == {slot_bytes, order_bytes}
+    ws.renumber_files(item.name, 'images_11')
+    assert {p.name: p.read_bytes() for p in (item/'.originals').iterdir()} == archived
 
 
 def test_route_duplicate_long_and_format_disguise_refused_before_moving(tmp_path):
@@ -190,8 +271,9 @@ def test_sku_mapping_preserves_jpeg_bytes_and_originals_supports_swap(tmp_path):
     assert a.read_bytes()==bb and b.read_bytes()==ab
     assert sorted(p.read_bytes() for p in (item/'.originals').iterdir())==sorted([ab,bb])
     source=image(item/'原图.png',mode='RGBA',color=(255,0,0,0))
+    original_png=source.read_bytes()
     ws.apply_sku_mapping(item.name,[{'source_relpath':'原图.png','color_name':'复古深灰【现货】'}])
-    assert not source.exists()
+    assert source.read_bytes()==original_png
     assert (item/'SKU图/复古深灰【现货】.jpg').read_bytes().startswith(b'\xff\xd8')
 
 
@@ -285,7 +367,8 @@ def test_sku_mapping_backs_up_same_color_png_and_jpeg_variants(tmp_path):
     ws.apply_sku_mapping(item.name,[{'source_relpath':'新图.jpg','color_name':'黑色'}])
     assert [p.name for p in (item/'SKU图').iterdir()]==['黑色.jpg']
     assert (item/'SKU图/黑色.jpg').read_bytes()==originals[0]
-    assert sorted(p.read_bytes() for p in (item/'.originals').iterdir())==sorted(originals)
+    assert source.read_bytes()==originals[0]
+    assert sorted(p.read_bytes() for p in (item/'.originals').iterdir())==sorted(originals[1:])
     assert precheck_module(Task(ITEM,item),'sku_images').status=='ready'
 
 
@@ -382,8 +465,8 @@ def test_revision_precheck_metadata_webp_sku_and_transparent_chart(tmp_path):
     image(item / '黑色.webp', mode='RGBA', color=(255, 0, 0, 0))
     routed = ws.route_loose_files(ITEM, [{'file': '黑色.webp', 'target_module': 'sku_images', 'color_name': '黑色'}])
     assert routed['revision'] != view['revision'] and (item / 'SKU图/黑色.jpg').exists()
-    assert not (item / '黑色.webp').exists()
-    assert any('_root_' in p.name and p.name.endswith('黑色.webp') for p in (item / '.originals').iterdir())
+    assert (item / '黑色.webp').is_file()
+    assert not (item / '.originals').exists()
     image(item / 'transparent.png', mode='RGBA', color=(0, 0, 0, 0))
     ws.extract_size_chart(ITEM, 'transparent.png')
     with Image.open(item / '尺码表.png') as chart:

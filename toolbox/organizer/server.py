@@ -428,7 +428,8 @@ class OrganizerServer:
                 if action == 'state':
                     reason = self._write_reason()
                     payload = {'space_name': self.space_name, 'root': str(ws.root), 'scope': self.scope,
-                               'csrf_token': self.token, 'write_locked': bool(reason is False or isinstance(reason, str) and reason),
+                               'csrf_token': self.token, 'min_item_id_digits': ws.settings.min_item_id_digits,
+                               'write_locked': bool(reason is False or isinstance(reason, str) and reason),
                                'catalog_count': len(entries), 'active_uploads': [dict(s, received=sorted(s['received'])) for s in self._upload_sessions.values()],
                                'rollback_conflicts': list(self._rollback_conflicts.values()), 'items': ws.list_items(entries)}
                     if fast:

@@ -8,6 +8,7 @@ const INTERNAL = 'application/x-organizer-cards';
 const BATCH_BYTES = 15 * 1024 * 1024;
 let state = null, current = null, csrf = '', refreshSerial = 0, opSerial = 0;
 let pumping = false, refreshing = false, globalBusy = false, errorVisible = false, cropSession = null, draggingModule = '';
+let lastSyncError = '';
 const dialogFocus = new Map();
 const queue = [], drafts = new Map(), histories = new Map(), selections = new Map(), views = new Map(), recovering = new Set();
 function el(tag, text, cls) { const n = document.createElement(tag); if (text !== undefined) n.textContent = text; if (cls) n.className = cls; return n; }
@@ -36,6 +37,7 @@ function swapNode(oldNode, newNode) {
 }
 function image(info, thumbWidth = 320, eager = false) {
   const n = el('img');
+  n.draggable = false;
   if (typeof info.url === 'string' && info.url.startsWith('/image?')) n.src = thumbWidth ? info.url + '&w=' + thumbWidth : info.url;
   n.alt = info.name; n.decoding = 'async'; n.loading = eager ? 'eager' : 'lazy'; return n;
 }
@@ -98,8 +100,8 @@ function enqueueWrite({target, action, buildBody = () => ({}), execute = null, o
   const frozen = Object.freeze({...target});
   try { assertWritable(frozen); } catch (error) { return Promise.reject(error); }
   const task = {target:frozen, action, buildBody, execute, onSuccess, opId:uniqueId(), expectedRevision:null};
-  const promise = new Promise((resolve, reject) => { task.resolve = resolve; task.reject = reject; });
-  queue.push(task); message('自动保存已排队…'); pump(); return promise;
+  task.promise = new Promise((resolve, reject) => { task.resolve = resolve; task.reject = reject; });
+  queue.push(task); message('自动保存已排队…'); pump(); return task.promise;
 }
 async function pump() {
   if (pumping) return;
@@ -152,6 +154,40 @@ async function globalWrite(action, body = {}) {
   catch (error) { if (error.status === 409) await refresh(); throw error; }
   finally { globalBusy = false; }
 }
+async function syncTasks() {
+  const control = $('sync-tasks');
+  if (!state || control.disabled) return;
+  if (lastSyncError && $('message').textContent === lastSyncError) {
+    errorVisible = false;
+    message('');
+  }
+  lastSyncError = '';
+  const scope = state.scope, token = csrf, label = control.textContent;
+  control.disabled = true;
+  try {
+    while (queue.length) {
+      control.textContent = '等待自动保存…';
+      try { await Promise.all(queue.map(task => task.promise)); }
+      catch (error) { throw new Error('同步已取消，自动保存失败。' + error.message); }
+      if (state.scope !== scope || csrf !== token) throw new Error('工作区已切换，请在当前工作区重新点同步。');
+    }
+    const unsaved = state.items.find(row => {
+      const itemView = views.get(identity(scope, row.folder_name));
+      const draft = itemView && itemView.bindingDraft;
+      return draft && (draft.item_id || row.item_id) && (draft.item_id !== row.item_id || draft.note !== row.note);
+    });
+    if (unsaved) throw new Error(`「${unsaved.folder_name}」的宝贝 ID 或备注尚未保存，请核对后再同步。`);
+    control.textContent = '正在同步任务…';
+    const result = await globalWrite('sync_tasks');
+    message(`已同步 ${result.imported} 个任务，请回桌面重新预检。\n${(result.errors || []).join('\n')}`);
+  } catch (error) {
+    lastSyncError = error.message;
+    throw error;
+  } finally {
+    control.textContent = label;
+    control.disabled = false;
+  }
+}
 function applyState(result, selectName = current && current.folder_name) {
   drafts.clear(); histories.clear(); selections.clear(); if (!state || state.scope !== result.scope) views.clear();
   state = result; csrf = result.csrf_token;
@@ -187,9 +223,15 @@ function syncActiveItem() {
     else node.classList.remove('active');
   });
 }
-function selectItem(row) { if (row.error) { message(row.error, true); return; } current = getRow(row.folder_name); if ($('items').children.length) syncActiveItem(); else renderItems(); renderItem(); }
+function setNextPendingStatus(text) {
+  const status = $('next-pending-status');
+  status.textContent = text;
+  status.hidden = !text;
+}
+function selectItem(row) { if (row.error) { message(row.error, true); return; } setNextPendingStatus(''); current = getRow(row.folder_name); if ($('items').children.length) syncActiveItem(); else renderItems(); renderItem(); }
 function renderItems() {
   if (!state) return;
+  setNextPendingStatus('');
   const scroll = $('items').scrollTop; $('items').replaceChildren();
   const labels = {all:'全部',draft:'待绑 ID',invalid:'需处理',ready:'本地检查通过'};
   Array.from($('filter').children).forEach(option => { option.textContent = `${labels[option.value]} (${state.items.filter(row => matchesFilter(row, option.value)).length})`; });
@@ -433,15 +475,96 @@ function renderSetup(row, parent) {
   const summary = el('summary', `${row.folder_name} · ${row.bound ? row.item_id : '待绑 ID'}`); append(summary, el('span','改绑 ID / 开荒工具','badge setup-toggle')); append(box, summary); parent.appendChild(box);
   box.addEventListener('toggle', () => { v.setup = box.open; });
   append(box, el('p',(row.catalog_match || {}).title || '核对本店商品索引后绑定精确宝贝 ID。','hint'));
-  const id = input(row.item_id,'宝贝 ID'), note = input(row.note,'目录备注'); bar(box,id,note,button('绑定 / 修改 ID', () => mutate(target,'bind',{item_id:id.value,note:note.value})));
+  const draft = v.bindingDraft || row;
+  const id = input(draft.item_id,'宝贝 ID'), note = input(draft.note,'目录备注');
+  id.inputMode = 'numeric';
+  id.setAttribute('aria-label','宝贝 ID');
+  note.setAttribute('aria-label','目录备注');
+  const bindingHelp = '粘贴完整 ID 自动绑定。手输后按回车，或离开 ID 和备注输入区保存。';
+  const bindingHint = el('p',bindingHelp,'hint');
+  bindingHint.id = 'binding-hint';
+  bindingHint.setAttribute('role','status');
+  id.setAttribute('aria-describedby', bindingHint.id);
+  const minDigits = state.min_item_id_digits || 9;
+  const validId = value => /^[0-9]+$/.test(value) && value.length >= minDigits;
+  function rememberBinding() {
+    id.removeAttribute('aria-invalid');
+    bindingHint.textContent = bindingHelp;
+    v.bindingDraft = {item_id:id.value.trim(), note:note.value};
+  }
+  async function saveBinding() {
+    const values = v.bindingDraft;
+    if (!values) return;
+    const saved = v.pendingBinding || (sameTarget(target) ? getRow(target.folder_name) : null);
+    if (!saved) return;
+    if (values.item_id === saved.item_id && values.note === saved.note) {
+      if (!v.pendingBinding) delete v.bindingDraft;
+      return;
+    }
+    if (!values.item_id && !saved.item_id) return;
+    if (!validId(values.item_id)) {
+      id.setAttribute('aria-invalid','true');
+      bindingHint.textContent = `请输入至少 ${minDigits} 位纯数字宝贝 ID。`;
+      return;
+    }
+    v.pendingBinding = values;
+    try {
+      await enqueueWrite({target, action:'bind', buildBody:() => values, onSuccess:() => {
+        if (v.bindingDraft && v.bindingDraft.item_id === values.item_id && v.bindingDraft.note === values.note) {
+          delete v.bindingDraft;
+        }
+        return `已绑定宝贝 ID ${values.item_id}。`;
+      }});
+    } finally {
+      if (v.pendingBinding === values) delete v.pendingBinding;
+    }
+  }
+  for (const field of [id,note]) {
+    field.addEventListener('input',rememberBinding);
+    field.addEventListener('blur',event => {
+      if (event.relatedTarget !== id && event.relatedTarget !== note) run(saveBinding);
+    });
+    field.addEventListener('keydown',event => {
+      if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); run(saveBinding); }
+    });
+  }
+  id.addEventListener('paste',event => {
+    const value = event.clipboardData && event.clipboardData.getData('text/plain').trim();
+    if (!value || !validId(value)) return;
+    event.preventDefault();
+    id.value = value;
+    rememberBinding();
+    run(saveBinding);
+  });
+  bar(box,id,note);
+  append(box,bindingHint);
+  function bindCatalog(itemId) {
+    const priorDraft = v.bindingDraft;
+    return enqueueWrite({target, action:'bind', buildBody:() => ({item_id:itemId}), onSuccess:() => {
+      if (v.bindingDraft === priorDraft) delete v.bindingDraft;
+      return `已绑定宝贝 ID ${itemId}。`;
+    }});
+  }
   if (!row.bound) {
-    (row.candidates || []).forEach(entry => bar(box,button(`${entry.item_id} · ${entry.title}`, () => mutate(target,'bind',{item_id:entry.item_id}))));
+    (row.candidates || []).forEach(entry => bar(box,button(`${entry.item_id} · ${entry.title}`, () => bindCatalog(entry.item_id))));
   }
   const query = input(row.note,'搜索本店 ID / 款号 / 标题'), results = el('div', undefined, 'bar search-results');
-  bar(box,query,button('搜索本店索引',async () => { const entries = await api('catalog_search?query=' + encodeURIComponent(query.value) + '&scope=' + encodeURIComponent(target.scope)); results.replaceChildren(); entries.forEach(entry => results.appendChild(button(`${entry.item_id} · ${entry.title}`, () => mutate(target,'bind',{item_id:entry.item_id})))); })); box.appendChild(results);
+  let searchSerial = 0;
+  async function searchCatalog() {
+    const serial = ++searchSerial, text = query.value;
+    const entries = await api('catalog_search?query=' + encodeURIComponent(text) + '&scope=' + encodeURIComponent(target.scope));
+    if (serial !== searchSerial || query.value !== text) return;
+    results.replaceChildren();
+    if (!entries.length) results.appendChild(el('span','本店索引未找到匹配商品。','hint'));
+    entries.forEach(entry => results.appendChild(button(`${entry.item_id} · ${entry.title}`, () => bindCatalog(entry.item_id))));
+  }
+  query.addEventListener('keydown',event => {
+    if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); run(searchCatalog); }
+  });
+  bar(box,query,button('搜索本店索引',searchCatalog)); box.appendChild(results);
   bar(box, button('本款按比例自动归位', () => mutate(target, 'auto_organize')), el('span', '仅填充当前无素材的空槽（不覆盖已整理槽位，原片留作参考）', 'hint'));
   if (row.png_count) {
-    bar(box, el('span', `检测到未转换 PNG ${row.png_count} 张`, 'hint'), button('PNG 转白底真 JPG', () => mutate(target, 'convert')));
+    bar(box, el('span', `检测到 PNG ${row.png_count} 张`, 'hint'), button('PNG 转白底真 JPG', () => mutate(target, 'convert')));
   }
 }
 function status(box, value, badgeText = '', badgeState = value.status) {
@@ -468,7 +591,7 @@ function picker(parent, target, label = '导入图片', options = {}) {
   field.addEventListener('change', () => run(async () => { const files = Array.from(field.files || []); field.value = ''; if (files.length) await upload(target,files,options); })); parent.appendChild(field);
   return button(label, () => field.click());
 }
-function isExternal(event) { return Array.from(event.dataTransfer.types || []).includes('Files'); }
+function isExternal(event) { return !isInternal(event) && Array.from(event.dataTransfer.types || []).includes('Files'); }
 function isInternal(event) { return Array.from(event.dataTransfer.types || []).includes(INTERNAL); }
 function stopDrop(event) { event.preventDefault(); event.stopPropagation(); }
 function dropArea(node, target, options = {}, internalDrop = null, style = 'drop-replace', crossDrop = null) {
@@ -1076,7 +1199,16 @@ $('lightbox-close').addEventListener('click',() => $('lightbox-dialog').close())
 $('search').addEventListener('input',renderItems); $('filter').addEventListener('change',renderItems);
 $('refresh').addEventListener('click',() => run(refresh));
 $('dismiss-message').addEventListener('click',() => { errorVisible = false; message(''); });
-$('next-pending').addEventListener('click',() => { if (!state) return; const rows = visibleItems(), at = rows.findIndex(r => current && r.folder_name === current.folder_name); for (let i = 1; i <= rows.length; i++) { const row = rows[(at + i) % rows.length]; if (!row.error && (!row.bound || needsAttention(row))) { selectItem(row); return; } } message('当前筛选范围内没有下一待处理款。'); });
+$('next-pending').addEventListener('click',() => {
+  if (!state) return;
+  const rows = visibleItems(), at = rows.findIndex(row => current && row.folder_name === current.folder_name);
+  const available = rows.length - (at >= 0 ? 1 : 0);
+  for (let offset = 1; offset <= available; offset++) {
+    const row = rows[(at + offset) % rows.length];
+    if (!row.error && (!row.bound || needsAttention(row))) { selectItem(row); return; }
+  }
+  setNextPendingStatus('当前筛选范围内没有下一待处理款。');
+});
 window.addEventListener('keydown',event => {
   if (!state || !['ArrowUp','ArrowDown'].includes(event.key) || document.querySelector('dialog[open]') || event.target && (['INPUT','SELECT','TEXTAREA'].includes(event.target.tagName) || event.target.isContentEditable)) return;
   const rows = visibleItems().filter(r => !r.error), at = rows.findIndex(r => current && r.folder_name === current.folder_name), next = at < 0 ? 0 : at + (event.key === 'ArrowDown' ? 1 : -1); if (rows[next]) { event.preventDefault(); selectItem(rows[next]); }
@@ -1087,7 +1219,7 @@ $('batch-organize').addEventListener('click',() => run(async () => {
 }));
 $('batch-bind').addEventListener('click',() => run(async () => {
   const r = await globalWrite('batch_bind');
-  message(`批量匹配绑定完成：新绑定 ${r.bound_count} 款，跳过未唯一匹配 ${r.skipped_count} 款` + (r.bound && r.bound.length ? '\n' + r.bound.map(b => `${b.from} → ${b.to}`).join('\n') : ''));
+  message(`批量匹配绑定完成：新绑定 ${r.bound_count} 款，跳过未唯一匹配 ${r.skipped_count} 款` + (r.bound && r.bound.length ? '\n' + r.bound.map(b => `${b.from} → 商品 ${b.item_id}`).join('\n') : ''));
 }));
 $('sync-live-skus').addEventListener('click',() => run(async () => {
   message('正在从后台只读同步已绑商品的 SKU 名称（按安全节奏逐款读取，不会修改线上商品）…');
@@ -1100,7 +1232,7 @@ $('sync-live-skus').addEventListener('click',() => run(async () => {
   message(parts.join('\n'), !!(r.stopped_error || (r.warnings && r.warnings.length)));
 }));
 $('catalog-sync').addEventListener('click',() => run(async () => { const r = await globalWrite('catalog_sync'); message(`本店索引已同步 ${r.imported} 个宝贝。\n${(r.warnings || []).join('\n')}`); }));
-$('sync-tasks').addEventListener('click',() => run(async () => { const r = await globalWrite('sync_tasks'); message(`已同步 ${r.imported} 个任务，请回桌面刷新并重新预检。\n${(r.errors || []).join('\n')}`); }));
+$('sync-tasks').addEventListener('click',() => run(syncTasks));
 $('clear-conflict').addEventListener('click',() => run(async () => { if (confirm('确认已逐项核对冲突路径、正式素材与 .originals/ 留底？解除锁定不会自动修复磁盘文件。')) { await globalWrite('clear_conflict'); errorVisible = false; message('已解除冲突锁定，请重新预检。'); } }));
 $('catalog-file').addEventListener('change',() => run(async () => { const file = $('catalog-file').files[0]; if (!file) return; if (file.size > 16 * 1024 * 1024) throw new Error('商品表不能超过 16MB'); const content = await readBase64(file); const r = await globalWrite('catalog_import',{filename:file.name,content_base64:content}); message(`已导入 ${r.imported} 条。\n${(r.warnings || []).join('\n')}`); $('catalog-file').value = ''; }));
 window.addEventListener('beforeunload',event => { if (queue.length) { event.preventDefault(); event.returnValue = ''; } });

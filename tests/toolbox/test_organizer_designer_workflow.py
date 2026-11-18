@@ -65,6 +65,7 @@ def test_designer_package_detail_alias_and_batch_auto_organize(tmp_path):
     assert len(initial["candidate_pool"]["long_image"]) == 1
     assert len(initial["candidate_pool"]["other"]) == 2
 
+    originals = {p: p.read_bytes() for p in item.rglob('*') if p.is_file()}
     summary = ws.batch_auto_organize()
     assert summary["organized_count"] == 1
     assert summary["organized_folders"] == ["270176 枫糖裤"]
@@ -77,8 +78,9 @@ def test_designer_package_detail_alias_and_batch_auto_organize(tmp_path):
     assert after["modules"]["long_image"]["status"] == "ready"
     assert (item / "长图.jpg").is_file()
     assert after["modules"]["detail"]["status"] == "ready"
-    # 未采纳的原片 1:1 仍保留在备选池，参考原片留在 other，不能阻塞或被误删
-    assert len(after["candidate_pool"]["images_11"]) == 8
+    # 归位写入副本，已使用和未使用的原片都保留在备选池。
+    assert {p: p.read_bytes() for p in originals} == originals
+    assert len(after["candidate_pool"]["images_11"]) == 13
     assert all((item / f"原片_{i}.jpg").is_file() for i in range(1, 9))
     assert (item / "截图.png").is_file()
     assert (item / "高清/1.jpg").is_file()
@@ -125,19 +127,20 @@ def test_over_five_same_dir_not_auto_crammed_and_same_width_custom_detail_group_
     # 同宽详情组自动归入 详情图/（且 PNG 自动转白底真 JPG）
     assert res["modules"]["detail"]["status"] == "ready"
     assert res["modules"]["detail"]["ordered_files"] == ["slice_1.jpg", "slice_2.jpg", "slice_3.jpg", "slice_4.jpg"]
-    assert not (item / "切片/slice_4.png").exists()
-    assert any(p.name.endswith("slice_4.png") for p in (item / ".originals").iterdir())
-    # 超过 5 张同比例 1:1 自动填满前 5 槽，剩余留在 1:1 备选池；长图优先选中 2160.jpg
+    assert (item / "切片/slice_4.png").is_file()
+    with Image.open(item / "切片/slice_4.png") as original, Image.open(item / "详情图/slice_4.jpg") as copy:
+        assert original.size == copy.size and original.mode == "RGBA" and copy.mode == "RGB"
+    # 1:1 自动填满前 5 槽，来源仍留在备选池；长图优先选中 2160.jpg
     assert res["modules"]["images_11"]["status"] == "ready"
     assert len(res["modules"]["images_11"]["ordered_files"]) == 5
-    assert len(res["candidate_pool"]["images_11"]) == 2
+    assert len(res["candidate_pool"]["images_11"]) == 7
     assert res["modules"]["long_image"]["status"] == "ready"
     assert (item / "长图.jpg").is_file()
-    assert [c["name"] for c in res["candidate_pool"]["long_image"]] == ["long_23.jpg"]
+    assert [c["name"] for c in res["candidate_pool"]["long_image"]] == ["2160.jpg", "long_23.jpg"]
 
     # 使用备选图替换第 3 槽主图：原第 3 张保留到 备选/ 并回到 1:1 备选池，位置 #3 不变
     third_name = res["modules"]["images_11"]["ordered_files"][2]
-    swap_cand = res["candidate_pool"]["images_11"][0]["relpath"]
+    swap_cand = res["candidate_pool"]["images_11"][5]["relpath"]
     swapped = ws.place_candidates(item.name, [{
         "relpath": swap_cand,
         "target_module": "images_11",
@@ -154,9 +157,11 @@ def test_over_five_same_dir_not_auto_crammed_and_same_width_custom_detail_group_
         "replace": True,
     }])
     assert swapped_long["modules"]["long_image"]["status"] == "ready"
-    assert (item / "长图.jpg").is_file() and not (item / "高清/long_23.jpg").exists()
+    assert (item / "长图.jpg").is_file() and (item / "高清/long_23.jpg").is_file()
     assert (item / "备选/长图.jpg").is_file()
-    assert [c["relpath"] for c in swapped_long["candidate_pool"]["long_image"]] == ["备选/长图.jpg"]
+    assert {c["relpath"] for c in swapped_long["candidate_pool"]["long_image"]} == {
+        c["relpath"] for c in res["candidate_pool"]["long_image"]
+    } | {"备选/长图.jpg"}
 
 
 def test_place_candidates_rejects_duplicate_and_managed_files_and_supports_webp(tmp_path):
@@ -175,7 +180,47 @@ def test_place_candidates_rejects_duplicate_and_managed_files_and_supports_webp(
     res = ws.place_candidates(item.name, [{"relpath": "pic.webp", "target_module": "long_image"}])
     assert res["modules"]["long_image"]["status"] == "ready"
     assert (item / "长图.jpg").read_bytes().startswith(b"\xff\xd8\xff")
-    assert not (item / "pic.webp").exists()
+    assert (item / "pic.webp").is_file()
+
+
+def test_repeated_manual_slot_replacements_preserve_source_and_full_resolution(tmp_path):
+    root = tmp_path / "materials"
+    item = root / ITEM_ID
+    first = _pic(item / "商品图/1920-1.jpg", (1440, 1920), color="red")
+    second = _pic(item / "商品图/1920-2.jpg", (1440, 1920), color="blue")
+    replacement_sources = {p: p.read_bytes() for p in (first, second)}
+    original = _pic(item / "主图3x4/1.jpg", (1440, 1920), color="green")
+    original_bytes = original.read_bytes()
+    ws = MaterialWorkspace(root)
+    slot = original.name
+    for source in (first, second, first):
+        view = ws.place_candidates(item.name, [{
+            "relpath": source.relative_to(item).as_posix(), "target_module": "images_34", "replace_file": slot,
+        }])
+        slot, = view["modules"]["images_34"]["ordered_files"]
+        target = item / "主图3x4" / slot
+        assert target.read_bytes() == replacement_sources[source]
+        with Image.open(target) as image:
+            assert image.size == (1440, 1920)
+        assert all(p.read_bytes() == data for p, data in replacement_sources.items())
+    assert (item / "备选/1.jpg").read_bytes() == original_bytes
+
+
+def test_png_original_and_verified_jpg_copy_fill_only_one_slot_after_reopen(tmp_path):
+    root = tmp_path / "materials"
+    item = root / ITEM_ID
+    png = _pic(item / "原图.png", (120, 160), kind="PNG")
+    before = png.read_bytes()
+    _pic(item / "原图.jpg", (120, 160), color="red")  # same stem but a different photograph
+    ws = MaterialWorkspace(root)
+    ws.convert_pngs(item.name)
+    ws = MaterialWorkspace(root)
+    view = ws.auto_organize_item(item.name)
+    assert view["png_count"] == 0
+    assert view["modules"]["images_34"]["ordered_files"] == ["原图.jpg", "原图_2.jpg"]
+    assert png.read_bytes() == before
+    (item / "原图_2.jpg").unlink()
+    assert ws.inspect_item(item.name)["png_count"] == 1
 
 
 def test_human_sku_targets_copy_from_above_rename_and_remove(tmp_path):
@@ -272,7 +317,8 @@ def test_size_chart_scan_prefers_detail_only_and_batch_bind_unique_codes(tmp_pat
     ]
     bound = ws.batch_bind_catalog(catalog)
     assert bound["bound_count"] == 1
-    assert bound["bound"] == [{"from": "270176 枫糖裤", "to": "1000000000001_270176 枫糖裤", "item_id": "1000000000001"}]
+    assert bound["bound"] == [{"from": "270176 枫糖裤", "to": "270176 枫糖裤", "item_id": "1000000000001"}]
+    assert (item / "详情/01.jpg").is_file()
     assert (root / "2702 模糊款").is_dir()
     assert (root / "999888 重复款").is_dir()
 
@@ -649,7 +695,7 @@ def test_open_organizer_auto_populates_respects_clear_and_supports_single_item_r
         assert len(row["modules"]["images_34"]["ordered_files"]) == 5
         assert row["modules"]["long_image"]["status"] == "ready"
         assert row["modules"]["detail"]["status"] == "ready"
-        assert len(row["candidate_pool"]["images_11"]) == 5
+        assert len(row["candidate_pool"]["images_11"]) == 10
 
         # 主动清空 1:1 模块后，重新打开或整批归位都不会偷偷回填
         st_clr, _, body_clr = request(srv, "POST", "/api/clear", {
@@ -683,7 +729,9 @@ def test_open_organizer_auto_populates_respects_clear_and_supports_single_item_r
         srow = single_state["items"][0]
         assert srow["folder_name"] == single_root.name
         assert srow["modules"]["images_11"]["ordered_files"] == [f"s{i}.jpg" for i in range(1, 6)]
-        assert [c["relpath"] for c in srow["candidate_pool"]["images_11"]] == ["原片_extra.jpg"]
+        assert [c["relpath"] for c in srow["candidate_pool"]["images_11"]] == [
+            *[f"商品图/s{i}.jpg" for i in range(1, 6)], "原片_extra.jpg"
+        ]
         assert [c["relpath"] for c in srow["candidate_pool"]["other"]] == ["高清/raw.jpg"]
         assert srow["modules"]["detail"]["ordered_files"] == ["x1.jpg", "x2.jpg"]
 
@@ -788,7 +836,7 @@ def test_fast_mode_keepalive_disk_thumb_cache_and_inode_rename_hit(tmp_path, mon
             assert conn.sock.getsockname() == sock_id  # 同一个 keep-alive 连接
             assert open_calls == open_before
 
-            # 3) 通过 /api/place 移动候选图到 主图1x1/，inode 缓存直接命中，0 次重解码
+            # 3) 手动归位保留原图。新副本首次生成缩略图，此后无需重解码。
             cand_url = next(c["url"] for c in state1["items"][0]["candidate_pool"]["images_11"]
                             if c["relpath"] == "原片/cand.jpg")
             conn.request("GET", cand_url + "&w=320", headers=headers)
@@ -801,11 +849,21 @@ def test_fast_mode_keepalive_disk_thumb_cache_and_inode_rename_hit(tmp_path, mon
                 "assignments": [{"relpath": "原片/cand.jpg", "target_module": "images_11"}],
             })
             assert srv1._prewarm_stop.is_set()
-            moved_url = next(f["url"] for f in placed["modules"]["images_11"]["files"] if f["name"] == "cand.jpg")
-            open_mid = open_calls
-            conn.request("GET", moved_url + "&w=320", headers=headers)
+            assert moved_src.read_bytes() == (item / "主图1x1/cand.jpg").read_bytes()
+            copied_url = next(f["url"] for f in placed["modules"]["images_11"]["files"] if f["name"] == "cand.jpg")
+            conn.request("GET", copied_url + "&w=320", headers=headers)
             resp3 = conn.getresponse()
             assert resp3.status == 200 and resp3.read().startswith(b"\xff\xd8")
+            open_mid = open_calls
+            conn.request("GET", copied_url + "&w=320", headers=headers)
+            resp4 = conn.getresponse()
+            assert resp4.status == 200 and resp4.read().startswith(b"\xff\xd8")
+            assert open_calls == open_mid
+            # 原图改名时 inode 未变，仍使用同一份预览缓存。
+            renamed = moved_src.with_name("renamed.jpg")
+            moved_src.rename(renamed)
+            raw, mime = srv1.read_image(f"{item.name}/原片/renamed.jpg", max_width=320)
+            assert mime == "image/jpeg" and raw.startswith(b"\xff\xd8")
             assert open_calls == open_mid
             # 4) Windows 兼容：st_ino==0 (exFAT/SMB) 按路径区分缓存键
             zero_stat = SimpleNamespace(st_dev=0, st_ino=0, st_size=12345, st_mtime_ns=999999)

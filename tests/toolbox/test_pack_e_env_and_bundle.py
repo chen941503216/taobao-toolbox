@@ -348,5 +348,5 @@ def test_real_repository_bundle_keeps_only_sizechart_kernel_and_active_docs():
     assert not any(p.endswith(('/browser.py','/taobao_flow.py')) for p in sizechart)
     assert not any(p.startswith('docs/archive/') for p in files)
     live = list((ROOT / 'docs/toolbox').glob('*.md'))
-    assert {p.name for p in live} == {'使用说明.md','规划书.md','规划书-v3.md','真实页面探查记录.md','交接-剩余工作.md'}
+    assert {p.name for p in live} == {'使用说明.md','图文操作指南.md','规划书.md','规划书-v3.md','真实页面探查记录.md','交接-剩余工作.md'}
     assert sum(p.stat().st_size for p in live) < 200_000

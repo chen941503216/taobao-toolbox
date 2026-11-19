@@ -55,7 +55,7 @@ powershell -ExecutionPolicy Bypass -File tools/build_windows_bundle.ps1 -PythonD
 
 ## 文档导航
 
-- [完整使用说明](docs/toolbox/使用说明.md)、[当前交接与待办](docs/toolbox/交接-剩余工作.md)
+- [图文操作指南（全按钮图解）](docs/toolbox/图文操作指南.md)、[完整使用说明](docs/toolbox/使用说明.md)、[当前交接与待办](docs/toolbox/交接-剩余工作.md)
 - [v3 规划](docs/toolbox/规划书-v3.md)、[线上安全规则](docs/toolbox/规划书.md)
 - [演进日志与专题证据索引](CHANGELOG.md)、[真实页面探查记录](docs/toolbox/真实页面探查记录.md)
 - [Windows 历史验证](docs/archive/toolbox/Windows验证记录.md)、[阶段 7 E 与 A 交付](docs/archive/toolbox/阶段7-任务包E与A-交付说明.md)

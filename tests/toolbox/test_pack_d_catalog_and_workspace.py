@@ -308,19 +308,191 @@ def test_size_chart_candidate_scan_extract_invalidates_old_review(tmp_path):
     assert not list(item.glob('.ocr-*'))
 
 
-def test_chart_status_guides_to_desktop_review_and_detects_screenshot_change(tmp_path):
+def test_chart_status_guides_review_and_detects_screenshot_change(tmp_path):
     from toolbox.materials.precheck import save_reviewed_chart
     ws,item=workspace(tmp_path,ITEM)
-    def status():
-        return ws.inspect_item(item.name)['modules']['size_chart']['review_status']
-    assert status() == '无截图'
+    def chart_mod():
+        return ws.inspect_item(item.name)['modules']['size_chart']
+    assert chart_mod()['review_status'] == '无截图'
+    assert chart_mod()['chart_summary'] is None
     screenshot=image(item/'尺码表.png',(100,100))
-    assert '审核尺码' in status()
+    assert chart_mod()['review_status'] == '待审核尺码表'
     save_reviewed_chart(screenshot,['尺寸','胸围'],[['S','100']])
-    assert status() == '桌面端已审核通过'
+    assert chart_mod()['review_status'] == '已审核通过'
+    assert chart_mod()['chart_summary'] == {'headers': ['尺寸', '胸围'], 'row_count': 1, 'sizes': ['S']}
     image(screenshot,(120,100))
-    assert '审核尺码' in status()
-    assert not hasattr(ws,'recognize_size_chart') and not hasattr(ws,'save_size_chart_review')
+    assert chart_mod()['review_status'] == '待审核尺码表'
+    assert ws.inspect_item(item.name, fast=True)['modules']['size_chart']['review_status'] == '待审核尺码表'
+    assert not hasattr(ws,'save_size_chart_review')
+
+
+def test_workspace_recognize_approve_size_chart_and_batch_convert_pngs(tmp_path):
+    from sizechart.parse_chart import Chart
+    ws, item = workspace(tmp_path, ITEM)
+    screenshot = image(item / '尺码表.png', (120, 100))
+    png_photo = image(item / '主图1x1/a.png', (100, 100), mode='RGBA', color=(255, 0, 0, 0))
+    assert png_photo.exists()
+
+    def fake_ocr(path):
+        c = Chart(['尺寸', '体重'], [['S', '80-90'], ['M', '90-100']])
+        c.suspects.add((1, 1))
+        return c
+
+    ocr = ws.recognize_size_chart(item.name, ocr_parser=fake_ocr)
+    assert ocr['screenshot_name'] == '尺码表.png'
+    assert ocr['headers'] == ['尺寸', '体重']
+    assert ocr['rows'] == [['S', '80-90'], ['M', '90-100']]
+    assert ocr['suspicious_cells'] == [[1, 1]]
+    assert ocr['approved'] is False and ocr['from_saved'] is False
+    assert not (item / '尺码表.json').exists()
+
+    ocr_kg = ws.recognize_size_chart(item.name, force_ocr=True, weight_jin_to_kg=True, ocr_parser=fake_ocr)
+    assert ocr_kg['rows'] == [['S', '40-45'], ['M', '45-50']]
+    assert ocr_kg['processing']['weight_jin_to_kg'] is True
+
+    with pytest.raises(ValueError, match='第一列表头'):
+        ws.approve_size_chart(
+            item.name, screenshot_sha256=ocr['screenshot_sha256'],
+            headers=['尺码', '胸围'], rows=[['S', '90']],
+        )
+    with pytest.raises(ValueError, match='尺码截图已变化'):
+        ws.approve_size_chart(
+            item.name, screenshot_sha256='wrong-sha',
+            headers=['尺寸', '胸围'], rows=[['S', '90']],
+        )
+    assert not (item / '尺码表.json').exists()
+
+    approved = ws.approve_size_chart(
+        item.name, screenshot_sha256=ocr['screenshot_sha256'],
+        headers=['尺寸', '体重'], rows=[['S', '40-45'], ['M', '45-50']],
+        processing=ocr_kg['processing'],
+    )
+    assert approved['modules']['size_chart']['status'] == 'ready'
+    assert approved['modules']['size_chart']['review_status'] == '已审核通过'
+    assert approved['modules']['size_chart']['chart_summary'] == {'headers': ['尺寸', '体重'], 'row_count': 2, 'sizes': ['S', 'M']}
+    assert precheck_module(Task(ITEM, item), 'size_chart').status == 'ready'
+
+    loaded = ws.recognize_size_chart(item.name, ocr_parser=lambda p: pytest.fail('已审核应直接读取，不应重复 OCR'))
+    assert loaded['from_saved'] is True and loaded['approved'] is True
+    assert loaded['rows'] == [['S', '40-45'], ['M', '45-50']]
+
+    summary = ws.batch_convert_pngs()
+    assert summary['converted_count'] == 1 and summary['total_pngs'] == 1
+    assert summary['converted_folders'] == [ITEM]
+    assert summary['skipped_folders'] == [] and summary['errors'] == []
+    assert (item / '主图1x1/a.jpg').is_file() and (item / '尺码表.png').is_file()
+
+
+def test_chart_fast_cache_detects_same_len_mtime_overwrite_and_bad_processing(tmp_path):
+    import hashlib
+    from PIL import PngImagePlugin
+    from toolbox.materials.precheck import save_reviewed_chart
+
+    ws, item = workspace(tmp_path, ITEM)
+    screenshot = item / '尺码表.png'
+    info1 = PngImagePlugin.PngInfo()
+    info1.add_text('tag', 'A' * 32)
+    Image.new('RGB', (100, 100), 'red').save(screenshot, pnginfo=info1)
+    save_reviewed_chart(screenshot, ['尺寸', '胸围'], [['S', '100']])
+
+    first = ws.inspect_item(item.name, fast=True)
+    assert first['modules']['size_chart']['status'] == 'ready'
+    orig_stat = screenshot.stat()
+
+    alt = tmp_path / 'alt.png'
+    info2 = PngImagePlugin.PngInfo()
+    info2.add_text('tag', 'B' * 32)
+    Image.new('RGB', (100, 100), 'red').save(alt, pnginfo=info2)
+    b2 = alt.read_bytes()
+    assert len(b2) == orig_stat.st_size
+    with screenshot.open('r+b') as fh:
+        fh.seek(0)
+        fh.write(b2)
+        fh.truncate()
+    os.utime(screenshot, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+    after_stat = screenshot.stat()
+    assert after_stat.st_size == orig_stat.st_size and after_stat.st_mtime_ns == orig_stat.st_mtime_ns
+
+    second = ws.inspect_item(item.name, fast=True)
+    assert second['modules']['size_chart']['status'] == 'invalid'
+    assert second['modules']['size_chart']['review_status'] == '待审核尺码表'
+
+    # 覆盖越界裁剪参数的 processing 字段，快速检查也必须拒绝
+    review_path = item / '尺码表.json'
+    review_data = {
+        'schema_version': 1,
+        'approved': True,
+        'reviewed_at': '2026-11-22T00:00:00+00:00',
+        'screenshot_sha256': hashlib.sha256(b2).hexdigest(),
+        'headers': ['尺寸', '胸围'],
+        'rows': [['S', '100']],
+        'processing': {'version': 1, 'crop_box': [0, 0, 500, 500], 'weight_jin_to_kg': False},
+    }
+    review_path.write_text(json.dumps(review_data, ensure_ascii=False), encoding='utf-8')
+    third = ws.inspect_item(item.name, fast=True)
+    assert third['modules']['size_chart']['status'] == 'invalid'
+
+    # 历史审核无 processing，截图文件头可读但像素流损坏且哈希匹配时，快速检查必须拒绝
+    corrupt_png = item / '尺码表.png'
+    valid_bytes = screenshot.read_bytes()
+    # 将 IEND 之前最后一个 IDAT 字节改坏但保持文件头、宽高和哈希一致，不依赖 processing 字段
+    iend_at = valid_bytes.rfind(b'IEND')
+    corrupt_bytes = bytearray(valid_bytes)
+    corrupt_bytes[iend_at - 6] ^= 0xFF
+    corrupt_png.write_bytes(bytes(corrupt_bytes))
+    corrupt_sha = hashlib.sha256(bytes(corrupt_bytes)).hexdigest()
+    review_path.write_text(json.dumps({
+        'schema_version': 1,
+        'approved': True,
+        'reviewed_at': '2026-11-22T00:00:00+00:00',
+        'screenshot_sha256': corrupt_sha,
+        'headers': ['尺寸', '胸围'],
+        'rows': [['S', '100']],
+    }, ensure_ascii=False), encoding='utf-8')
+    fourth = ws.inspect_item(item.name, fast=True)
+    assert fourth['modules']['size_chart']['status'] == 'invalid'
+
+
+def test_batch_convert_pngs_reports_skipped_and_readback_failure(tmp_path, make_symlink, monkeypatch):
+    ws, item = workspace(tmp_path, ITEM)
+    image(item / '主图1x1/a.png', (100, 100), mode='RGBA', color=(255, 0, 0, 0))
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    make_symlink(ws.root / '9999999999999', outside)
+
+    original_inspect = ws.inspect_item
+
+    def flaky_inspect(folder_name, *args, **kwargs):
+        if folder_name == ITEM:
+            raise OSError('磁盘回读暂时失败')
+        return original_inspect(folder_name, *args, **kwargs)
+
+    # 先让 list_items 完成检查，只拦截转换提交后的回读
+    list_rows = ws.list_items()
+    monkeypatch.setattr(ws, 'list_items', lambda *a, **kw: list_rows)
+    monkeypatch.setattr(ws, 'inspect_item', flaky_inspect)
+
+    summary = ws.batch_convert_pngs()
+    assert summary['converted_count'] == 1
+    assert summary['total_pngs'] == 1
+    assert summary['converted_folders'] == [ITEM]
+    assert '9999999999999' in summary['skipped_folders']
+    assert any('9999999999999' in err and '跳过' in err for err in summary['errors'])
+    assert any(ITEM in err and '已转换 1 张 PNG' in err for err in summary['errors'])
+
+
+def test_batch_convert_pngs_distinguishes_reused_jpg_from_new_conversion(tmp_path):
+    ws, item = workspace(tmp_path, ITEM)
+    loose_png = image(item / 'photo.png', (60, 60), mode='RGB', color='green')
+    jpg_bytes = ws._jpeg(loose_png)
+    (item / 'photo.jpg').write_bytes(jpg_bytes)
+
+    summary = ws.batch_convert_pngs()
+    assert summary['converted_count'] == 1
+    assert summary['total_pngs'] == 0
+    assert summary['reused_pngs'] == 1
+    assert summary['converted_folders'] == [ITEM]
+    assert summary['errors'] == []
 
 
 @pytest.mark.parametrize('attack',['traversal','absolute','symlink','hardlink','parent_symlink','root_symlink','hidden','review_tmp_link'])
@@ -829,3 +1001,219 @@ def test_only_detail_info_uses_authoritative_tall_rule_even_after_loose_inspecti
     assert calls == []
     assert ws._info(item, source, 'detail')['too_tall'] is True
     assert calls == [source]
+
+
+def _equal_length_png_pair():
+    import io
+    from PIL import PngImagePlugin
+
+    def make_png(size, color, pad_len):
+        buf = io.BytesIO()
+        info = PngImagePlugin.PngInfo()
+        info.add_text('pad', 'x' * pad_len)
+        Image.new('RGB', size, color).save(buf, format='PNG', pnginfo=info)
+        return buf.getvalue()
+
+    base1 = make_png((80, 60), 'red', 100)
+    base2 = make_png((100, 50), 'blue', 100)
+    target_len = max(len(base1), len(base2))
+    png1 = make_png((80, 60), 'red', 100 + (target_len - len(base1)))
+    png2 = make_png((100, 50), 'blue', 100 + (target_len - len(base2)))
+    assert len(png1) == len(png2)
+    return png1, png2
+
+
+def _freeze_chart_stat_on_windows(monkeypatch, chart):
+    from toolbox.materials import naming as naming_module
+
+    monkeypatch.setattr(naming_module, '_reliable_ctime', lambda: False)
+    target_abs = os.path.normcase(os.path.abspath(str(chart)))
+    frozen_stat = chart.lstat()
+    orig_stat = Path.stat
+    orig_lstat = Path.lstat
+    monkeypatch.setattr(
+        Path, 'stat',
+        lambda self, *a, **kw: frozen_stat if os.path.normcase(os.path.abspath(str(self))) == target_abs else orig_stat(self, *a, **kw),
+    )
+    monkeypatch.setattr(
+        Path, 'lstat',
+        lambda self: frozen_stat if os.path.normcase(os.path.abspath(str(self))) == target_abs else orig_lstat(self),
+    )
+
+
+def _write_approved_chart_json(item, screenshot_sha256):
+    (item / '尺码表.json').write_text(
+        json.dumps({
+            'schema_version': 1,
+            'approved': True,
+            'headers': ['尺寸', '衣长'],
+            'rows': [['M', '68']],
+            'reviewed_at': '2026-11-22T12:00:00',
+            'screenshot_sha256': screenshot_sha256,
+        }, ensure_ascii=False),
+        encoding='utf-8',
+    )
+
+
+@pytest.mark.parametrize('fast', [True, False])
+def test_windows_inplace_size_chart_overwrite_with_identical_stat_invalidates_review_cache(tmp_path, monkeypatch, fast):
+    from toolbox.materials.naming import content_fingerprint
+
+    png1, png2 = _equal_length_png_pair()
+    ws, item = workspace(tmp_path, ITEM)
+    chart = item / '尺码表.png'
+    chart.write_bytes(png1)
+    _write_approved_chart_json(item, content_fingerprint(chart))
+    _freeze_chart_stat_on_windows(monkeypatch, chart)
+
+    before = ws.inspect_item(ITEM, fast=fast)
+    assert before['modules']['size_chart']['status'] == 'ready'
+    assert before['modules']['size_chart']['review_status'] == '已审核通过'
+    assert before['modules']['size_chart']['chart_summary'] is not None
+    assert (before['modules']['size_chart']['files'][0]['width'], before['modules']['size_chart']['files'][0]['height']) == (80, 60)
+
+    chart.write_bytes(png2)
+    after = ws.inspect_item(ITEM, fast=fast)
+    assert after['revision'] != before['revision']
+    assert after['modules']['size_chart']['status'] == 'invalid'
+    assert after['modules']['size_chart']['review_status'] == '待审核尺码表'
+    assert after['modules']['size_chart']['chart_summary'] is None
+    assert after['modules']['size_chart']['files'][0]['url'] != before['modules']['size_chart']['files'][0]['url']
+    assert (after['modules']['size_chart']['files'][0]['width'], after['modules']['size_chart']['files'][0]['height']) == (100, 50)
+    assert precheck_module(Task(ITEM, item), 'size_chart').status == 'invalid'
+
+
+@pytest.mark.parametrize('fast', [True, False])
+def test_inspect_item_retries_on_concurrent_size_chart_overwrite_without_caching_torn_view(tmp_path, monkeypatch, fast):
+    from toolbox.materials.naming import content_fingerprint
+
+    png1, png2 = _equal_length_png_pair()
+    ws, item = workspace(tmp_path, ITEM)
+    chart = item / '尺码表.png'
+    chart.write_bytes(png1)
+    _write_approved_chart_json(item, content_fingerprint(chart))
+    _freeze_chart_stat_on_windows(monkeypatch, chart)
+
+    rev1 = ws._revision(item)
+    orig_info = ws._info
+    swapped = [False]
+
+    def swap_during_info(item_dir, path, module=None):
+        if not swapped[0] and module == 'size_chart':
+            swapped[0] = True
+            chart.write_bytes(png2)
+        return orig_info(item_dir, path, module)
+
+    monkeypatch.setattr(ws, '_info', swap_during_info)
+    view = ws.inspect_item(ITEM, fast=fast)
+    assert swapped[0] is True
+    assert view['revision'] != rev1
+    assert view['modules']['size_chart']['status'] == 'invalid'
+    assert view['modules']['size_chart']['review_status'] == '待审核尺码表'
+    assert view['modules']['size_chart']['chart_summary'] is None
+    assert (view['modules']['size_chart']['files'][0]['width'], view['modules']['size_chart']['files'][0]['height']) == (100, 50)
+    assert (ITEM, rev1, fast) not in ws._item_view_cache
+    assert (ITEM, view['revision'], fast) in ws._item_view_cache
+
+    # 连续每次构建期间都变化时，超过重试上限必须报错且不能污染视图缓存
+    ws2, item2 = workspace(tmp_path / 'cont', ITEM)
+    chart2 = item2 / '尺码表.png'
+    chart2.write_bytes(png1)
+    _freeze_chart_stat_on_windows(monkeypatch, chart2)
+    ws2._item_view_cache.clear()
+    orig_inspect = ws2._inspect_disk
+    toggle = [0]
+
+    def mutating_inspect(item_dir, item_id, note, revision, fast=False):
+        res = orig_inspect(item_dir, item_id, note, revision, fast=fast)
+        toggle[0] += 1
+        chart2.write_bytes(png2 if toggle[0] % 2 else png1)
+        return res
+
+    monkeypatch.setattr(ws2, '_inspect_disk', mutating_inspect)
+    with pytest.raises(ValueError, match='持续变化'):
+        ws2.inspect_item(ITEM, fast=fast)
+    assert toggle[0] == 3
+    assert ws2._item_view_cache == {}
+
+
+def test_uppercase_size_chart_png_excluded_from_png_count_and_batch_convert(tmp_path):
+    from toolbox.materials.naming import content_fingerprint
+
+    ws, item = workspace(tmp_path, ITEM)
+    chart = image(item / '尺码表.PNG', (80, 60), color='red')
+    _write_approved_chart_json(item, content_fingerprint(chart))
+    loose = image(item / 'photo.png', (60, 60), color='green')
+
+    view = ws.inspect_item(ITEM)
+    assert view['png_count'] == 1
+    assert [f['name'] for f in view['loose_files']] == [loose.name]
+    assert '尺码表.PNG' not in [c['name'] for group in view['candidate_pool'].values() for c in group]
+
+    summary = ws.batch_convert_pngs()
+    assert summary['total_pngs'] == 1
+    assert summary['errors'] == []
+    assert (item / 'photo.jpg').is_file()
+    assert not (item / '尺码表.jpg').exists()
+    assert chart.is_file()
+    if (item / '尺码表.png').is_file():
+        assert ws.inspect_item(ITEM)['modules']['size_chart']['status'] == 'ready'
+        assert precheck_module(Task(ITEM, item), 'size_chart').status == 'ready'
+
+
+def test_uppercase_size_chart_png_full_flow_on_case_sensitive_volume(tmp_path, monkeypatch):
+    from toolbox.gui.service import ToolboxService
+    from toolbox.materials.precheck import save_reviewed_chart
+
+    ws, item = workspace(tmp_path, ITEM)
+    chart = image(item / '尺码表.PNG', (80, 60), color='red')
+
+    root_abs = os.path.normcase(os.path.abspath(str(item)))
+    orig_exists = Path.exists
+    orig_is_file = Path.is_file
+    orig_is_dir = Path.is_dir
+
+    def exact_case_match(path_obj):
+        path_str = os.path.abspath(str(path_obj))
+        if not (path_str == root_abs or path_str.startswith(root_abs + os.sep)):
+            return None
+        parent = path_obj.parent
+        if not orig_is_dir(parent):
+            return False
+        try:
+            return path_obj.name in os.listdir(parent)
+        except OSError:
+            return False
+
+    monkeypatch.setattr(Path, 'exists', lambda self: orig_exists(self) if exact_case_match(self) is None else exact_case_match(self))
+    monkeypatch.setattr(Path, 'is_file', lambda self: False if exact_case_match(self) is False else orig_is_file(self))
+
+    # 严格区分大小写下：整理台槽位、OCR、审核保存、桌面审核与预检均应完整识别 尺码表.PNG
+    view = ws.inspect_item(ITEM)
+    assert [f['name'] for f in view['modules']['size_chart']['files']] == ['尺码表.PNG']
+    assert view['modules']['size_chart']['review_status'] == '待审核尺码表'
+    assert view['png_count'] == 0 and view['loose_files'] == []
+    assert ws._chart_screenshot(item).name == '尺码表.PNG'
+    from toolbox.compat import setup_legacy_paths
+    setup_legacy_paths()
+    from sizechart.parse_chart import Chart
+    recognized = ws.recognize_size_chart(
+        ITEM,
+        ocr_parser=lambda path: Chart(['尺寸', '衣长'], [['M', '68']]),
+    )
+    assert recognized['screenshot_name'] == '尺码表.PNG'
+    assert recognized['rows'] == [['M', '68']]
+
+    assert ToolboxService._screenshot(Task(ITEM, item)).name == '尺码表.PNG'
+    save_reviewed_chart(item / '尺码表.PNG', ['尺寸', '衣长'], [['M', '68']])
+    assert precheck_module(Task(ITEM, item), 'size_chart').status == 'ready'
+    approved_view = ws.inspect_item(ITEM)
+    assert approved_view['modules']['size_chart']['status'] == 'ready'
+    assert approved_view['modules']['size_chart']['review_status'] == '已审核通过'
+
+    summary = ws.batch_convert_pngs()
+    assert summary['total_pngs'] == 0
+    assert not (item / '尺码表.jpg').exists()
+
+    ws.clear_module(ITEM, 'size_chart')
+    assert not (item / '尺码表.PNG').exists() and not (item / '尺码表.json').exists()

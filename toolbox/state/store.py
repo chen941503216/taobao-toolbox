@@ -8,7 +8,7 @@ from pathlib import Path
 
 from toolbox.compat import sanitize
 from toolbox.core.validation import DEFAULT_MIN_ITEM_ID_DIGITS, validate_item_id, validate_min_item_id_digits
-from toolbox.models import MODULE_ORDER, STATUS_LABELS, Task
+from toolbox.models import MODULE_ORDER, STATUS_LABELS, Task, parse_expected_modules
 
 
 def timestamp():
@@ -54,6 +54,9 @@ def safe_data(value, redact_tables=True):
 
 def dump(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+STAGE_UNKNOWN_ERROR_TYPES = frozenset(("captcha", "slider", "login_expired", "account_mismatch", "attention"))
 
 
 class StateStore:
@@ -198,6 +201,8 @@ class StateStore:
             raise ValueError("请选择不重复且已登记的任务")
         if set(item_ids).intersection(self.unresolved_submissions()):
             raise ValueError("存在未解决提交意图，必须先登记核查结论，不能删除任务绕过")
+        if set(item_ids).intersection(self.unknown_stage_attentions()):
+            raise ValueError("存在提交阶段未明的历史告警，必须先登记核查结论，不能删除任务绕过")
         now = timestamp()
         with self.connection:
             for item_id in item_ids:
@@ -347,6 +352,150 @@ class StateStore:
     def unresolved_submissions(self):
         return {item["item_id"]: item for item in self.submission_history()
                 if not item.get("submission_resolved") and not item["manually_resolved"]}
+
+    @staticmethod
+    def _is_skip_placeholder(item):
+        if item.get("unprocessed"):
+            return True
+        # 兼容旧版 _skip_attention() 落库后、_finish_item() 前中断留下的裸占位记录。
+        return (
+            item.get("status") == "attention"
+            and item.get("counted") is False
+            and item.get("submission_started") is None
+            and not item.get("finished_at")
+            and not item.get("error_type")
+            and not item.get("reason")
+            and not item.get("action")
+            and item.get("attempts") is None
+        )
+
+    def unknown_stage_attentions(self):
+        """最近非占位跳过运行记录中，缺少 submission_started 且尚未人工核销的历史告警。"""
+        rows = self.connection.execute("""
+            SELECT ri.* FROM run_items AS ri
+            JOIN runs AS run ON run.run_id=ri.run_id
+            ORDER BY run.rowid, ri.rowid
+        """)
+        resolved = {(r[0], r[1]) for r in self.connection.execute(
+            "SELECT run_id,item_id FROM submission_resolutions")}
+        last_real = {}
+        for row in rows:
+            item = self._unpack(row)
+            if self._is_skip_placeholder(item):
+                continue
+            last_real[item["item_id"]] = item
+        return {
+            item_id: item
+            for item_id, item in last_real.items()
+            if (item.get("status") == "attention"
+                and item.get("submission_started") is None
+                and item.get("error_type") in STAGE_UNKNOWN_ERROR_TYPES
+                and not item.get("submission_resolved")
+                and (item["run_id"], item_id) not in resolved)
+        }
+
+    def resolve_target(self, item_id, *, unresolved_map=None, attention_modules=None, unknown_stage_map=None):
+        """统一计算待人工登记的目标批次、完整涉及模块集合及是否允许登记 saved。"""
+        unresolved = (self.unresolved_submissions() if unresolved_map is None else unresolved_map).get(item_id)
+        unknown_stage = (self.unknown_stage_attentions() if unknown_stage_map is None else unknown_stage_map).get(item_id)
+        if attention_modules is None:
+            attention = [m for m in self.list_modules(item_id) if m["status"] == "attention"]
+        else:
+            attention = [m for m in attention_modules if m.get("status") == "attention"]
+        if unresolved is None and unknown_stage is None and not attention:
+            return None
+        if unresolved is not None:
+            modules, all_valid = parse_expected_modules(unresolved.get("expected_modules"))
+            if not modules and attention:
+                modules = [{"module": m["module"], "fingerprint": m.get("fingerprint", "")} for m in attention]
+                can_save = False
+            else:
+                can_save = all_valid
+            return {
+                "run_id": unresolved["run_id"],
+                "source_run_id": unresolved["run_id"],
+                "modules": modules,
+                "module_names": [m["module"] for m in modules],
+                "can_save": can_save,
+                "has_source": True,
+                "stage_unknown": False,
+            }
+        if unknown_stage is not None:
+            order_pos = {m: idx for idx, m in enumerate(MODULE_ORDER)}
+            modules = [{"module": m["module"], "fingerprint": m.get("fingerprint", "")} for m in attention]
+            modules.sort(key=lambda entry: order_pos.get(entry["module"], len(MODULE_ORDER)))
+            return {
+                "run_id": unknown_stage["run_id"],
+                "source_run_id": unknown_stage["run_id"],
+                "modules": modules,
+                "module_names": [m["module"] for m in modules],
+                "can_save": False,
+                "has_source": False,
+                "stage_unknown": True,
+            }
+        source = None
+        history = self.submission_history(item_id)
+        if history and not history[-1]["manually_resolved"]:
+            candidate = history[-1]
+            cand_modules, _ = parse_expected_modules(candidate.get("expected_modules"))
+            expected_names = {m["module"] for m in cand_modules}
+            if (expected_names
+                    and {m["module"] for m in attention}.issubset(expected_names)
+                    and all(m.get("source_run_id") == candidate["run_id"] for m in attention)):
+                source = candidate
+        if source is not None:
+            actual_run_id = source["run_id"]
+            modules, all_valid = parse_expected_modules(source.get("expected_modules"))
+            if not modules and attention:
+                modules = [{"module": m["module"], "fingerprint": m.get("fingerprint", "")} for m in attention]
+                can_save = False
+            else:
+                can_save = all_valid
+        else:
+            raw_run_ids = [m.get("source_run_id") for m in attention]
+            if attention and all(isinstance(rid, str) and bool(rid.strip()) for rid in raw_run_ids):
+                unique_run_ids = {rid.strip() for rid in raw_run_ids}
+                actual_run_id = next(iter(unique_run_ids)) if len(unique_run_ids) == 1 else None
+            else:
+                actual_run_id = None
+            modules = [{"module": m["module"], "fingerprint": m.get("fingerprint", "")} for m in attention]
+            can_save = False
+        order_pos = {m: idx for idx, m in enumerate(MODULE_ORDER)}
+        modules.sort(key=lambda entry: order_pos.get(entry["module"], len(MODULE_ORDER)))
+        return {
+            "run_id": actual_run_id,
+            "source_run_id": source["run_id"] if source else None,
+            "modules": modules,
+            "module_names": [m["module"] for m in modules],
+            "can_save": can_save,
+            "has_source": source is not None,
+            "stage_unknown": False,
+        }
+
+    def resolve_targets(self, tasks=None, modules=None, unresolved=None, unknown_stage=None):
+        """批量构建快照内所有存在未解决提交、提交阶段未明告警或待人工模块的登记目标。"""
+        unresolved_map = self.unresolved_submissions() if unresolved is None else unresolved
+        unknown_stage_map = self.unknown_stage_attentions() if unknown_stage is None else unknown_stage
+        all_modules = self.list_modules() if modules is None else modules
+        attention_by_item = {}
+        for row in all_modules:
+            if row.get("status") == "attention":
+                attention_by_item.setdefault(row.get("item_id", ""), []).append(row)
+        item_ids = set(unresolved_map) | set(unknown_stage_map) | {iid for iid in attention_by_item if iid}
+        if tasks is not None:
+            known = {task.item_id if hasattr(task, "item_id") else task["item_id"] for task in tasks}
+            item_ids &= known
+        targets = {}
+        for item_id in sorted(item_ids):
+            target = self.resolve_target(
+                item_id,
+                unresolved_map=unresolved_map,
+                attention_modules=attention_by_item.get(item_id, []),
+                unknown_stage_map=unknown_stage_map,
+            )
+            if target is not None:
+                targets[item_id] = target
+        return targets
 
     def apply_manual_action(self, item_id, modules, action, reason, outcome=None, source_run_id=None):
         """引擎持运行锁调用；状态、人工结论和审计事件原子写入。"""

@@ -13,7 +13,7 @@
 ## 六步闭环
 
 1. 确认模式与目标店铺空间，加载本店任务、登录档案和商品索引。
-2. 加载原始素材目录，在本地 Web 整理台完成花名绑 ID、PNG 转 JPG、比例分流、拖拽排序、SKU 映射与尺码截图提取；回到 Tk 桌面端「审核尺码」完成 OCR、逐格确认、删行列/撤销。
+2. 加载原始素材目录，在本地 Web 整理台完成花名绑 ID、PNG 转 JPG、比例分流、拖拽排序、SKU 映射、尺码截图提取与尺码表 OCR 识别核对并保存（桌面端「一键审核待审尺码表」仍保留为可选入口）。
 3. 选择启用模块与演练/逐品确认/自动方案，查看终态素材预检。
 4. 确认自检店铺后运行；同一链接所有模块处理完只提交一次。
 5. 按既定节奏挂机；单品业务异常安全关页，风控、掉登及回读异常停批并按配置通知。
@@ -62,7 +62,7 @@ powershell -ExecutionPolicy Bypass -File tools/build_windows_bundle.ps1 -PythonD
 
 `toolbox/` 是工具箱；`sizechart-tool/` 仅保留尺码 OCR/表格/模板及纯校验内核，独立 GUI、命令行生成器和同步上传入口已退役；`services/`、`packages/`、`scripts/` 保留旧页面函数及新品跑批；`tests/toolbox/` 为离线回归。更新时替换程序目录，保留数据根目录、各店登录档案与台账。原命令行跑批及开发环境说明如下。
 
-CLI 默认状态库为 `fake/state.sqlite3`；真实模式必须显式指定 `real/shops/<shop_id>/state.sqlite3` 与非空 `--expected-shop-name`（若店铺空间已登记或已绑定，还须匹配注册表与绑定店铺名），不能使用旧根库或模拟库。Web 候选扫描与桌面 OCR 共用一个后台线程，识别期间禁止开跑、切店或改素材。过程文档已归档到 `docs/archive/`，当前页面事实与历史证据分区阅读。交付见 [H1](docs/archive/阶段8-任务包H1-交付说明.md)、[H2](docs/archive/阶段8-任务包H2-交付说明.md)。
+CLI 默认状态库为 `fake/state.sqlite3`；真实模式必须显式指定 `real/shops/<shop_id>/state.sqlite3` 与非空 `--expected-shop-name`（若店铺空间已登记或已绑定，还须匹配注册表与绑定店铺名），不能使用旧根库或模拟库。Web 候选扫描、Web 页内尺码 OCR 与桌面 OCR 共用一个后台线程，识别期间禁止开跑、切店或改素材。过程文档已归档到 `docs/archive/`，当前页面事实与历史证据分区阅读。交付见 [H1](docs/archive/阶段8-任务包H1-交付说明.md)、[H2](docs/archive/阶段8-任务包H2-交付说明.md)。
 
 ---
 

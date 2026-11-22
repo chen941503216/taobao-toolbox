@@ -19,6 +19,25 @@ def test_service_opens_local_html_via_injected_opener_and_exports_diagnostics(se
     assert opened['path'] == result['visual_report_path']
     from pathlib import Path
     opener.assert_called_once_with(Path(opened['path']).as_uri())
+
+    opener.reset_mock()
+    item_id = result['items'][0]['item_id']
+    assert f'id="item-{item_id}"' in Path(opened['path']).read_text(encoding='utf-8')
+    res_anchored = cmd(service, 'open_visual_report', run_id=result['run_id'], item_id=item_id)
+    assert res_anchored['anchored'] is True
+    opener.assert_called_once_with(Path(opened['path']).as_uri() + '#item-' + item_id)
+
+    # 历史旧版画报没有 id="item-..." 锚点时，不拼接无效 fragment 且明确返回 anchored=False
+    opener.reset_mock()
+    legacy_path = service.data_path / 'runs' / result['run_id'] / 'visual_report.html'
+    legacy_path.write_text('<html><body><article>旧版画报</article></body></html>', encoding='utf-8')
+    res_legacy = cmd(service, 'open_visual_report', run_id=result['run_id'], item_id=item_id)
+    assert res_legacy['anchored'] is False and res_legacy['item_id'] == item_id
+    opener.assert_called_once_with(legacy_path.as_uri())
+
+    with pytest.raises(ValueError, match='宝贝编号不合法'):
+        cmd(service, 'open_visual_report', run_id=result['run_id'], item_id='../bad')
+
     bundle = cmd(service, 'export_diagnostics', path=str(tmp_path / 'service.zip'))
     assert Path(bundle['path']).is_file()
 

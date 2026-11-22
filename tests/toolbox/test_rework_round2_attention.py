@@ -157,5 +157,38 @@ async def test_round2_pre_submit_close_intervention_records_reason_and_stops(tmp
         assert reason in result["items"][0]["reason"]
         assert any(event["type"] == "attention" and event["item_id"] == A
                    and reason in event["message"] and event["error_type"] == "captcha"
-                   and event["action"] == "close"
+                   and event["action"] == "close" and event["submission_started"] is False
+                   for event in store.list_events(result["run_id"]))
+
+
+@pytest.mark.asyncio
+async def test_round2_post_submit_close_intervention_marks_submission_started(tmp_path):
+    plan = default_plan()
+    plan["run_mode"] = "auto"
+    for module in MODULE_ORDER:
+        plan["modules"][module]["enabled"] = module == "images_11"
+    initial = {A: {module: "旧内容:" + module for module in MODULE_ORDER}}
+    driver = FakeDriver(initial=initial, faults=[
+        Fault("close", "captcha", item_id=A, message="提交后关页遇到验证码", screenshot_path="/tmp/post-close.png"),
+    ])
+    now = [datetime(2026, 11, 11, 9)]
+
+    async def sleep(seconds):
+        now[0] += timedelta(seconds=seconds)
+
+    with StateStore(tmp_path / "state.sqlite3") as store:
+        engine = Engine(
+            driver, store,
+            prechecker=lambda task: {
+                module: Precheck(module, "ready", fingerprint="new-" + module)
+                for module in MODULE_ORDER
+            },
+            sleep=sleep, clock=lambda: now[0], random_uniform=lambda low, high: low,
+            lock_path=tmp_path / "run.lock", run_dir=tmp_path / "runs",
+        )
+        result = await engine.run_batch([Task(A, "."), Task(B, ".")], plan)
+        assert A in store.unresolved_submissions()
+        assert any(event["type"] == "attention" and event["item_id"] == A
+                   and event["action"] == "close" and event["error_type"] == "captcha"
+                   and event["submission_started"] is True
                    for event in store.list_events(result["run_id"]))

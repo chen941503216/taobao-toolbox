@@ -23,14 +23,16 @@ from urllib.parse import quote
 
 from PIL import Image, ImageOps
 
+from toolbox.compat import setup_legacy_paths
 from toolbox.core.validation import validate_item_id
 from toolbox.gui.data_layout import checked_path, atomic_json
-from toolbox.materials.naming import FingerprintCache, _IMAGE_CODES
+from toolbox.materials import naming as _naming
+from toolbox.materials.naming import FingerprintCache, _IMAGE_CODES, content_fingerprint
 from toolbox.materials.order_manifest import (ORDERED_MODULES, inspect_module_order, natural_key,
     renumber_ordered_files, system_file, validate_filename, _schema, _disk,
     OrganizerRollbackError, file_signature)
 from toolbox.materials.precheck import (MaterialPrechecker, MaterialSettings, _FOLDERS, _RATIOS,
-    _choose, _review_data, legacy_images, legacy_video)
+    _choose, _image_check_info, _review_data, find_root_entries, legacy_images, legacy_video)
 from toolbox.materials.scan import ORGANIZER_STATE_FILE, read_organizer_state
 from toolbox.models import MODULE_ORDER, Precheck, Task, ScanResult
 from .catalog import search_catalog
@@ -39,6 +41,9 @@ from .catalog import search_catalog
 IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.webp')
 LONG_NAMES = ('长图.jpg', '长图.png', '长图.jpeg', '竖图.jpg')
 CHART_NAMES = ('尺码表.png', '尺码表.jpg')
+_CHART_NAMES_FOLD = frozenset(name.casefold() for name in CHART_NAMES)
+_LONG_NAMES_FOLD = frozenset(name.casefold() for name in LONG_NAMES)
+_MANAGED_ROOT_FOLD = _LONG_NAMES_FOLD | _CHART_NAMES_FOLD
 KEYWORDS = ('尺码', '尺寸', '号型', '身高', '体重', '胸围', '腰围', '臀围', '肩宽',
             '衣长', '袖长', '裙长', '裤长', '摆围', '均码')
 CLEARABLE_MODULES = ('images_34', 'images_11', 'detail', 'sku_images', 'long_image', 'size_chart')
@@ -59,6 +64,34 @@ KNOWN_ITEM_SUBDIRS = frozenset(
 
 class UploadAnchorConflict(RuntimeError):
     pass
+
+
+def _strict_file_signature(path):
+    try:
+        stat = Path(path).lstat()
+    except FileNotFoundError:
+        return None
+    return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino
+
+
+def _reliable_ctime():
+    # Windows Python 3.11 中 st_ctime_ns 是创建时间，原地等长同 mtime 覆写须用内容摘要兜底。
+    return os.name != 'nt' and _naming._reliable_ctime()
+
+
+def _is_root_chart(item, path):
+    return path.parent == item and path.name.casefold() in _CHART_NAMES_FOLD
+
+
+def _is_root_managed(item, path):
+    return path.parent == item and path.name.casefold() in _MANAGED_ROOT_FOLD
+
+
+def _validate_review_identity(identity):
+    if (not isinstance(identity, dict) or set(identity) != {'sha256'}
+            or (identity['sha256'] is not None and (not isinstance(identity['sha256'], str) or not identity['sha256']))):
+        raise ValueError('尺码表审核身份格式不合格')
+    return {'sha256': identity['sha256']}
 
 
 def _revision_guard(method):
@@ -259,7 +292,7 @@ class MaterialWorkspace:
         if ((self.root / SKU_TARGETS_FILE).is_file()
                 or (self.root / ORGANIZER_STATE_FILE).is_file()
                 or (self.root / '尺码表.json').is_file()
-                or any((self.root / n).is_file() for n in LONG_NAMES + CHART_NAMES)
+                or any(p.is_file() for p in find_root_entries(self.root, LONG_NAMES + CHART_NAMES))
                 or (self.root / '视频.mp4').is_file()):
             return True
         subdirs, root_images = [], []
@@ -432,11 +465,15 @@ class MaterialWorkspace:
         stat = path.stat()
         relative = path.relative_to(item).as_posix()
         image_rel = (item.name + '/' + relative) if item == self.root else path.relative_to(self.root).as_posix()
+        chart_digest = content_fingerprint(path) if (module == 'size_chart' and not _reliable_ctime()) else ''
+        version_token = '{}_{}_{}_{}'.format(stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
+        if chart_digest:
+            version_token += '_' + chart_digest[:12]
         result = {'name': path.name, 'relpath': relative, 'bytes': stat.st_size,
-                  'url': '/image?path=' + quote(image_rel, safe='') + '&v={}_{}'.format(stat.st_mtime_ns, stat.st_size),
+                  'url': '/image?path=' + quote(image_rel, safe='') + '&v=' + version_token,
                   'width': None, 'height': None, 'format': '', 'ratio_ok': False, 'too_tall': False}
         try:
-            key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ino, module == 'detail')
+            key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino, module == 'detail', chart_digest)
             with self._cache_lock:
                 info = self._image_info_cache.get(key)
             if info is None:
@@ -450,7 +487,8 @@ class MaterialWorkspace:
                         pass  # 损坏/不支持的 EXIF 只回退到文件头尺寸。
                 info = (width, height, kind, legacy_images.detail_too_tall(path) if module == 'detail' else False)
                 after = path.stat()
-                if (after.st_size, after.st_mtime_ns, after.st_ino) == key[1:4]:
+                if ((after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_dev, after.st_ino) == key[1:6]
+                        and (not chart_digest or content_fingerprint(path) == chart_digest)):
                     with self._cache_lock:
                         if len(self._image_info_cache) >= 4096:
                             self._image_info_cache.pop(next(iter(self._image_info_cache)))
@@ -506,7 +544,7 @@ class MaterialWorkspace:
         pool = {'images_34': [], 'images_11': [], 'long_image': [], 'detail_groups': [], 'other': []}
         managed_dirs = {item / n for names in _FOLDERS.values() for n in names
                         if (item / n).exists() or (item / n).is_symlink()}
-        managed_root = set(LONG_NAMES + CHART_NAMES)
+        managed_root = _MANAGED_ROOT_FOLD
         groups = {}
 
         def visit_dir(directory, rel_dir, depth):
@@ -527,7 +565,7 @@ class MaterialWorkspace:
                     self._path(entry)
                     if entry.relative_to(item).as_posix() in converted_pngs:
                         continue
-                    if directory == item and entry.name in managed_root:
+                    if directory == item and entry.name.casefold() in managed_root:
                         continue
                     if entry.suffix.lower() in IMAGE_EXTENSIONS:
                         groups.setdefault(rel_dir, []).append(entry)
@@ -667,10 +705,16 @@ class MaterialWorkspace:
                     raise ValueError('只有尺码截图，没有审核结果，请先人工审核')
                 if not images:
                     raise ValueError('缺少审核时使用的尺码截图，请恢复截图并重新审核')
-                self._fast_header_image(images[0])
+                _, _, _, digest = _image_check_info(images[0], self.settings, self.prechecker.hash_cache)
                 data = json.loads(review.read_text(encoding='utf-8'))
                 _review_data(data)
+                if 'processing' in data:
+                    setup_legacy_paths()
+                    from sizechart.image_crop import corrected_image, validate_processing
+                    validate_processing(data['processing'], corrected_image(images[0]).size)
                 if not isinstance(data.get('screenshot_sha256'), str) or not data.get('screenshot_sha256'):
+                    raise ValueError('尺码截图在审核后已变化或指纹缺失，请重新审核')
+                if digest != data.get('screenshot_sha256'):
                     raise ValueError('尺码截图在审核后已变化或指纹缺失，请重新审核')
                 result.status, result.reasons, result.files = 'ready', [], files
                 result.payload = {'headers': data['headers'], 'rows': data['rows'],
@@ -753,9 +797,20 @@ class MaterialWorkspace:
                         value['catalog_colors'] = []
                 elif module in ('long_image', 'size_chart'):
                     names = LONG_NAMES if module == 'long_image' else CHART_NAMES
-                    value['files'] = [self._info(item, item / n, module) for n in names if (item / n).is_file()]
+                    value['files'] = [self._info(item, p, module) for p in find_root_entries(item, names) if p.is_file() or p.is_symlink()]
                     if module == 'size_chart':
-                        value['review_status'] = '桌面端已审核通过' if check.status == 'ready' else '已提取，待回桌面端「审核尺码」识别确认' if value['files'] else '无截图'
+                        value['review_status'] = ('已审核通过' if check.status == 'ready' else
+                                                  '待审核尺码表' if value['files'] else '无截图')
+                        if check.status == 'ready' and isinstance(check.payload, dict):
+                            rows = check.payload.get('rows') or []
+                            headers = check.payload.get('headers') or []
+                            value['chart_summary'] = {
+                                'headers': list(headers),
+                                'row_count': len(rows),
+                                'sizes': [str(r[0]) for r in rows[:8] if r],
+                            }
+                        else:
+                            value['chart_summary'] = None
                 elif module == 'video':
                     value['files'] = [{'name': p.name, 'bytes': p.stat().st_size} for p in check.files]
             except (OSError, ValueError) as exc:
@@ -767,10 +822,10 @@ class MaterialWorkspace:
             modules[module] = value
         loose = [self._info(item, p) for p in sorted(item.iterdir(), key=natural_key)
                  if p.is_file() and not system_file(p) and p.suffix.lower() in IMAGE_EXTENSIONS
-                 and p.name not in LONG_NAMES + CHART_NAMES]
+                 and not _is_root_managed(item, p)]
         state = self._read_organizer_state(item)
         converted_pngs = self._current_png_copies(item, state)
-        pngs = [p for p in self._images(item) if p.suffix.lower() == '.png' and p.name != '尺码表.png'
+        pngs = [p for p in self._images(item) if p.suffix.lower() == '.png' and not _is_root_chart(item, p)
                 and p.relative_to(item).as_posix() not in converted_pngs]
         candidate_pool = self._scan_candidate_pool(item, converted_pngs)
         cleared_modules = sorted(state['cleared_modules'])
@@ -784,22 +839,27 @@ class MaterialWorkspace:
     def inspect_item(self, folder_name, catalog_entries=(), *, fast=None):
         item = self._item(folder_name)
         item_id, note = self._binding(item)
-        revision = self._revision(item)
         use_fast = self._is_fast() if fast is None else bool(fast)
-        cache_key = (item.name, revision, use_fast)
-        with self._cache_lock:
-            cached = self._item_view_cache.get(cache_key)
-            if cached is not None:
-                self._item_view_cache.move_to_end(cache_key)
-                view = copy.deepcopy(cached)
-            else:
-                view = None
-        if view is None:
-            view = self._inspect_disk(item, item_id, note, revision, fast=use_fast)
+        view = None
+        for _ in range(3):
+            revision = self._revision(item)
+            cache_key = (item.name, revision, use_fast)
             with self._cache_lock:
-                while len(self._item_view_cache) >= 512:
-                    self._item_view_cache.popitem(last=False)
-                self._item_view_cache[cache_key] = copy.deepcopy(view)
+                cached = self._item_view_cache.get(cache_key)
+                if cached is not None:
+                    self._item_view_cache.move_to_end(cache_key)
+                    view = copy.deepcopy(cached)
+                    break
+            candidate = self._inspect_disk(item, item_id, note, revision, fast=use_fast)
+            if self._revision(item) == revision:
+                view = candidate
+                with self._cache_lock:
+                    while len(self._item_view_cache) >= 512:
+                        self._item_view_cache.popitem(last=False)
+                    self._item_view_cache[cache_key] = copy.deepcopy(view)
+                break
+        if view is None:
+            raise ValueError('素材目录在检查期间持续变化，请稍后刷新重试')
         match = next((e for e in catalog_entries if e['item_id'] == item_id), None)
         colors = list(match.get('colors', [])) if match else []
         view['catalog_match'] = match
@@ -829,10 +889,19 @@ class MaterialWorkspace:
                 if system_file(path) and path.name not in ('.order.json', SKU_TARGETS_FILE, ORGANIZER_STATE_FILE):
                     continue
                 if path.is_file():
-                    if path.stat().st_nlink > 1:
-                        self._path(path)
-                    records.append((relative.as_posix(), file_signature(path),
-                                    path.read_bytes().hex() if path.name in ('.order.json', '尺码表.json', SKU_TARGETS_FILE, ORGANIZER_STATE_FILE) else None))
+                    try:
+                        if path.stat().st_nlink > 1:
+                            self._path(path)
+                        if path.name in ('.order.json', '尺码表.json', SKU_TARGETS_FILE, ORGANIZER_STATE_FILE):
+                            content_token = path.read_bytes().hex()
+                        elif depth == 1 and path.name.casefold() in _CHART_NAMES_FOLD and not _reliable_ctime():
+                            content_token = content_fingerprint(path)
+                        else:
+                            content_token = None
+                        sig = _strict_file_signature(path)
+                    except FileNotFoundError:
+                        continue
+                    records.append((relative.as_posix(), sig, content_token))
                 elif path.is_dir():
                     if path.is_symlink():
                         self._path(path, directory=True)
@@ -871,15 +940,27 @@ class MaterialWorkspace:
 
     def scan_bound_tasks(self):
         scan, groups = ScanResult(), {}
-        single = self.single_item_mode
-        for row in self.list_items():
-            if row.get('error'):
-                scan.errors.append(row['error'])
-            elif row['bound']:
-                material_dir = self.root if single else self.root / row['folder_name']
-                groups.setdefault(row['item_id'], []).append(Task(row['item_id'], material_dir, row['note']))
+        if self.single_item_mode:
+            folders = [self.root] if not system_file(self.root) else []
+        else:
+            folders = []
+            for folder in sorted(self.root.iterdir(), key=natural_key):
+                if system_file(folder):
+                    continue
+                if not folder.is_dir() and not folder.is_symlink():
+                    continue
+                folders.append(folder)
+        for folder in folders:
+            try:
+                item = self._item(folder.name)
+                item_id, note = self._binding(item)
+            except (OSError, ValueError) as exc:
+                scan.errors.append(str(exc))
+                continue
+            if item_id:
+                groups.setdefault(item_id, []).append(Task(item_id, item, note))
             else:
-                scan.unrecognized.append(row['folder_name'])
+                scan.unrecognized.append(folder.name)
         for item_id, tasks in groups.items():
             if len(tasks) != 1:
                 scan.errors.append('重复宝贝ID {}，相关目录均未导入'.format(item_id))
@@ -963,18 +1044,23 @@ class MaterialWorkspace:
     @_revision_guard
     def convert_pngs(self, folder_name, files=None, *, expected_revision=None):
         item = self._item(folder_name)
-        sources = [self._source(item, n) for n in files] if files is not None else [p for p in self._images(item) if p.suffix.lower() == '.png' and p.name != '尺码表.png']
+        self._convert_pngs_core(item, files=files)
+        return self.inspect_item(item.name)
+
+    def _convert_pngs_core(self, item, files=None):
+        sources = ([self._source(item, n) for n in files] if files is not None
+                   else [p for p in self._images(item) if p.suffix.lower() == '.png' and not _is_root_chart(item, p)])
         if len(set(sources)) != len(sources) or any(p.suffix.lower() != '.png' for p in sources):
             raise ValueError('请选择不重复的 PNG 文件')
         managed_dirs = {item / name for names in _FOLDERS.values() for name in names}
         copies = self._current_png_copies(item, self._read_organizer_state(item))
         plans, used, rewrites = [], {}, {}
         new_copies = []
+        reused_count = 0
         for source in sources:
             if source.relative_to(item).as_posix() in copies:
                 continue
-            managed = (source.parent in managed_dirs or
-                       source.parent == item and source.name in LONG_NAMES + CHART_NAMES)
+            managed = source.parent in managed_dirs or _is_root_managed(item, source)
             if managed and source.parent != item and (source.parent / '.order.json').exists():
                 state = inspect_module_order(source.parent)
                 if state['warnings'] and not state['untracked_files']:
@@ -987,6 +1073,7 @@ class MaterialWorkspace:
                                  and p.is_file() and self._path(p).read_bytes() == content), None)
                 if existing is not None:
                     new_copies.append((source, existing, original_sig))
+                    reused_count += 1
                     continue
             names = used.setdefault(source.parent, {p.name.casefold() for p in source.parent.iterdir()})
             target = self._unique(source.with_suffix('.jpg'), names)
@@ -995,6 +1082,8 @@ class MaterialWorkspace:
                 rewrites.setdefault(source.parent, {})[source.name] = target.name
             if not managed:
                 new_copies.append((source, target, original_sig))
+        if not plans and not new_copies:
+            return 0, 0
         with self._transaction(item) as tx:
             for source, target, content, managed in plans:
                 if managed:
@@ -1010,7 +1099,7 @@ class MaterialWorkspace:
                     copies[source.relative_to(item).as_posix()] = [target.relative_to(item).as_posix(),
                                                                    list(original_sig), list(target_sig)]
                 self._update_organizer_state(tx, item, png_copies=copies)
-        return self.inspect_item(item.name)
+        return len(plans), reused_count
 
     @_revision_guard
     def route_loose_files(self, folder_name, assignments=None, *, expected_revision=None):
@@ -1040,10 +1129,12 @@ class MaterialWorkspace:
             extension = '.jpg' if kind == 'WEBP' or module == 'sku_images' else source.suffix.lower()
             if module == 'long_image':
                 target = item / ('长图' + extension)
-                existing_long = [item / n for n in LONG_NAMES if (item / n).exists()]
-                if automatic and existing_long == [target] and self._path(target).read_bytes() == source.read_bytes():
+                existing_long = find_root_entries(item, LONG_NAMES)
+                if (automatic and len(existing_long) == 1
+                        and existing_long[0].name.casefold() == target.name.casefold()
+                        and self._path(existing_long[0]).read_bytes() == source.read_bytes()):
                     continue
-                if existing_long or any(t.parent == item and t.name in LONG_NAMES for _, t, _ in plans):
+                if existing_long or any(t.parent == item and t.name.casefold() in _LONG_NAMES_FOLD for _, t, _ in plans):
                     raise ValueError('已有长图，请人工确认，未覆盖')
             elif module in ORDERED_MODULES:
                 folder = self._module_folder(item, module)
@@ -1227,12 +1318,12 @@ class MaterialWorkspace:
             color = self._color_name(mapping['color_name'])
             source = self._source(item, mapping['source_relpath'])
             if copy_sources:
-                if source.name in CHART_NAMES:
+                if _is_root_chart(item, source):
                     raise ValueError('尺码表截图不能直接作为 SKU 来源')
                 if color.casefold() in seen:
                     raise ValueError('本次映射存在重复颜色')
             else:
-                if source.parent not in (item, folder) or source.name in LONG_NAMES + CHART_NAMES:
+                if source.parent not in (item, folder) or _is_root_managed(item, source):
                     raise ValueError('SKU 来源只允许 SKU图 或散落图')
                 if color.casefold() in seen or source in sources:
                     raise ValueError('本次映射存在重复颜色或重复源文件')
@@ -1293,7 +1384,7 @@ class MaterialWorkspace:
             source = self._source(item, relpath)
             if source in seen_sources:
                 raise ValueError('不能重复归位同一张图片：' + relpath)
-            if any(d in source.parents for d in managed_dirs) or (source.parent == item and source.name in LONG_NAMES + CHART_NAMES):
+            if any(d in source.parents for d in managed_dirs) or _is_root_managed(item, source):
                 raise ValueError('只能归位未入槽的候选图片：' + relpath)
             seen_sources.add(source)
             with Image.open(source) as image:
@@ -1307,7 +1398,7 @@ class MaterialWorkspace:
             content = None if direct_move else (source.read_bytes() if kind == 'JPEG' and orientation in (None, 1) else self._jpeg(source))
             if module == 'long_image':
                 replace_long = bool(assignment.get('replace'))
-                existing_long = [self._path(item / n) for n in LONG_NAMES if (item / n).exists()]
+                existing_long = [self._path(p) for p in find_root_entries(item, LONG_NAMES)]
                 if long_planned or (existing_long and not replace_long):
                     raise ValueError('已有长图，请先清空或用单图替换')
                 if existing_long and replace_long:
@@ -1525,7 +1616,7 @@ class MaterialWorkspace:
                 if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS:
                     detail_files.append(p)
         paths = detail_files if detail_files else [
-            p for p in self._images(item) if p.parent == item and p.name not in LONG_NAMES + CHART_NAMES]
+            p for p in self._images(item) if p.parent == item and not _is_root_managed(item, p)]
         candidates = []
         for path in paths:
             info = self._info(item, path)
@@ -1558,6 +1649,153 @@ class MaterialWorkspace:
                 candidates.append(dict(info, score=-1, error=str(exc), hit_words=[]))
         return sorted(candidates, key=lambda c: c['score'], reverse=True)
 
+    def _chart_screenshot(self, item):
+        paths = []
+        for candidate in find_root_entries(item, CHART_NAMES):
+            path = self._path(candidate)
+            if not path.is_file():
+                raise ValueError('{} 应是尺码截图文件'.format(candidate.name))
+            paths.append(path)
+        if not paths:
+            raise ValueError('未找到尺码截图，请先在详情图点「设尺码」或「框选提取」')
+        if len(paths) > 1:
+            raise ValueError('找到多张尺码截图，请只保留一张 尺码表.png 或 尺码表.jpg')
+        return paths[0]
+
+    def _review_identity(self, item):
+        review_path = self._path(item / '尺码表.json')
+        try:
+            raw = review_path.read_bytes()
+        except FileNotFoundError:
+            raw = None
+        return {'sha256': hashlib.sha256(raw).hexdigest() if raw is not None else None}, raw
+
+    def recognize_size_chart(self, folder_name, *, force_ocr=False, weight_jin_to_kg=False, ocr_parser=None):
+        item = self._item(folder_name)
+        screenshot = self._chart_screenshot(item)
+        fingerprint = content_fingerprint(screenshot)
+        review_identity, review_bytes = self._review_identity(item)
+        setup_legacy_paths()
+        from sizechart.image_crop import corrected_image, validate_processing
+        from sizechart.parse_chart import Chart, parse_image
+        from sizechart.xls_surgery import validate_chart
+        from toolbox.gui.recognition import recognize_chart
+
+        chart = None
+        processing = None
+        approved = False
+        from_saved = False
+        if not force_ocr and review_bytes is not None:
+            try:
+                data = json.loads(review_bytes.decode('utf-8'))
+                if (isinstance(data, dict) and type(data.get('schema_version')) is int
+                        and data['schema_version'] == 1 and data.get('screenshot_sha256') == fingerprint):
+                    loaded = Chart(data['headers'], data['rows'])
+                    validate_chart(loaded)
+                    proc = None
+                    if 'processing' in data:
+                        proc = validate_processing(data['processing'], corrected_image(screenshot).size)
+                    chart = loaded
+                    processing = proc
+                    approved = data.get('approved') is True
+                    from_saved = True
+            except (OSError, ValueError, KeyError, TypeError):
+                chart = None
+        if chart is None:
+            result = recognize_chart(screenshot, ocr_parser or parse_image, crop_box=None,
+                                     weight_jin_to_kg=bool(weight_jin_to_kg), temporary_dir=item)
+            chart, processing = result['chart'], result['processing']
+        if content_fingerprint(screenshot) != fingerprint:
+            raise ValueError('识别期间尺码截图发生变化，请重新识别')
+        if self._review_identity(item)[0] != review_identity:
+            raise ValueError('识别期间尺码表审核状态已变化，请重新加载')
+        info = self._info(item, screenshot, 'size_chart')
+        return {
+            'folder_name': item.name,
+            'screenshot_name': screenshot.name,
+            'screenshot_url': info['url'],
+            'screenshot_sha256': fingerprint,
+            'review_identity': review_identity,
+            'headers': list(chart.headers),
+            'rows': [list(row) for row in chart.rows],
+            'suspicious_cells': [] if from_saved else [list(pair) for pair in sorted(chart.suspects)],
+            'approved': approved,
+            'from_saved': from_saved,
+            'processing': processing,
+        }
+
+    @_revision_guard
+    def approve_size_chart(self, folder_name, *, screenshot_sha256, headers, rows,
+                           processing=None, expected_revision=None, expected_review_identity=None):
+        item = self._item(folder_name)
+        screenshot = self._chart_screenshot(item)
+        if expected_review_identity is not None:
+            expected_review_identity = _validate_review_identity(expected_review_identity)
+        if (not isinstance(screenshot_sha256, str) or not screenshot_sha256
+                or content_fingerprint(screenshot) != screenshot_sha256):
+            raise ValueError('尺码截图已变化，请重新识别并审核')
+        if not isinstance(headers, list) or not isinstance(rows, list) or any(not isinstance(r, list) for r in rows):
+            raise ValueError('尺码表格式不合格')
+        setup_legacy_paths()
+        from sizechart.image_crop import corrected_image, validate_processing
+        data = {
+            'schema_version': 1,
+            'approved': True,
+            'reviewed_at': datetime.now(timezone.utc).isoformat(),
+            'screenshot_sha256': screenshot_sha256,
+            'headers': list(headers),
+            'rows': [list(row) for row in rows],
+        }
+        if processing is not None:
+            data['processing'] = validate_processing(processing, corrected_image(screenshot).size)
+        _review_data(data)
+        if expected_review_identity is not None and self._review_identity(item)[0] != expected_review_identity:
+            from .server import OrganizerConflict
+            raise OrganizerConflict('磁盘审核身份已变化，请重新加载最新尺码表后再保存')
+        with self._transaction(item) as tx:
+            tx.write_json(self._path(item / '尺码表.json'), data)
+            if 'size_chart' in self._read_organizer_state(item)['cleared_modules']:
+                self._update_organizer_state(tx, item, remove_cleared=('size_chart',))
+            if content_fingerprint(screenshot) != screenshot_sha256:
+                raise ValueError('保存期间尺码截图发生变化，请重新审核')
+        return self.inspect_item(item.name)
+
+    def batch_convert_pngs(self):
+        with self._lock:
+            rows = self.list_items()
+            converted, skipped, total_pngs, reused_pngs, errors = [], [], 0, 0, []
+            for row in rows:
+                folder_name = row['folder_name']
+                if row.get('error'):
+                    skipped.append(folder_name)
+                    errors.append('{}: 跳过（目录检查失败：{}）'.format(folder_name, row['error']))
+                    continue
+                if row.get('png_count', 0) <= 0:
+                    continue
+                try:
+                    written, reused = self._convert_pngs_core(self._item(folder_name))
+                except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                    errors.append('{}: {}'.format(folder_name, exc))
+                    continue
+                if written > 0 or reused > 0:
+                    converted.append(folder_name)
+                    total_pngs += written
+                    reused_pngs += reused
+                    try:
+                        self.inspect_item(folder_name)
+                    except (OSError, ValueError) as exc:
+                        detail = ('已新转 {} 张、复用 {} 张 JPG'.format(written, reused) if reused
+                                  else '已转换 {} 张 PNG'.format(written))
+                        errors.append('{}: {}，但刷新状态失败（{}）'.format(folder_name, detail, exc))
+            return {
+                'converted_count': len(converted),
+                'total_pngs': total_pngs,
+                'reused_pngs': reused_pngs,
+                'converted_folders': converted,
+                'skipped_folders': skipped,
+                'errors': errors,
+            }
+
     @_revision_guard
     def extract_size_chart(self, folder_name, source_relpath, *, crop_box=None, expected_revision=None):
         item = self._item(folder_name)
@@ -1575,10 +1813,8 @@ class MaterialWorkspace:
             rgb.save(output, format='PNG')
         image.close()
         with self._transaction(item) as tx:
-            for name in CHART_NAMES + ('尺码表.json',):
-                path = self._path(item / name)
-                if path.exists():
-                    tx.backup(path)
+            for candidate in find_root_entries(item, CHART_NAMES + ('尺码表.json',)):
+                tx.backup(self._path(candidate))
             tx.write(item / '尺码表.png', output.getvalue())
             if 'size_chart' in self._read_organizer_state(item)['cleared_modules']:
                 self._update_organizer_state(tx, item, remove_cleared=('size_chart',))
@@ -1603,7 +1839,7 @@ class MaterialWorkspace:
                 managed.append(path)
         else:
             names = LONG_NAMES if module == 'long_image' else CHART_NAMES + ('尺码表.json',)
-            managed = [self._path(item / name) for name in names if file_signature(item / name) is not None]
+            managed = [self._path(p) for p in find_root_entries(item, names)]
         with self._transaction(item) as tx:
             for path in managed:
                 tx.backup(path)
@@ -1725,7 +1961,7 @@ class MaterialWorkspace:
                            and p.suffix.lower() in IMAGE_EXTENSIONS and p.stem.casefold() in batch_stems] if folder.exists() else []
         else:
             names = LONG_NAMES if module == 'long_image' else CHART_NAMES + ('尺码表.json',)
-            backups = [self._path(item / n) for n in names if file_signature(item / n) is not None]
+            backups = [self._path(p) for p in find_root_entries(item, names)]
             targets = [item / ('长图.jpg' if module == 'long_image' else '尺码表.png')]
         # 全部验证完成后才创建正式目录、备份和写入。
         for path in targets:

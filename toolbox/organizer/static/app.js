@@ -7,7 +7,7 @@ const SHORT = ['3:4','1:1','长图','视频','详情','SKU','尺码表'];
 const INTERNAL = 'application/x-organizer-cards';
 const BATCH_BYTES = 15 * 1024 * 1024;
 let state = null, current = null, csrf = '', refreshSerial = 0, opSerial = 0;
-let pumping = false, refreshing = false, globalBusy = false, errorVisible = false, cropSession = null, draggingModule = '';
+let pumping = false, refreshing = false, globalBusy = false, syncingTasks = false, errorVisible = false, cropSession = null, chartSession = null, chartReqSeq = 0, draggingModule = '';
 let lastSyncError = '';
 const dialogFocus = new Map();
 const queue = [], drafts = new Map(), histories = new Map(), selections = new Map(), views = new Map(), recovering = new Set();
@@ -146,11 +146,19 @@ async function pump() {
   pumping = false;
 }
 function mutate(target, action, body = {}) { return enqueueWrite({target, action, buildBody:() => body}); }
-async function globalWrite(action, body = {}) {
+async function globalWrite(action, body = {}, expected = null, hooks = null) {
   if (queue.length || refreshing || globalBusy) throw new Error('请等待自动保存、导入与同步完成后再执行全局操作。');
+  if (expected && (!state || state.scope !== expected.scope || csrf !== expected.token)) {
+    throw new Error('店铺空间或素材目录已切换，后续操作已停止。');
+  }
   globalBusy = true;
-  const scope = state.scope, token = csrf;
-  try { const result = await api(action, {...body, scope, op_id:uniqueId(), fast:true}, {token}); await refresh(); return result; }
+  const scope = expected ? expected.scope : state.scope, token = expected ? expected.token : csrf;
+  try {
+    const result = await api(action, {...body, scope, op_id:uniqueId(), fast:true}, {token});
+    if (hooks && hooks.onCommitted) hooks.onCommitted(result);
+    await refresh();
+    return result;
+  }
   catch (error) { if (error.status === 409) await refresh(); throw error; }
   finally { globalBusy = false; }
 }
@@ -162,7 +170,8 @@ async function syncTasks() {
     message('');
   }
   lastSyncError = '';
-  const scope = state.scope, token = csrf, label = control.textContent;
+  const scope = state.scope, token = csrf;
+  syncingTasks = true;
   control.disabled = true;
   try {
     while (queue.length) {
@@ -179,12 +188,18 @@ async function syncTasks() {
     if (unsaved) throw new Error(`「${unsaved.folder_name}」的宝贝 ID 或备注尚未保存，请核对后再同步。`);
     control.textContent = '正在同步任务…';
     const result = await globalWrite('sync_tasks');
-    message(`已同步 ${result.imported} 个任务，请回桌面重新预检。\n${(result.errors || []).join('\n')}`);
+    const pendingCharts = Array.isArray(result.unreviewed_chart_ids)
+      ? result.unreviewed_chart_ids.length
+      : ((state && state.items) || []).filter(r => !r.error && r.bound && r.modules && r.modules.size_chart && r.modules.size_chart.status === 'invalid').length;
+    const extra = (result.errors || []).length ? '\n' + result.errors.join('\n') : '';
+    const nextTip = pendingCharts ? `其中 ${pendingCharts} 个尺码表待审核（点「识别并审核尺码表」或回桌面点「一键审核」）。` : '请回桌面端选要更换的内容并开跑。';
+    message(`已同步 ${result.imported} 个任务到桌面端。${nextTip}${extra}`);
   } catch (error) {
     lastSyncError = error.message;
     throw error;
   } finally {
-    control.textContent = label;
+    syncingTasks = false;
+    control.textContent = syncTasksLabel();
     control.disabled = false;
   }
 }
@@ -203,11 +218,26 @@ async function refresh() {
     applyState(result); message(`已刷新 ${result.items.length} 款。调序自动保存，整理完成后同步任务。`);
   } finally { if (serial === refreshSerial) refreshing = false; }
 }
+function isItemReady(row) {
+  return !!(row && !row.error && row.bound && !row.untracked_count && !Object.values(row.modules || {}).some(v => v.status === 'invalid') && Object.values(row.modules || {}).some(v => v.status === 'ready'));
+}
+function syncTasksLabel() {
+  if (!state) return '完成整理，同步到桌面';
+  const readyCount = (state.items || []).filter(isItemReady).length;
+  const boundCount = (state.items || []).filter(r => !r.error && r.bound).length;
+  if (readyCount > 0) return `完成整理，同步到桌面 (${readyCount}款就绪)`;
+  if (boundCount > 0) return `完成整理，同步到桌面 (${boundCount}款已绑)`;
+  return '完成整理，同步到桌面';
+}
+function closeHeaderMenus() {
+  ['datasource-menu', 'batch-more-menu'].forEach(id => { const m = $(id); if (m) m.open = false; });
+}
 function renderHeader() {
   $('space').textContent = state.space_name; $('root').textContent = state.root; $('root').title = state.root; $('catalog-count').textContent = `商品索引 ${state.catalog_count || 0} 条`;
   const conflicts = state.rollback_conflicts || [];
   $('write-state').textContent = conflicts.length ? `回滚冲突 ${conflicts.length} 款 · 写入锁定` : state.write_locked ? '运行 / 切换中 · 仅浏览' : '本地工作区 · 可整理';
   $('write-state').className = 'badge' + (conflicts.length ? ' invalid' : ''); $('clear-conflict').hidden = !conflicts.length;
+  if (!syncingTasks && $('sync-tasks')) $('sync-tasks').textContent = syncTasksLabel();
   if (conflicts.length) message('回滚未完整恢复，请先核对磁盘文件与 .originals/ 留底：\n' + conflicts.map(c => c.folder_name + '：' + c.message + ' ' + (c.conflicts || []).join('；')).join('\n'), true);
 }
 function needsAttention(row) { return !!(row.error || row.untracked_count || Object.values(row.modules || {}).some(v => v.status === 'invalid')); }
@@ -229,11 +259,16 @@ function setNextPendingStatus(text) {
   status.hidden = !text;
 }
 function selectItem(row) { if (row.error) { message(row.error, true); return; } setNextPendingStatus(''); current = getRow(row.folder_name); if ($('items').children.length) syncActiveItem(); else renderItems(); renderItem(); }
+function hasOnlyChartInvalid(row) {
+  const chart = (row.modules || {}).size_chart || {};
+  return chart.status === 'invalid' && (chart.files || []).length > 0 && !row.untracked_count && MODULES.filter(m => m !== 'size_chart').every(m => ((row.modules || {})[m] || {}).status !== 'invalid');
+}
 function renderItems() {
   if (!state) return;
   setNextPendingStatus('');
   const scroll = $('items').scrollTop; $('items').replaceChildren();
   const labels = {all:'全部',draft:'待绑 ID',invalid:'需处理',ready:'本地检查通过'};
+  const statusZh = {ready:'已就绪', invalid:'需处理', no_material:'无素材'};
   Array.from($('filter').children).forEach(option => { option.textContent = `${labels[option.value]} (${state.items.filter(row => matchesFilter(row, option.value)).length})`; });
   visibleItems().forEach(row => {
     const node = button('', () => selectItem(row), 'item' + (current && current.folder_name === row.folder_name ? ' active' : ''));
@@ -242,8 +277,10 @@ function renderItems() {
     const sub = (row.catalog_match || {}).title || row.error || '';
     if (sub) append(node, el('div', sub, 'item-title'));
     const lights = el('div', undefined, 'lights');
-    MODULES.forEach(module => { const v = (row.modules || {})[module] || {}; const dot = el('span', undefined, 'light ' + v.status); dot.title = `${LABELS[module]}：${v.status}`; lights.appendChild(dot); });
-    append(node, append(el('div', undefined, 'item-meta'), el('span', row.bound ? row.item_id : '待绑 ID', 'badge'), lights));
+    MODULES.forEach(module => { const v = (row.modules || {})[module] || {}; const dot = el('span', undefined, 'light ' + v.status); dot.title = `${LABELS[module]}：${statusZh[v.status] || v.status}`; lights.appendChild(dot); });
+    const badgeCls = !row.bound ? 'badge warn' : needsAttention(row) ? 'badge invalid' : isItemReady(row) ? 'badge ready' : 'badge';
+    const badgeText = !row.bound ? '待绑 ID' : hasOnlyChartInvalid(row) ? `${row.item_id} · 待审尺码` : needsAttention(row) ? `${row.item_id} · 需处理` : row.item_id;
+    append(node, append(el('div', undefined, 'item-meta'), el('span', badgeText, badgeCls), lights));
     $('items').appendChild(node);
   }); $('items').scrollTop = scroll;
 }
@@ -365,7 +402,7 @@ function moduleSig(row, module) {
   else if (module === 'long_image') base.push(pool.long_image || []);
   else if (module === 'detail') base.push(pool.detail_groups || []);
   else if (module === 'sku_images') base.push(value.colors, value.catalog_colors, value.has_custom_targets, (row.catalog_match || {}).colors || []);
-  else if (module === 'size_chart') base.push(value.review_status, (row.loose_files || []).map(f => f.relpath), ((row.modules || {}).detail || {}).files || []);
+  else if (module === 'size_chart') base.push(value.review_status, value.chart_summary || null, (row.loose_files || []).map(f => f.relpath), ((row.modules || {}).detail || {}).files || []);
   return base;
 }
 function renderModuleBox(row, module, parent) {
@@ -406,7 +443,9 @@ function patchWorkspace(prevRow, nextRow, activeBefore) {
   const v = view(nextRow), skuColors = effectiveSkuColors(nextRow);
   if (v.activeSkuColor && (!skuColors.includes(v.activeSkuColor) || colorProblem(v.activeSkuColor, skuColors))) v.activeSkuColor = null;
   workspace._syncSummary(nextRow);
+  if (workspace._syncTodo) workspace._syncTodo(nextRow);
   if (workspace._syncAutoBtn) workspace._syncAutoBtn(nextRow);
+  renderHeader();
   if (JSON.stringify(setupSig(prevRow)) !== JSON.stringify(setupSig(nextRow))) {
     const oldSetup = workspace.querySelector('.setup');
     if (oldSetup) { const tmp = el('div'); renderSetup(nextRow, tmp); swapNode(oldSetup, tmp.children[0]); }
@@ -462,6 +501,69 @@ function renderItem(preserve = false) {
   append(strip, summary, autoWrap);
   strip.appendChild(button(v.focus ? '展开上方看板' : '收起上方看板', () => { v.focus = !v.focus; renderItem(true); }, 'fold-toggle'));
   workspace.appendChild(strip);
+  const todoStrip = el('div', undefined, 'todo-strip'); todoStrip.id = 'item-todo';
+  function jumpToModule(mod) {
+    if (mod !== 'detail' && v.focus) { v.focus = false; renderItem(true); }
+    scrollToNode($('module-' + mod), 'start');
+  }
+  function syncTodo(nextRow) {
+    const chips = [];
+    if (!nextRow.bound) {
+      chips.push(button('① 未绑宝贝 ID · 点此绑定', () => {
+        const setupBox = workspace.querySelector('.setup');
+        if (setupBox) { setupBox.open = true; v.setup = true; const f = setupBox.querySelector('input'); if (f && f.focus) f.focus(); scrollToNode(setupBox, 'start'); }
+      }, 'todo-chip todo-invalid'));
+    }
+    MODULES.forEach(module => {
+      const mval = (nextRow.modules || {})[module] || {};
+      const untracked = (mval.untracked_files || []).length;
+      if (mval.status !== 'invalid') {
+        if (untracked > 0) {
+          chips.push(button(`${LABELS[module]}有 ${untracked} 张新图未确认 · 点此确认`, () => jumpToModule(module), 'todo-chip todo-invalid'));
+        }
+        return;
+      }
+      if (module === 'size_chart' && (mval.files || []).length) {
+        chips.push(button('尺码表未审核 · 立即识别核对', () => openChartReview(nextRow), 'todo-chip todo-invalid'));
+      } else if (untracked > 0) {
+        chips.push(button(`${LABELS[module]}有 ${untracked} 张新图未确认 · 点此确认`, () => jumpToModule(module), 'todo-chip todo-invalid'));
+      } else if ((module === 'images_34' || module === 'images_11') && (mval.ordered_files || []).length > 5) {
+        chips.push(button(`${LABELS[module]}超 5 张 · 点此禁用多余图`, () => jumpToModule(module), 'todo-chip todo-invalid'));
+      } else {
+        chips.push(button(`${LABELS[module]}需处理 · 点此查看`, () => jumpToModule(module), 'todo-chip todo-invalid'));
+      }
+    });
+    if ((nextRow.untracked_count || 0) > 0 && !chips.some(c => c.textContent.includes('新图未确认'))) {
+      chips.push(button(`有 ${nextRow.untracked_count} 张新图未确认 · 点此确认`, () => jumpToModule('detail'), 'todo-chip todo-invalid'));
+    }
+    if ((nextRow.png_count || 0) > 0) {
+      chips.push(busyButton(`含 ${nextRow.png_count} 张 PNG · 一键转白底 JPG`, () => mutate(frozenTarget(nextRow), 'convert'), 'todo-chip todo-warn'));
+    }
+    const colors = effectiveSkuColors(nextRow);
+    const present = new Set((((nextRow.modules || {}).sku_images || {}).files || []).map(info => info.color_name));
+    const missingSku = colors.filter(c => !colorProblem(c, colors) && !present.has(c));
+    if (missingSku.length) {
+      chips.push(button(`SKU 缺 ${missingSku.length} 色 · 点此配图`, () => {
+        v.activeSkuColor = missingSku[0];
+        if (v.focus) { v.focus = false; renderItem(true); }
+        else syncSkuPicking();
+        scrollToNode($('module-sku_images'), 'start');
+      }, 'todo-chip todo-warn'));
+    }
+    if (!chips.length) {
+      if (isItemReady(nextRow)) {
+        chips.push(el('span', '✓ 本款检查全部通过', 'badge todo-ok'), button('下一待处理款 →', () => $('next-pending').click(), 'todo-chip'));
+      } else if (Object.values(nextRow.modules || {}).some(m => m.status === 'ready')) {
+        chips.push(el('span', '还有未确认或待整理项目，请先处理后再同步。', 'hint'));
+      } else {
+        chips.push(el('span', '尚未放入素材，可点「一键智能整理」或直接拖图进模块。', 'hint'));
+      }
+    }
+    todoStrip.replaceChildren(el('span', '本款待办：', 'todo-label'), ...chips);
+  }
+  workspace._syncTodo = syncTodo;
+  syncTodo(row);
+  workspace.appendChild(todoStrip);
   renderSetup(row, workspace);
   const board = el('div'); board.id = 'panorama'; board.hidden = v.focus; workspace.appendChild(board);
   const pair = el('div', undefined, 'main-pair'); board.appendChild(pair); ['images_34','images_11'].forEach(module => renderOrdered(row, module, pair));
@@ -907,6 +1009,8 @@ function renderOrdered(row, module, parent) {
     if (!detail && (itemPool(nextRow)[module] || []).length > 0 && ((nextRow.modules[module].ordered_files.length < 5) !== initialCanPlaceMain)) return false;
     currentRow = nextRow; value = nextRow.modules[module];
     refreshHeaderStatus();
+    const ws = $('workspace');
+    if (ws && ws._syncTodo) ws._syncTodo(nextRow);
     if (detail) drawPhone();
     return true;
   };
@@ -1146,22 +1250,184 @@ function renderSKU(row, parent) {
   }
 }
 function renderChart(row, parent) {
-  const box = panel('尺码表 · 提取截图',parent,'size_chart'), value = row.modules.size_chart, target = frozenTarget(row,'size_chart'); status(box,value);
-  const sources = [...row.modules.detail.files,...(row.loose_files || [])], candidates = el('div',undefined,'candidates-grid'), source = el('select'); source.setAttribute('aria-label','框选原图');
-  sources.forEach(info => { const option = el('option',info.relpath); option.value = info.relpath; source.appendChild(option); }); if (sources.length) source.value = sources[0].relpath;
-  append(box._actions,button('扫描候选',async () => {
-    message('正在离线扫描尺码候选…'); const results = await api('size-chart/candidates',{scope:target.scope,folder_name:target.folder_name},target); candidates.replaceChildren();
-    if (!results.length) append(candidates,el('p','未发现候选，请选择详情原图框选。','hint'));
-    results.forEach(info => { const card = mediaCard(info); append(card,el('p',(info.hit_words || []).join('/') + ' ' + (info.text_preview || info.error || ''),'hint card-meta')); bar(card,button('框选此候选',() => openCrop(target,info))); candidates.appendChild(card); }); message('扫描完成，请核对候选并框选提取。');
-  }),picker(box,target,'导入截图',{single:true}),clearButton(row,'size_chart'));
-  const body = el('div',undefined,'single-body'), file = value.files[0];
-  const thumb = el('div',undefined,'single-thumb' + (file ? '' : ' empty-slot')), infoBox = el('div',undefined,'single-info'), pickBar = el('div',undefined,'chart-select-bar');
-  if (file) { const n = image(file, 320, true); n.addEventListener('click',() => openLightbox(file)); thumb.appendChild(n); }
+  const box = panel('尺码表 · 提取与审核', parent, 'size_chart'), value = row.modules.size_chart, target = frozenTarget(row, 'size_chart'); status(box, value);
+  const sources = [...row.modules.detail.files, ...(row.loose_files || [])], candidates = el('div', undefined, 'candidates-grid'), source = el('select'); source.setAttribute('aria-label', '框选原图');
+  sources.forEach(info => { const option = el('option', info.relpath); option.value = info.relpath; source.appendChild(option); }); if (sources.length) source.value = sources[0].relpath;
+  append(box._actions, button('扫描候选', async () => {
+    message('正在离线扫描尺码候选…'); const results = await api('size-chart/candidates', {scope: target.scope, folder_name: target.folder_name}, target); candidates.replaceChildren();
+    if (!results.length) append(candidates, el('p', '未发现候选，请选择详情原图框选。', 'hint'));
+    results.forEach(info => { const card = mediaCard(info); append(card, el('p', (info.hit_words || []).join('/') + ' ' + (info.text_preview || info.error || ''), 'hint card-meta')); bar(card, button('框选此候选', () => openCrop(target, info))); candidates.appendChild(card); }); message('扫描完成，请核对候选并框选提取。');
+  }), picker(box, target, '导入截图', {single: true}), clearButton(row, 'size_chart'));
+  const body = el('div', undefined, 'single-body'), file = value.files[0];
+  const thumb = el('div', undefined, 'single-thumb' + (file ? '' : ' empty-slot')), infoBox = el('div', undefined, 'single-info'), pickBar = el('div', undefined, 'chart-select-bar');
+  if (file) { const n = image(file, 320, true); n.addEventListener('click', () => openLightbox(file)); thumb.appendChild(n); }
   else thumb.textContent = '无截图\n拖入';
-  dropArea(thumb,target,{single:true});
-  append(pickBar,source,button('框选提取',() => { const info = sources.find(v => v.relpath === source.value); if (!info) throw new Error('请先导入详情原图或扫描候选。'); openCrop(target,info); }));
-  append(infoBox,el('p','审核状态：' + value.review_status,'chart-status'),pickBar,el('p','提取后回桌面端「审核尺码」完成 OCR 与逐格确认。','hint'));
-  append(body,thumb,infoBox); append(box,body,candidates);
+  dropArea(thumb, target, {single: true});
+  append(pickBar, source, button('框选提取', () => { const info = sources.find(v => v.relpath === source.value); if (!info) throw new Error('请先导入详情原图或扫描候选。'); openCrop(target, info); }));
+  append(infoBox, el('p', '审核状态：' + value.review_status, 'chart-status'));
+  if (file) {
+    if (value.status === 'ready' && value.chart_summary) {
+      const cs = value.chart_summary, sizeText = (cs.sizes || []).join(' / ');
+      append(infoBox, el('p', `已核对 ${cs.row_count} 行 × ${(cs.headers || []).length} 列${sizeText ? '（' + sizeText + '）' : ''}`, 'hint'));
+    }
+    bar(infoBox, button(value.status === 'ready' ? '查看 / 修改尺码表' : '识别并审核尺码表', () => openChartReview(row), value.status === 'ready' ? '' : 'primary'));
+  }
+  append(infoBox, pickBar, el('p', '提取或导入截图后，直接点「识别并审核尺码表」在此页完成核对，无需切回桌面端。', 'hint'));
+  append(body, thumb, infoBox); append(box, body, candidates);
+}
+const CHART_HAN_HEADER = /^[\u4e00-\u9fff]{1,4}$/;
+function validateChartGrid(headers, rows) {
+  if (!Array.isArray(headers) || headers.length < 2 || !Array.isArray(rows) || !rows.length) return '尺码表必须包含「尺寸」、至少一个数据列和一行数据。';
+  if (headers[0] !== '尺寸') return '第一列表头必须严格为「尺寸」。';
+  const seenHeaders = new Set();
+  for (const h of headers) {
+    if (typeof h !== 'string' || !CHART_HAN_HEADER.test(h)) return `列头「${h}」不符合规则（仅中文、最多4字）。`;
+    if (seenHeaders.has(h)) return `列头「${h}」重复，请修正。`;
+    seenHeaders.add(h);
+  }
+  const seenSizes = new Set();
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!Array.isArray(r) || r.length !== headers.length) return `第 ${i + 1} 行列数与表头不一致。`;
+    const size = typeof r[0] === 'string' ? r[0] : '';
+    if (!size.trim() || size !== size.trim()) return `第 ${i + 1} 行尺码不能为空或含首尾空格。`;
+    if (seenSizes.has(size)) return `尺码「${size}」重复，请修正。`;
+    seenSizes.add(size);
+  }
+  return '';
+}
+function syncChartDialogButtons() {
+  const saving = !!(chartSession && chartSession.saving);
+  const busy = !chartSession || chartSession.busy || saving;
+  const ready = !busy && !chartSession.unitDirty && !chartSession.stale
+    && chartSession.headers.length >= 2 && chartSession.rows.length >= 1;
+  $('chart-review-approve').disabled = !ready;
+  $('chart-review-reocr').disabled = busy;
+  if ($('chart-review-jin')) $('chart-review-jin').disabled = busy;
+  if ($('chart-review-reload')) {
+    $('chart-review-reload').hidden = !(chartSession && chartSession.stale);
+    $('chart-review-reload').disabled = busy;
+  }
+  if ($('chart-review-cancel')) $('chart-review-cancel').disabled = saving;
+  ['chart-add-row', 'chart-del-row', 'chart-add-col', 'chart-del-col'].forEach(id => { $(id).disabled = busy; });
+  $('chart-undo-del').disabled = busy || !chartSession.undoStack.length;
+  $('chart-review-table-wrap').querySelectorAll('input').forEach(node => { node.disabled = busy; });
+}
+function renderChartTable() {
+  const wrap = $('chart-review-table-wrap');
+  wrap.replaceChildren();
+  if (!chartSession) return;
+  const tbl = el('table', undefined, 'chart-edit-table');
+  const thead = el('thead'), headRow = el('tr');
+  headRow.appendChild(el('th', '行', 'row-num'));
+  function makeCellInput(r, c, value) {
+    const field = input(value);
+    field.type = 'text';
+    field.disabled = !!(chartSession && (chartSession.busy || chartSession.saving));
+    field.dataset.row = String(r);
+    field.dataset.col = String(c);
+    if (chartSession.suspectSet.has(r + ',' + c)) field.classList.add('suspect');
+    if (chartSession.selectedRow === r && chartSession.selectedCol === c) field.classList.add('active-cell');
+    const selectCell = () => {
+      if (!chartSession || chartSession.saving) return;
+      chartSession.selectedRow = r; chartSession.selectedCol = c;
+      $('chart-review-selection').textContent = `已选中：${r === -1 ? '列头行' : '第 ' + (r + 1) + ' 行'}，第 ${c + 1} 列${c === 0 ? '（尺寸列不可删除）' : ''}`;
+      wrap.querySelectorAll('.active-cell').forEach(n => n.classList.remove('active-cell'));
+      field.classList.add('active-cell');
+    };
+    field.addEventListener('focus', selectCell);
+    field.addEventListener('click', selectCell);
+    field.addEventListener('input', () => {
+      if (!chartSession || chartSession.busy || chartSession.saving) return;
+      if (r === -1) chartSession.headers[c] = field.value;
+      else chartSession.rows[r][c] = field.value;
+      chartSession.dirty = true;
+      $('chart-review-error').textContent = '';
+    });
+    return field;
+  }
+  chartSession.headers.forEach((h, c) => { const th = el('th'); th.appendChild(makeCellInput(-1, c, h)); headRow.appendChild(th); });
+  thead.appendChild(headRow);
+  const tbody = el('tbody');
+  chartSession.rows.forEach((rowValues, r) => {
+    const tr = el('tr');
+    tr.appendChild(el('td', String(r + 1), 'row-num'));
+    rowValues.forEach((cellVal, c) => { const td = el('td'); td.appendChild(makeCellInput(r, c, cellVal)); tr.appendChild(td); });
+    tbody.appendChild(tr);
+  });
+  append(tbl, thead, tbody);
+  wrap.appendChild(tbl);
+  syncChartDialogButtons();
+}
+async function loadChartOcr(forceOcr) {
+  if (!chartSession) return;
+  const seq = ++chartReqSeq, session = chartSession;
+  session.busy = true;
+  syncChartDialogButtons();
+  $('chart-review-error').textContent = '';
+  $('chart-review-selection').textContent = forceOcr ? '正在重新识别尺码表，请稍候…' : '正在离线读取 / 识别尺码表，请稍候…';
+  try {
+    const res = await api('size-chart/ocr', {
+      scope: session.target.scope,
+      folder_name: session.target.folder_name,
+      force_ocr: !!forceOcr,
+      weight_jin_to_kg: forceOcr ? !!$('chart-review-jin').checked : false,
+    }, session.target);
+    if (chartSession !== session || seq !== chartReqSeq || !$('chart-review-dialog').open) return;
+    session.screenshot_sha256 = res.screenshot_sha256 || '';
+    session.review_identity = res.review_identity ? {...res.review_identity} : {sha256: null};
+    session.headers = [...(res.headers || [])];
+    session.rows = (res.rows || []).map(r => [...r]);
+    session.processing = res.processing || null;
+    session.suspectSet = new Set((res.suspicious_cells || []).map(([r, c]) => r + ',' + c));
+    session.undoStack = [];
+    session.selectedRow = null;
+    session.selectedCol = null;
+    session.dirty = !!forceOcr;
+    session.stale = false;
+    const actualJin = !!(res.processing && res.processing.weight_jin_to_kg === true);
+    $('chart-review-jin').checked = actualJin;
+    session.appliedJinToKg = actualJin;
+    session.unitDirty = false;
+    if (res.screenshot_url) $('chart-review-image').src = res.screenshot_url;
+    $('chart-review-selection').textContent = res.from_saved && res.approved
+      ? '已加载上次审核通过的尺码表；可直接修改并重新保存，或点「重新识别」。'
+      : session.suspectSet.size
+        ? `识别完成，发现 ${session.suspectSet.size} 处红底可疑格，请对照上方截图核对后点保存。`
+        : '识别完成，请对照截图核对无误后点击「审核通过并保存」。';
+    renderChartTable();
+  } catch (error) {
+    if (chartSession === session && seq === chartReqSeq) {
+      $('chart-review-error').textContent = error.message;
+      $('chart-review-selection').textContent = '';
+    }
+  } finally {
+    if (chartSession === session && seq === chartReqSeq) {
+      session.busy = false;
+      syncChartDialogButtons();
+    }
+  }
+}
+function openChartReview(row) {
+  const latest = getRow(row.folder_name) || row;
+  const file = (((latest.modules || {}).size_chart || {}).files || [])[0];
+  if (!file) throw new Error('请先导入或从详情图提取尺码表截图。');
+  dialogFocus.set('chart-review-dialog', document.activeElement);
+  const target = frozenTarget(latest, 'size_chart');
+  $('chart-review-jin').checked = false;
+  chartSession = {
+    target, screenshot_sha256: '', review_identity: {sha256: null},
+    headers: [], rows: [], suspectSet: new Set(), processing: null,
+    selectedRow: null, selectedCol: null, undoStack: [],
+    dirty: false, busy: true, saving: false, stale: false,
+    appliedJinToKg: false, unitDirty: false,
+  };
+  $('chart-review-image').src = file.url || '';
+  $('chart-review-table-wrap').replaceChildren();
+  $('chart-review-error').textContent = '';
+  syncChartDialogButtons();
+  $('chart-review-dialog').showModal();
+  return loadChartOcr(false);
 }
 function openLightbox(info) { dialogFocus.set('lightbox-dialog',document.activeElement); const n = $('lightbox-image'); n.src = info.url; n.alt = info.name; $('lightbox-dialog').showModal(); }
 function openCrop(target, info) {
@@ -1188,11 +1454,189 @@ $('crop-confirm').addEventListener('click',() => run(async () => {
   if (!cropSession || !cropSession.ready || !cropSession.box || $('crop-confirm').disabled) return;
   const {target,info,box} = cropSession; $('crop-dialog').close(); cropSession = null; return mutate(target,'size-chart/extract',{source_relpath:info.relpath,crop_box:[...box]});
 }));
+$('chart-review-jin').addEventListener('change', () => {
+  if (!chartSession || chartSession.busy || chartSession.saving) return;
+  chartSession.unitDirty = $('chart-review-jin').checked !== chartSession.appliedJinToKg;
+  if (chartSession.unitDirty) {
+    $('chart-review-error').textContent = '体重单位选项已修改，请先点「重新识别」并核对换算后的数值，再保存。';
+  } else if ($('chart-review-error').textContent.includes('体重单位选项已修改')) {
+    $('chart-review-error').textContent = '';
+  }
+  syncChartDialogButtons();
+});
+$('chart-review-reocr').addEventListener('click', () => {
+  if (!chartSession || chartSession.busy || chartSession.saving) return;
+  if (chartSession.dirty && !confirm('重新识别会覆盖当前表格中未保存的修改，是否继续？')) return;
+  return loadChartOcr(true);
+});
+$('chart-review-reload').addEventListener('click', () => {
+  if (!chartSession || chartSession.busy || chartSession.saving) return;
+  return loadChartOcr(false);
+});
+$('chart-add-row').addEventListener('click', () => {
+  if (!chartSession || chartSession.busy) return;
+  chartSession.undoStack = [];
+  chartSession.rows.push(new Array(chartSession.headers.length).fill(''));
+  chartSession.dirty = true;
+  $('chart-review-error').textContent = '';
+  renderChartTable();
+});
+$('chart-del-row').addEventListener('click', () => {
+  if (!chartSession || chartSession.busy) return;
+  const r = chartSession.selectedRow;
+  if (r === null || r < 0 || r >= chartSession.rows.length) {
+    $('chart-review-error').textContent = '请先点击要删除的数据行里的格子（列头行不可删除）。';
+    return;
+  }
+  const removed = chartSession.rows.splice(r, 1)[0];
+  const shifted = new Set(), removedSuspectCols = [];
+  chartSession.suspectSet.forEach(k => {
+    const [sr, sc] = k.split(',').map(Number);
+    if (sr === r) removedSuspectCols.push(sc);
+    else if (sr > r) shifted.add((sr - 1) + ',' + sc);
+    else shifted.add(k);
+  });
+  chartSession.suspectSet = shifted;
+  chartSession.undoStack.push({type: 'row', index: r, row: removed, suspectCols: removedSuspectCols});
+  chartSession.selectedRow = chartSession.rows.length ? Math.min(r, chartSession.rows.length - 1) : null;
+  chartSession.dirty = true;
+  $('chart-review-error').textContent = '';
+  renderChartTable();
+});
+$('chart-add-col').addEventListener('click', () => {
+  if (!chartSession || chartSession.busy) return;
+  chartSession.undoStack = [];
+  chartSession.headers.push('');
+  chartSession.rows.forEach(row => row.push(''));
+  chartSession.dirty = true;
+  $('chart-review-error').textContent = '';
+  renderChartTable();
+});
+$('chart-del-col').addEventListener('click', () => {
+  if (!chartSession || chartSession.busy) return;
+  const c = chartSession.selectedCol;
+  if (c === null || c < 0 || c >= chartSession.headers.length) {
+    $('chart-review-error').textContent = '请先点击要删除那一列中的任意格子。';
+    return;
+  }
+  if (c === 0) {
+    $('chart-review-error').textContent = '第 1 列「尺寸」受保护，不可删除。';
+    return;
+  }
+  const header = chartSession.headers.splice(c, 1)[0];
+  const values = chartSession.rows.map(row => row.splice(c, 1)[0]);
+  const shifted = new Set(), removedSuspectRows = [];
+  chartSession.suspectSet.forEach(k => {
+    const [sr, sc] = k.split(',').map(Number);
+    if (sc === c) removedSuspectRows.push(sr);
+    else if (sc > c) shifted.add(sr + ',' + (sc - 1));
+    else shifted.add(k);
+  });
+  chartSession.suspectSet = shifted;
+  chartSession.undoStack.push({type: 'col', index: c, header, values, suspectRows: removedSuspectRows});
+  chartSession.selectedCol = Math.min(c, chartSession.headers.length - 1);
+  chartSession.dirty = true;
+  $('chart-review-error').textContent = '';
+  renderChartTable();
+});
+$('chart-undo-del').addEventListener('click', () => {
+  if (!chartSession || chartSession.busy || !chartSession.undoStack.length) return;
+  const entry = chartSession.undoStack.pop();
+  if (entry.type === 'row') {
+    chartSession.rows.splice(entry.index, 0, entry.row);
+    const shifted = new Set();
+    chartSession.suspectSet.forEach(k => {
+      const [sr, sc] = k.split(',').map(Number);
+      shifted.add((sr >= entry.index ? sr + 1 : sr) + ',' + sc);
+    });
+    (entry.suspectCols || []).forEach(sc => shifted.add(entry.index + ',' + sc));
+    chartSession.suspectSet = shifted;
+  } else if (entry.type === 'col') {
+    chartSession.headers.splice(entry.index, 0, entry.header);
+    chartSession.rows.forEach((row, idx) => row.splice(entry.index, 0, entry.values[idx] || ''));
+    const shifted = new Set();
+    chartSession.suspectSet.forEach(k => {
+      const [sr, sc] = k.split(',').map(Number);
+      shifted.add(sr + ',' + (sc >= entry.index ? sc + 1 : sc));
+    });
+    (entry.suspectRows || []).forEach(sr => shifted.add(sr + ',' + entry.index));
+    chartSession.suspectSet = shifted;
+  }
+  chartSession.dirty = true;
+  $('chart-review-error').textContent = '';
+  renderChartTable();
+});
+$('chart-review-approve').addEventListener('click', () => {
+  if (!chartSession || chartSession.busy || chartSession.saving) return;
+  if (chartSession.stale) {
+    $('chart-review-error').textContent = '磁盘审核身份已变化，请点「加载最新审核稿」或「重新识别」后再保存。';
+    syncChartDialogButtons();
+    return;
+  }
+  if (chartSession.unitDirty) {
+    $('chart-review-error').textContent = '体重单位选项已修改，请先点「重新识别」并核对换算后的数值，再保存。';
+    syncChartDialogButtons();
+    return;
+  }
+  const err = validateChartGrid(chartSession.headers, chartSession.rows);
+  if (err) { $('chart-review-error').textContent = err; return; }
+  const session = chartSession;
+  const frozenPayload = {
+    screenshot_sha256: session.screenshot_sha256,
+    review_identity: session.review_identity ? {...session.review_identity} : {sha256: null},
+    headers: [...session.headers],
+    rows: session.rows.map(r => [...r]),
+    processing: session.processing ? JSON.parse(JSON.stringify(session.processing)) : null,
+  };
+  session.saving = true;
+  session.busy = true;
+  syncChartDialogButtons();
+  $('chart-review-error').textContent = '';
+  return enqueueWrite({
+    target: session.target,
+    action: 'size-chart/approve',
+    buildBody: () => frozenPayload,
+    onSuccess: () => '尺码表已审核通过并保存。',
+  }).then(() => {
+    if (chartSession === session) {
+      session.saving = false;
+      session.busy = false;
+      if ($('chart-review-dialog').open) $('chart-review-dialog').close();
+    }
+  }).catch(error => {
+    if (chartSession === session) {
+      session.saving = false;
+      session.busy = false;
+      if (error.status === 409) {
+        session.stale = true;
+        $('chart-review-error').textContent = error.message + ' 请点「加载最新审核稿」或「重新识别」后再次保存。';
+      } else {
+        $('chart-review-error').textContent = error.message;
+      }
+      syncChartDialogButtons();
+    }
+  });
+});
 if (typeof HTMLButtonElement === 'undefined' || !('commandForElement' in HTMLButtonElement.prototype)) {
   $('crop-cancel').addEventListener('click', () => $('crop-dialog').close());
+  $('chart-review-cancel').addEventListener('click', () => {
+    if (chartSession && chartSession.saving) return;
+    $('chart-review-dialog').close();
+  });
   $('lightbox-close').addEventListener('click', () => $('lightbox-dialog').close());
 }
 $('crop-dialog').addEventListener('close',() => { cropSession = null; $('crop-image').onload = null; $('crop-image').onerror = null; });
+$('chart-review-dialog').addEventListener('cancel', event => {
+  if (chartSession && chartSession.saving) event.preventDefault();
+});
+$('chart-review-dialog').addEventListener('close', () => {
+  chartSession = null;
+  $('chart-review-image').removeAttribute('src');
+  $('chart-review-jin').checked = false;
+  $('chart-review-table-wrap').replaceChildren();
+  $('chart-review-error').textContent = '';
+  $('chart-review-selection').textContent = '';
+});
 if (typeof HTMLDialogElement === 'undefined' || !('closedBy' in HTMLDialogElement.prototype)) {
   $('lightbox-dialog').addEventListener('click', event => {
     if (event.target !== $('lightbox-dialog')) return;
@@ -1201,8 +1645,8 @@ if (typeof HTMLDialogElement === 'undefined' || !('closedBy' in HTMLDialogElemen
     $('lightbox-dialog').close();
   });
 }
-['crop-dialog','lightbox-dialog'].forEach(id => $(id).addEventListener('close',() => {
-  $(id === 'crop-dialog' ? 'crop-image' : 'lightbox-image').removeAttribute('src');
+['crop-dialog','chart-review-dialog','lightbox-dialog'].forEach(id => $(id).addEventListener('close',() => {
+  if (id !== 'chart-review-dialog') $(id === 'crop-dialog' ? 'crop-image' : 'lightbox-image').removeAttribute('src');
   const previous = dialogFocus.get(id), target = previous && previous.isConnected ? previous : $('workspace');
   if (target && target.focus) target.focus({preventScroll:true}); dialogFocus.delete(id);
 }));
@@ -1223,15 +1667,71 @@ window.addEventListener('keydown',event => {
   if (!state || !['ArrowUp','ArrowDown'].includes(event.key) || document.querySelector('dialog[open]') || event.target && (['INPUT','SELECT','TEXTAREA'].includes(event.target.tagName) || event.target.isContentEditable)) return;
   const rows = visibleItems().filter(r => !r.error), at = rows.findIndex(r => current && r.folder_name === current.folder_name), next = at < 0 ? 0 : at + (event.key === 'ArrowDown' ? 1 : -1); if (rows[next]) { event.preventDefault(); selectItem(rows[next]); }
 });
-$('batch-organize').addEventListener('click',() => run(async () => {
+function formatConvertSummary(r) {
+  return (r.reused_pngs || 0) > 0
+    ? `新转白底 JPG ${r.total_pngs} 张（复用已有 JPG ${r.reused_pngs} 张，涉及 ${r.converted_count} 款）`
+    : `新转白底 JPG ${r.total_pngs} 张（${r.converted_count} 款）`;
+}
+$('smart-organize').addEventListener('click', () => run(async () => {
+  if (!state) return;
+  closeHeaderMenus();
+  const pinned = {scope: state.scope, token: csrf};
+  const assertSameScope = completed => {
+    if (!state || state.scope !== pinned.scope || csrf !== pinned.token) {
+      const done = completed.length ? `已完成：${completed.join('，')}。` : '尚未执行写入。';
+      throw new Error(`店铺空间或素材目录已切换，已立即停止后续步骤。${done}`);
+    }
+  };
+  const parts = [];
+  let hasErr = false;
+  try {
+    if ((state.catalog_count || 0) > 0 && state.items.some(r => !r.error && !r.bound)) {
+      message('第 1 步：正在按商品索引匹配绑定宝贝 ID…');
+      await globalWrite('batch_bind', {}, pinned, {
+        onCommitted: b => parts.push(`绑定 ID ${b.bound_count} 款` + (b.skipped_count ? `（跳过未唯一匹配 ${b.skipped_count} 款）` : '')),
+      });
+      assertSameScope(parts);
+    }
+    message('正在整批按比例自动归位…');
+    await globalWrite('batch_auto_organize', {}, pinned, {
+      onCommitted: o => {
+        parts.push(`归位 ${o.organized_count}/${o.total_count} 款`);
+        if (o.errors && o.errors.length) { hasErr = true; parts.push('归位提示：' + o.errors.join('；')); }
+      },
+    });
+    assertSameScope(parts);
+    if (state.items.some(r => !r.error && (r.png_count || 0) > 0)) {
+      message('正在将 PNG 自动转为白底真 JPG…');
+      await globalWrite('batch_convert_pngs', {}, pinned, {
+        onCommitted: c => {
+          parts.push(formatConvertSummary(c));
+          if (c.errors && c.errors.length) { hasErr = true; parts.push('转换提示：' + c.errors.join('；')); }
+        },
+      });
+      assertSameScope(parts);
+    }
+    message('一键智能整理完成：' + parts.join('，') + '。请消除左侧红灯后同步到桌面。', hasErr);
+  } catch (error) {
+    if (parts.length && !error.message.includes('已完成：')) {
+      error.message += `（已完成：${parts.join('，')}）`;
+    }
+    throw error;
+  }
+}));
+$('batch-organize').addEventListener('click',() => { closeHeaderMenus(); return run(async () => {
   const r = await globalWrite('batch_auto_organize');
   message(`整批按比例归位完成：已归位 ${r.organized_count}/${r.total_count} 款` + (r.organized_folders && r.organized_folders.length ? `（${r.organized_folders.join('、')}）` : '（暂无新增可无歧义归位的款）'));
-}));
-$('batch-bind').addEventListener('click',() => run(async () => {
+}); });
+$('batch-bind').addEventListener('click',() => { closeHeaderMenus(); return run(async () => {
   const r = await globalWrite('batch_bind');
   message(`批量匹配绑定完成：新绑定 ${r.bound_count} 款，跳过未唯一匹配 ${r.skipped_count} 款` + (r.bound && r.bound.length ? '\n' + r.bound.map(b => `${b.from} → 商品 ${b.item_id}`).join('\n') : ''));
-}));
-$('sync-live-skus').addEventListener('click',() => run(async () => {
+}); });
+$('batch-convert').addEventListener('click', () => { closeHeaderMenus(); return run(async () => {
+  const r = await globalWrite('batch_convert_pngs');
+  const msg = `整批 PNG 转白底 JPG 完成：${formatConvertSummary(r)}` + (r.errors && r.errors.length ? '\n' + r.errors.join('\n') : '');
+  message(msg, !!(r.errors && r.errors.length));
+}); });
+$('sync-live-skus').addEventListener('click',() => { closeHeaderMenus(); return run(async () => {
   message('正在从后台只读同步已绑商品的 SKU 名称（按安全节奏逐款读取，不会修改线上商品）…');
   const r = await globalWrite('sync_live_skus');
   if (r.already_complete) { message(`全部 ${r.total_bound} 个已绑款均已有 SKU 颜色（已跳过）。`); return; }
@@ -1240,11 +1740,11 @@ $('sync-live-skus').addEventListener('click',() => run(async () => {
   if (r.warnings && r.warnings.length) parts.push('提示：' + r.warnings.join('；'));
   if (r.stopped_error) parts.push('中途停止：' + r.stopped_error + '（此前已获取的颜色已保留）');
   message(parts.join('\n'), !!(r.stopped_error || (r.warnings && r.warnings.length)));
-}));
-$('catalog-sync').addEventListener('click',() => run(async () => { const r = await globalWrite('catalog_sync'); message(`本店索引已同步 ${r.imported} 个宝贝。\n${(r.warnings || []).join('\n')}`); }));
-$('sync-tasks').addEventListener('click',() => run(syncTasks));
+}); });
+$('catalog-sync').addEventListener('click',() => { closeHeaderMenus(); return run(async () => { const r = await globalWrite('catalog_sync'); message(`本店索引已同步 ${r.imported} 个宝贝。\n${(r.warnings || []).join('\n')}`); }); });
+$('sync-tasks').addEventListener('click',() => { closeHeaderMenus(); return run(syncTasks); });
 $('clear-conflict').addEventListener('click',() => run(async () => { if (confirm('确认已逐项核对冲突路径、正式素材与 .originals/ 留底？解除锁定不会自动修复磁盘文件。')) { await globalWrite('clear_conflict'); errorVisible = false; message('已解除冲突锁定，请重新预检。'); } }));
-$('catalog-file').addEventListener('change',() => run(async () => { const file = $('catalog-file').files[0]; if (!file) return; if (file.size > 16 * 1024 * 1024) throw new Error('商品表不能超过 16MB'); const content = await readBase64(file); const r = await globalWrite('catalog_import',{filename:file.name,content_base64:content}); message(`已导入 ${r.imported} 条。\n${(r.warnings || []).join('\n')}`); $('catalog-file').value = ''; }));
+$('catalog-file').addEventListener('change',() => { closeHeaderMenus(); return run(async () => { const file = $('catalog-file').files[0]; if (!file) return; if (file.size > 16 * 1024 * 1024) throw new Error('商品表不能超过 16MB'); const content = await readBase64(file); const r = await globalWrite('catalog_import',{filename:file.name,content_base64:content}); message(`已导入 ${r.imported} 条商品索引，可点顶栏「一键智能整理」自动匹配绑 ID。\n${(r.warnings || []).join('\n')}`); $('catalog-file').value = ''; }); });
 window.addEventListener('beforeunload',event => { if (queue.length) { event.preventDefault(); event.returnValue = ''; } });
 window.addEventListener('dragend', () => { draggingModule = ''; });
 window.addEventListener('dragover',event => { if (isExternal(event)) { event.preventDefault(); event.dataTransfer.dropEffect = 'none'; } });

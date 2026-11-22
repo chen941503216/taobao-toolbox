@@ -155,3 +155,41 @@ def test_image_validation_uses_captured_bytes_and_rejects_disk_aba(tmp_path, mon
     cache = FingerprintCache()
     result = precheck_module(Task('123456789', tmp_path), 'detail', hash_cache=cache)
     assert result.status == 'invalid' and len(seen) == 2 and not cache._image_checks
+
+
+def test_fingerprint_cache_invalidates_same_stat_overwrite_when_ctime_unreliable(tmp_path, monkeypatch):
+    import toolbox.materials.naming as naming_module
+    from PIL import PngImagePlugin
+
+    folder = tmp_path / '详情图'
+    folder.mkdir()
+    path = folder / 'win.png'
+    p1 = PngImagePlugin.PngInfo(); p1.add_text('pad', 'A' * 32)
+    Image.new('RGB', (120, 120), 'red').save(path, pnginfo=p1)
+    st1 = path.stat()
+
+    tmp_alt = tmp_path / 'alt.png'
+    b2 = b''
+    for pad_len in range(16, 64):
+        p2 = PngImagePlugin.PngInfo(); p2.add_text('pad', 'B' * pad_len)
+        Image.new('RGB', (120, 120), 'blue').save(tmp_alt, pnginfo=p2)
+        cand = tmp_alt.read_bytes()
+        if len(cand) == st1.st_size:
+            b2 = cand
+            break
+    assert len(b2) == st1.st_size
+
+    monkeypatch.setattr(naming_module, '_reliable_ctime', lambda: False)
+    cache = FingerprintCache()
+    fixed_sig = (st1.st_size, st1.st_mtime_ns, st1.st_ctime_ns, st1.st_dev, st1.st_ino)
+    monkeypatch.setattr(cache, '_signature', lambda _p: fixed_sig)
+
+    task = Task('123456789', tmp_path)
+    first = precheck_module(task, 'detail', hash_cache=cache)
+    assert first.status == 'ready'
+    first_digest = first.payload['file_sha256s'][0]
+
+    path.write_bytes(b2)
+    second = precheck_module(task, 'detail', hash_cache=cache)
+    assert second.status == 'ready'
+    assert second.payload['file_sha256s'][0] != first_digest

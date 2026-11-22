@@ -57,10 +57,21 @@ def _files_fingerprint(files, cache):
     return fingerprint_files(files) if cache is None else fingerprint_files(files, cache=cache)
 
 
+def find_root_entries(root, names):
+    """按大小写无关匹配目录下一级托管文件或目录，保留符号链接供上层做安全边界校验。"""
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    wanted = {name.casefold(): idx for idx, name in enumerate(names)}
+    found = [entry for entry in root.iterdir() if entry.name.casefold() in wanted]
+    found.sort(key=lambda p: (wanted[p.name.casefold()], p.name))
+    return found
+
+
 def _choose(root, names, directory, module=None):
-    for name in names:
-        checked_path(root, root / name, directory=directory)
-    candidates = [root / name for name in names if (root / name).exists()]
+    candidates = find_root_entries(root, names)
+    for entry in candidates:
+        checked_path(root, entry, directory=directory)
     if len(candidates) > 1:
         raise ValueError("新旧名称或多个素材同时存在，请只保留一套：{}".format("、".join(names)))
     if not candidates:
@@ -236,7 +247,7 @@ def _size_chart(task, settings, cache=None):
 def save_reviewed_chart(screenshot, headers, rows, reviewed_at=None, *, processing=None):
     """仅在调用方收到人工审核通过后调用。原样写数据，绝不生成占位值。"""
     screenshot = Path(screenshot)
-    if screenshot.name not in ("尺码表.png", "尺码表.jpg"):
+    if screenshot.name.casefold() not in ("尺码表.png", "尺码表.jpg"):
         raise ValueError("审核截图必须命名为 尺码表.png 或 尺码表.jpg")
     data = {"schema_version": 1, "approved": True,
             "reviewed_at": reviewed_at or datetime.now(timezone.utc).isoformat(),

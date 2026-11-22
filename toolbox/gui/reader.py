@@ -15,9 +15,19 @@ class GuiReader:
             "SELECT r.* FROM run_items r JOIN "
             "(SELECT item_id,MAX(rowid) rid FROM run_items GROUP BY item_id) last "
             "ON r.rowid=last.rid")
-        return relocated_report_paths(self.store, {"tasks": self.store.list_tasks(), "modules": self.store.list_modules(),
-                "latest": [self.store._unpack(row) for row in latest],
-                "unresolved": self.store.unresolved_submissions()})
+        tasks = self.store.list_tasks()
+        modules = self.store.list_modules()
+        unresolved = self.store.unresolved_submissions()
+        unknown_stage = self.store.unknown_stage_attentions()
+        resolve_targets = self.store.resolve_targets(tasks, modules, unresolved, unknown_stage=unknown_stage)
+        return relocated_report_paths(self.store, {
+            "tasks": tasks,
+            "modules": modules,
+            "latest": [self.store._unpack(row) for row in latest],
+            "unresolved": unresolved,
+            "unknown_stage": unknown_stage,
+            "resolve_targets": resolve_targets,
+        })
 
     def detail(self, item_id):
         events = []

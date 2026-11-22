@@ -308,3 +308,169 @@ def test_http_task_sync_keeps_sqlite_on_service_thread(service_factory, tmp_path
     server.sync_tasks = sync
     assert request(server, 'POST', '/api/sync_tasks', {'scope': server.scope})[0] == 200
     assert threads == [service._thread.ident] and service._organizer_write_jobs == 0
+
+
+def test_web_chart_ocr_shares_single_ocr_pool_and_approve_sync_emit_pending_reviews(service_factory, tmp_path, monkeypatch):
+    import threading
+    from sizechart.parse_chart import Chart
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def parser(path):
+        calls.append(threading.get_ident())
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(10)
+        return Chart(['尺寸', '胸围'], [['S', '98']])
+
+    service = service_factory(browser_opener=Mock(), ocr_parser=parser)
+    material = root(tmp_path)
+    screenshot = material / '1234567890123/尺码表.png'
+    Image.new('RGB', (80, 80), 'white').save(screenshot)
+    cmd(service, 'open_organizer', root=str(material))
+    server = service._organizer
+
+    # 即使存在已审核尺码表 JSON，POST /api/sync_tasks 也绝不在服务线程做像素解码或预检模块
+    from toolbox.materials.precheck import save_reviewed_chart
+    save_reviewed_chart(screenshot, ['尺寸', '胸围'], [['S', '98']])
+    server.workspace.prechecker.hash_cache._image_checks.clear()
+    sync_open_calls = []
+    orig_pil_open = Image.open
+    def traced_open(*args, **kwargs):
+        sync_open_calls.append(args)
+        return orig_pil_open(*args, **kwargs)
+
+    scan_threads = []
+    orig_check = service._engine.prechecker.check_module
+    def traced_check(task, module):
+        if module == 'size_chart':
+            scan_threads.append(threading.get_ident())
+        return orig_check(task, module)
+    monkeypatch.setattr(service._engine.prechecker, 'check_module', traced_check)
+    monkeypatch.setattr(Image, 'open', traced_open)
+
+    # 同步任务仅登记并延迟待审尺码校验，不在服务线程持锁逐款解码；随后后台线程完成扫描
+    sync_res = request(server, 'POST', '/api/sync_tasks', {'scope': server.scope})
+    assert sync_res[0] == 200
+    sync_body = json.loads(sync_res[2])
+    assert sync_body['pending_reviews_deferred'] is True
+    assert scan_threads == [] and sync_open_calls == []
+    monkeypatch.setattr(Image, 'open', orig_pil_open)
+    screenshot.with_name('尺码表.json').unlink()
+    events = []
+    while not service.events.empty():
+        events.append(service.events.get_nowait())
+    assert any(e.get('type') == 'organizer_synced' and e.get('pending_reviews_deferred') is True for e in events)
+    pr = cmd(service, 'pending_reviews')
+    assert pr['item_ids'] == ['1234567890123']
+    assert pr['space_key'] == [service.driver_mode, service.active_shop_id, str(service.data_path)]
+    assert scan_threads and all(tid != service._thread.ident for tid in scan_threads)
+
+    # Web chart_ocr 占用 _ocr_pool 与 _review_jobs，期间阻止 start/mode_switch/desktop ocr 并行
+    ocr_job = service.submit('organizer_request', action='size-chart/ocr',
+                             data={'folder_name': '1234567890123', 'scope': server.scope}, readonly=False)
+    try:
+        assert entered.wait(5)
+        desktop_job = service.submit('ocr', item_id='1234567890123', force_ocr=True)
+        cmd(service, 'capabilities')
+        assert len(service._review_jobs) == 2 and len(calls) == 1
+        with pytest.raises(RuntimeError, match='尺码识别'):
+            cmd(service, 'start')
+        with pytest.raises(RuntimeError, match='尺码识别'):
+            cmd(service, 'mode_switch', driver='real', confirmed=True)
+    finally:
+        release.set()
+    web_res = ocr_job.result(timeout=10)
+    desktop_res = desktop_job.result(timeout=10)
+    assert len(set(calls)) == 1 and not service._review_jobs
+    assert web_res['headers'] == desktop_res['headers']
+
+    # 通过 Web 审核保存后，pending_reviews 自动清空且预检失效
+    service._precheck = {'token': 'stale'}
+    rev = server.workspace.inspect_item('1234567890123')['revision']
+    s, _, _ = request(server, 'POST', '/api/size-chart/approve', {
+        'scope': server.scope, 'folder_name': '1234567890123', 'expected_revision': rev,
+        'op_id': 'svc-approve-1', 'screenshot_sha256': web_res['screenshot_sha256'],
+        'review_identity': web_res['review_identity'],
+        'headers': ['尺寸', '胸围'], 'rows': [['S', '98']],
+    })
+    assert s == 200
+    assert service._precheck is None
+    assert cmd(service, 'pending_reviews')['item_ids'] == []
+
+
+def test_web_and_desktop_bidirectional_review_identity_conflict(service_factory, tmp_path):
+    from sizechart.parse_chart import Chart
+    from toolbox.gui.review import ReviewDraft
+
+    service = service_factory(browser_opener=Mock(), ocr_parser=lambda p: Chart(['尺寸', '胸围'], [['S', '90']]))
+    material = root(tmp_path)
+    screenshot = material / '1234567890123/尺码表.png'
+    Image.new('RGB', (80, 80), 'white').save(screenshot)
+    cmd(service, 'open_organizer', root=str(material))
+    server = service._organizer
+    request(server, 'POST', '/api/sync_tasks', {'scope': server.scope})
+
+    # 1. 同一张未变截图下，桌面先保存 -> Web 持旧 review_identity 保存即便拿到最新 revision 也必须被 409 拒绝
+    _, _, b_web = request(server, 'POST', '/api/size-chart/ocr', {'scope': server.scope, 'folder_name': '1234567890123'})
+    web1 = json.loads(b_web)
+    desk1 = cmd(service, 'ocr', item_id='1234567890123')
+    draft1 = ReviewDraft.from_result(desk1)
+    draft1.set_cell(0, 1, '101')
+    cmd(service, 'save_review', **draft1.approval_payload())
+
+    latest_rev = server.workspace.inspect_item('1234567890123')['revision']
+    s_conflict, _, _ = request(server, 'POST', '/api/size-chart/approve', {
+        'scope': server.scope, 'folder_name': '1234567890123', 'expected_revision': latest_rev,
+        'op_id': 'web-stale-1', 'screenshot_sha256': web1['screenshot_sha256'],
+        'review_identity': web1['review_identity'],
+        'headers': ['尺寸', '胸围'], 'rows': [['S', '88']],
+    })
+    assert s_conflict == 409
+    assert json.loads((material / '1234567890123/尺码表.json').read_text(encoding='utf-8'))['rows'] == [['S', '101']]
+
+    # 2. Web 重新加载拿到新 review_identity 并保存 -> 桌面持旧 draft2 保存也必须被拒绝且不覆盖 Web 结果
+    desk2 = cmd(service, 'ocr', item_id='1234567890123')
+    draft2 = ReviewDraft.from_result(desk2)
+    _, _, b_web2 = request(server, 'POST', '/api/size-chart/ocr', {'scope': server.scope, 'folder_name': '1234567890123'})
+    web2 = json.loads(b_web2)
+    latest_rev2 = server.workspace.inspect_item('1234567890123')['revision']
+    s_ok, _, _ = request(server, 'POST', '/api/size-chart/approve', {
+        'scope': server.scope, 'folder_name': '1234567890123', 'expected_revision': latest_rev2,
+        'op_id': 'web-fresh-1', 'screenshot_sha256': web2['screenshot_sha256'],
+        'review_identity': web2['review_identity'],
+        'headers': ['尺寸', '胸围'], 'rows': [['S', '105']],
+    })
+    assert s_ok == 200
+
+    draft2.set_cell(0, 1, '77')
+    with pytest.raises(ValueError, match='磁盘审核身份已变化'):
+        cmd(service, 'save_review', **draft2.approval_payload())
+    assert json.loads((material / '1234567890123/尺码表.json').read_text(encoding='utf-8'))['rows'] == [['S', '105']]
+
+
+def test_web_chart_ocr_exception_releases_review_jobs_and_allows_retry(service_factory, tmp_path):
+    from sizechart.parse_chart import Chart
+    should_fail = [True]
+
+    def parser(path):
+        if should_fail[0]:
+            raise RuntimeError('ocr boom')
+        return Chart(['尺寸', '胸围'], [['S', '96']])
+
+    service = service_factory(browser_opener=Mock(), ocr_parser=parser)
+    material = root(tmp_path)
+    Image.new('RGB', (80, 80), 'white').save(material / '1234567890123/尺码表.png')
+    cmd(service, 'open_organizer', root=str(material))
+    server = service._organizer
+
+    with pytest.raises(RuntimeError, match='ocr boom'):
+        cmd(service, 'organizer_request', action='size-chart/ocr',
+            data={'folder_name': '1234567890123', 'scope': server.scope}, readonly=False)
+    assert not service._review_jobs
+
+    should_fail[0] = False
+    res = cmd(service, 'organizer_request', action='size-chart/ocr',
+              data={'folder_name': '1234567890123', 'scope': server.scope}, readonly=False)
+    assert res['rows'] == [['S', '96']]
+    assert not service._review_jobs

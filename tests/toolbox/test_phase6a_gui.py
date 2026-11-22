@@ -304,7 +304,7 @@ def test_start_request_passes_practice_scenario_only_for_fake(driver, expected_s
 
 @pytest.mark.parametrize("kind", ["no_entry", "template_missing", "close_failed", "selfcheck_failed"])
 def test_selfcheck_failure_does_not_direct_user_to_submission_reconciliation(kind):
-    text = attention_message({"error_type": kind, "action": "selfcheck", "message": "入口不可用"}, "real")
+    text = attention_message({"error_type": kind, "action": "selfcheck", "submission_started": False, "message": "入口不可用"}, "real")
     assert "自检未通过" in text and "本批未开始" in text and "没有提交商品" in text
     assert "重新预检并运行" in text
     assert "登记已保存" not in text and "提交后结果不明" not in text
@@ -313,8 +313,27 @@ def test_selfcheck_failure_does_not_direct_user_to_submission_reconciliation(kin
 @pytest.mark.parametrize("kind,fragment", [("captcha", "完成验证"), ("slider", "完成验证"),
                                            ("login_expired", "扫码登录"), ("account_mismatch", "核对浏览器中的店铺")])
 def test_selfcheck_keeps_specific_manual_guidance(kind, fragment):
-    text = attention_message({"error_type": kind, "action": "selfcheck", "message": "本次自检失败"}, "real")
+    text = attention_message({"error_type": kind, "action": "selfcheck", "submission_started": False, "message": "本次自检失败"}, "real")
     assert fragment in text
+
+
+def test_selfcheck_and_fake_mode_follow_explicit_submission_stage():
+    for stage in (None, True):
+        text = attention_message({"error_type": "no_entry", "action": "selfcheck", "submission_started": stage, "message": "阶段异常"}, "real")
+        assert "本批未开始" not in text
+        assert "没有提交商品" not in text
+        assert "重新预检并运行" not in text
+        assert "请勿直接重跑" in text
+
+        fake_text = attention_message({"error_type": "captcha", "submission_started": stage, "message": "需要验证码"}, "fake")
+        assert "重新预检运行" not in fake_text
+        assert "请勿直接重跑" in fake_text and "待人工" in fake_text
+
+    fake_pre = attention_message({"error_type": "captcha", "submission_started": False, "message": "需要验证码"}, "fake")
+    assert "重新预检运行" in fake_pre and "请勿直接重跑" not in fake_pre
+
+    generic_pre = attention_message({"type": "attention", "error_type": "attention", "submission_started": False, "message": "需要人工处理"}, "real")
+    assert "尚未点提交" in generic_pre and "重新预检并运行" in generic_pre and "请勿直接重跑" not in generic_pre
 
 
 def test_account_message_does_not_treat_last_confirmed_shop_as_current_shop():

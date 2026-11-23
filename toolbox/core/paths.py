@@ -38,3 +38,16 @@ def is_real_workspace_db(path):
             if part == "real" and (idx == len(parts) - 2 or parts[idx + 1] == "shops"):
                 return True
     return False
+
+
+def guard_fake_store_path(path):
+    """禁止假驱动读写符号链接、硬链接（含伴生 WAL/SHM）或指向 real/ 的状态库路径。"""
+    db_abs = Path(path).expanduser().absolute()
+    if db_abs.is_symlink() or (db_abs.exists() and db_abs.stat().st_nlink > 1):
+        raise ValueError("状态库文件禁止使用符号链接或硬链接")
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(str(db_abs) + suffix)
+        if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_nlink > 1):
+            raise ValueError("状态库伴生文件禁止使用符号链接或硬链接")
+    if is_real_workspace_db(db_abs):
+        raise ValueError("真实店铺状态库禁止使用假驱动运行；请添加 --driver real 或改用模拟状态库")

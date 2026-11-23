@@ -823,6 +823,20 @@ def test_case_variant_and_hardlinked_real_db_reject_fake_run_and_real_reruns_fak
         cli.main(['--db', str(alias_db), 'run', '--mode', 'auto', '--confirm-auto'])
     assert exc2.value.code == 2
 
+    # 省略 --db 时使用默认 data_dir()/fake/state.sqlite3；若已硬链接到真实店铺库也必须被 CLI 和引擎拦截。
+    default_fake_dir = tmp_path / 'fake'
+    default_fake_dir.mkdir()
+    os.link(shop_db, default_fake_dir / 'state.sqlite3')
+    monkeypatch.setattr(cli, 'data_dir', lambda: tmp_path)
+    with pytest.raises(SystemExit) as exc3:
+        cli.main(['run', '--mode', 'auto', '--confirm-auto'])
+    assert exc3.value.code == 2
+    with StateStore(default_fake_dir / 'state.sqlite3') as fake_store:
+        with pytest.raises(ValueError, match='硬链接'):
+            asyncio.run(Engine(FakeDriver(), fake_store, lock_path=tmp_path / 'r_def.lock',
+                               run_dir=tmp_path / 'r_def_runs').run_batch())
+        assert fake_store.list_runs() == []
+
     # 即使历史非真实路径数据库存在假驱动 done 记录，真实驱动重跑也不得将假结果当作已完成跳过。
     class StubRealDriver(FakeDriver):
         is_fake = False
@@ -847,6 +861,71 @@ def test_case_variant_and_hardlinked_real_db_reject_fake_run_and_real_reruns_fak
                                       run_dir=tmp_path / 'r_runs').run_batch(plan=plan))
         assert real_res['items'][0]['status'] == 'done'
         assert real_driver.count('open') == 2 and real_driver.count('submit') == 1
+
+
+def test_desktop_preflight_and_selfcheck_ignore_historical_fake_done(tmp_path):
+    from toolbox.engine.plan import default_plan
+    from toolbox.gui.service import ToolboxService
+    from tests.toolbox.test_phase6a_service import RealStub, Session, cmd
+
+    data_root = tmp_path / 'gui_data'
+    shop_db = data_root / 'real/shops/default/state.sqlite3'
+    task = Task(ITEM, tmp_path / 'materials')
+    m11 = task.material_dir / '主图1x1'
+    m11.mkdir(parents=True)
+    Image.new('RGB', (80, 80), color=(30, 60, 90)).save(m11 / '1.jpg')
+    fp = precheck_task(task)['images_11'].fingerprint
+
+    # 预置一条历史遗留假驱动 done 状态。
+    with StateStore(shop_db) as store:
+        store.upsert_task(task)
+        with store.connection:
+            store.connection.execute(
+                "INSERT INTO runs VALUES(?,?,?,?,?,?)",
+                ('run-fake-old', '2026-11-23T00:00:00+08:00', '2026-11-23T00:01:00+08:00',
+                 'completed', '{}', '{"driver":"fake"}'),
+            )
+        store.set_module(ITEM, 'images_11', 'done', run_id='run-fake-old',
+                         fingerprint=fp, source_run_id='run-fake-old', action='readback')
+
+    plan = default_plan()
+    plan['run_mode'] = 'dry'
+    for m in MODULE_ORDER:
+        plan['modules'][m]['enabled'] = (m == 'images_11')
+
+    import asyncio as _asyncio
+    async def noop_sleep(_):
+        await _asyncio.sleep(0)
+
+    service = ToolboxService(
+        data_root,
+        session_factory=Session,
+        real_driver_factory=RealStub,
+        engine_options={'lock_path': tmp_path / 'gui.lock', 'sleep': noop_sleep, 'random_uniform': lambda a, b: a},
+    )
+    try:
+        service.ready.result(timeout=10)
+        cmd(service, 'mode_switch', driver='real', confirmed=True)
+        pre_unfin = cmd(service, 'precheck', plan=plan, scope='unfinished')
+        pre_all = cmd(service, 'precheck', plan=plan, scope='all')
+        assert pre_unfin['items'] == [{'item_id': ITEM, 'status': 'runnable', 'reason': '可以运行'}]
+        assert pre_all['items'] == [{'item_id': ITEM, 'status': 'runnable', 'reason': '可以运行'}]
+
+        fut = service.submit('start', plan=plan, scope='all', precheck_token=pre_all['token'])
+        events = []
+        while True:
+            ev = service.events.get(timeout=10)
+            events.append(ev)
+            if ev['type'] == 'selfcheck_confirmation':
+                assert [m['module'] for m in ev['evidence']['modules']] == ['images_11']
+                cmd(service, 'selfcheck_confirm', request_id=ev['request_id'], confirmed=False)
+                break
+            if ev['type'] in ('attention', 'run_finished'):
+                raise AssertionError(f'unexpected event before selfcheck_confirmation: {events}')
+        res = fut.result(timeout=10)
+        assert res['status'] == 'stopped'
+    finally:
+        service.close().result(timeout=10)
 
 
 def test_direct_shop_real_ledger_dir_reads_parent_baselines_and_sku_proofs(tmp_path, monkeypatch):
@@ -920,3 +999,21 @@ def test_direct_shop_real_ledger_dir_reads_parent_baselines_and_sku_proofs(tmp_p
 
     assert cli.main(['--db', str(db), 'cleanup-images', '--expected-shop-name', SHOP,
                      '--run-dir', str(shop_dir / 'real'), '--keep-days', '0', '--mark-purged', old_m11_superseded]) == 2
+
+    # 深层目录（如 <shop>/operations/2026/11/archive/run-example/baselines）不论传 archive 还是 archive/real 都须受保护。
+    deep_archive = shop_dir / 'operations/2026/11/archive'
+    deep_ledger = deep_archive / 'real/preupload_ledger.jsonl'
+    deep_old = f'{other_item}_aaaaaa_m11_01.jpg'
+    deep_new = f'{other_item}_bbbbbb_m11_01.jpg'
+    deep_old_url = 'https://img.alicdn.com/imgextra/i1/1/O1CN01DEEPOLD_!!1.jpg'
+    append_ledger(dict(type='file', status='ok', name=deep_old, url=deep_old_url, fileId=841, ts='2020-01-01'), deep_ledger)
+    append_ledger(dict(type='file', status='ok', name=deep_new, url='https://img.alicdn.com/imgextra/i1/1/O1CN01DEEPNEW_!!1.jpg', fileId=842, ts='2020-01-01'), deep_ledger)
+    deep_base = deep_archive / 'run-example/baselines' / other_item
+    deep_base.mkdir(parents=True)
+    (deep_base / 'images_11-1.json').write_text(json.dumps({'data': {'sources': [deep_old_url]}}), encoding='utf-8')
+
+    for rd in (deep_archive, deep_archive / 'real'):
+        assert cli.main(['--db', str(db), 'cleanup-images', '--expected-shop-name', SHOP,
+                         '--run-dir', str(rd), '--keep-days', '0', '--mark-purged', deep_old]) == 2
+        with StateStore(db, readonly=True) as store:
+            assert deep_old not in cleanup.plan_sucai_cleanup(store, deep_ledger, keep_days=0, run_dir=rd)['stale_candidates']

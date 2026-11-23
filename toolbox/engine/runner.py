@@ -11,7 +11,7 @@ from pathlib import Path
 
 from toolbox.compat import sanitize
 from toolbox.core.lock import SingleInstanceLock
-from toolbox.core.paths import default_lock_path, is_real_workspace_db
+from toolbox.core.paths import default_lock_path, guard_fake_store_path
 from toolbox.core.sleep_guard import SleepGuard
 from toolbox.core.notifier import WebhookNotifier
 from toolbox.models import MODULE_ORDER, parse_expected_modules
@@ -291,8 +291,7 @@ class Engine:
             raise ValueError("范围必须是 all、selected、failed 或 unfinished")
         guard_driver_plan(self.driver, plan, registry_path=self.registry_path)
         if getattr(self.driver, "is_fake", False) and getattr(self.store, "path", None) is not None:
-            if is_real_workspace_db(self.store.path):
-                raise ValueError("真实店铺状态库禁止使用假驱动运行")
+            guard_fake_store_path(self.store.path)
             has_runs = self.store.connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'"
             ).fetchone()

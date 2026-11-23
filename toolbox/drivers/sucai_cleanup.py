@@ -140,13 +140,22 @@ def _safe_regular_json(path, root=None):
         return None
 
 
-def _iter_safe_subdirs(root_dir, *, max_depth=4):
+def _iter_safe_subdirs(root_dir, *, max_depth=32):
     if max_depth <= 0 or not root_dir.is_dir() or root_dir.is_symlink():
         return
     skip_dirs = {'browser_profile', 'baselines', 'proofs', 'shots', 'staging'}
+    visited = set()
     queue = [(root_dir, 0)]
     while queue:
         current, depth = queue.pop(0)
+        try:
+            st = current.stat()
+        except OSError:
+            continue
+        ident = (st.st_dev, st.st_ino)
+        if ident in visited:
+            continue
+        visited.add(ident)
         yield current
         if depth >= max_depth:
             continue
@@ -173,11 +182,11 @@ def _candidate_run_dirs(store, run_dir=None):
             raise DriverError('unsafe_ledger_path', '运行目录不能是符号链接：' + str(rd))
         if len(shop_dir.parts) >= 3 and shop_dir.parent.name.lower() == 'shops' and shop_dir.parent.parent.name.lower() == 'real':
             checked_path(shop_dir, rd, directory=True)
-        candidates.append(rd)
+        candidates.extend(_iter_safe_subdirs(rd))
         if rd != shop_dir and rd.name.lower() == 'real':
-            candidates.append(rd.parent)
+            candidates.extend(_iter_safe_subdirs(rd.parent))
     candidates.append(shop_dir / 'runs')
-    candidates.extend(_iter_safe_subdirs(shop_dir, max_depth=4))
+    candidates.extend(_iter_safe_subdirs(shop_dir))
     dirs = []
     seen = set()
     for base in candidates:

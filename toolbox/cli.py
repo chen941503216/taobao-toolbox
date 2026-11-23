@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from .compat import sanitize
-from .core.paths import data_dir, is_real_workspace_db
+from .core.paths import data_dir, guard_fake_store_path
 from .core.validation import DEFAULT_MIN_ITEM_ID_DIGITS, validate_min_item_id_digits
 from .engine.driver import DriverError
 from .models import MODULE_LABELS, MODULE_ORDER, STATUS_LABELS, Task
@@ -381,14 +381,11 @@ def execute(args):
 
 def _validate_database(args):
     if args.command not in ("canary", "cleanup-images") and (args.command != "run" or args.driver != "real"):
-        if args.command == "run" and args.db is not None:
-            db_abs = args.db.expanduser().absolute()
-            if db_abs.is_symlink() or (db_abs.exists() and db_abs.stat().st_nlink > 1):
-                raise ValueError("状态库文件禁止使用符号链接或硬链接")
-            if is_real_workspace_db(args.db):
-                raise ValueError("真实店铺状态库禁止使用假驱动运行；请添加 --driver real 或改用模拟状态库")
-        if args.db is None:
+        defaulted = args.db is None
+        if defaulted:
             args.db = data_dir() / "fake" / "state.sqlite3"
+        if defaulted or args.command == "run":
+            guard_fake_store_path(args.db)
         return
     if args.db is None:
         raise ValueError("真实运行必须显式提供 --db 店铺状态库")

@@ -22,7 +22,7 @@ from toolbox.core.browser import BrowserSettings, BrowserSession
 from toolbox.engine import Engine, FakeDriver, Fault
 from toolbox.engine.plan import checked_plan, default_plan, load_plan, save_plan
 from toolbox.engine.tasks import register_tasks
-from toolbox.engine.selection import module_done, select_tasks
+from toolbox.engine.selection import fake_run_ids, module_done, select_tasks
 from toolbox.engine.driver import DriverError, ATTENTION_KINDS
 from toolbox.engine.real_gate import guard_driver_plan, verified_modules
 from toolbox.materials import import_tasks, scan_root
@@ -989,8 +989,11 @@ class ToolboxService:
     def _build_precheck(self, plan, scope, selected_ids):
         plan = self._validate_mode_plan(checked_plan(plan))
         selected = set(selected_ids or [])
+        require_real = (getattr(self, "driver_mode", None) == "real"
+                        or not getattr(getattr(self._engine, "driver", None), "is_fake", True))
         selections = select_tasks(self._store, self._store.list_tasks(), plan,
-                                  self._engine.prechecker, scope, selected)
+                                  self._engine.prechecker, scope, selected,
+                                  require_real=require_real)
         active = [m for m in MODULE_ORDER if plan["modules"][m]["enabled"]]
         rows, items, checks_by_id, identities = [], [], {}, []
         summary = {"runnable": 0, "skipped": 0, "invalid": 0, "total": 0}
@@ -1124,9 +1127,13 @@ class ToolboxService:
         failure = None
         try:
             checks = self._engine.prechecker(task)
+            require_real = (getattr(self, "driver_mode", None) == "real"
+                            or not getattr(getattr(self._engine, "driver", None), "is_fake", True))
+            ignored_runs = fake_run_ids(self._store) if require_real else frozenset()
             ready = {m: checks[m] for m in MODULE_ORDER
                      if current["plan"]["modules"][m]["enabled"] and checks[m].status == "ready"
-                     and not module_done(self._store.get_module(task.item_id, m), checks[m])}
+                     and not module_done(self._store.get_module(task.item_id, m), checks[m],
+                                         ignored_run_ids=ignored_runs)}
             if not ready:
                 raise ValueError("首件商品已无待执行模块，请重新预检")
             await driver.validate_materials(task, ready)

@@ -160,6 +160,8 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
       assert.deepEqual(body.files, ['tall.jpg']);
       assert.deepEqual(body.custom_cuts, [150]);
       row.modules.detail = {...row.modules.detail, undoable_splits:[{split_id:'split-1'}]};
+      return response({...row, split_summary:{split_count:1, generated_count:2,
+        split_files:['tall.jpg'], unsplit_files:[]}});
     }
     else if (url === '/api/detail/undo-split') {
       assert.equal(body.split_id, 'split-1');
@@ -214,9 +216,11 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.equal(evaluate('current.folder_name'),'款A');
   const cleanRow = clone(backend.items[0]);
   await btn(moduleBox('detail'), '一键白边智能切段').click(); await idle();
+  assert.match(ids.message.textContent, /未检出安全通栏白边/);
   assert.match(byClass(moduleBox('detail'), 'detail-split-notice').textContent, /tall.jpg/);
   await btn(moduleBox('detail'), '预览切线并确认切段').click(); await idle();
   assert.equal(ids['split-preview-dialog'].open, true);
+  assert.equal(ids['split-preview-status'].classList.contains('warn'), true);
   assert.equal(ids['split-preview-lines'].children[0].style.top, '50%');
   await ids['split-cancel'].click();
   assert.equal(ids['split-preview-dialog'].open, false);
@@ -225,8 +229,10 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.equal(ids['split-confirm'].disabled, true);
   ids['split-preview-image'].onload();
   await ids['split-confirm'].click(); await idle();
+  assert.match(ids.message.textContent, /已智能切段 1 张/);
   assert.equal(ids['split-preview-dialog'].open, false);
   await btn(moduleBox('detail'), '撤销切段').click(); await idle();
+  assert.match(ids.message.textContent, /已撤销切段/);
 
   assert.equal(btn(card('a.jpg'), '放大').parentNode.classList.contains('detail-hover-bar'), true);
   const drag = {types:['application/x-organizer-cards'],setData(type,value){this.payload = value;},getData(){return this.payload;}};

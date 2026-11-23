@@ -859,8 +859,8 @@ function renderOrdered(row, module, parent) {
     splitBar.hidden = !!(local.untracked.length || (value.warnings || []).length ||
       !(tall || undoable.length || value.stale_split_count));
     if (splitBar.hidden) return;
-    if (tall) append(splitBar, busyButton('一键白边智能切段', () => mutate(target, 'detail/split-tall'), 'primary'));
-    if (undoable.length) append(splitBar, busyButton('撤销切段', () => mutate(target, 'detail/undo-split', {split_id:undoable[undoable.length - 1].split_id})));
+    if (tall) append(splitBar, busyButton('一键白边智能切段', () => enqueueWrite({target, action:'detail/split-tall', onSuccess:formatSplitMessage}), 'primary'));
+    if (undoable.length) append(splitBar, busyButton('撤销切段', () => enqueueWrite({target, action:'detail/undo-split', buildBody:() => ({split_id:undoable[undoable.length - 1].split_id}), onSuccess:() => '已撤销切段并从 .originals/ 恢复原详情图。'})));
     else if (value.stale_split_count) append(splitBar, el('p', '切段记录已失效，原图备份在 .originals/。', 'hint'));
     for (const entry of (currentRow.split_summary || {}).unsplit_files || []) {
       if (!local.ordered.includes(entry.name)) continue;
@@ -1534,6 +1534,14 @@ function openChartReview(row) {
 }
 function openLightbox(info) { dialogFocus.set('lightbox-dialog',document.activeElement); const n = $('lightbox-image'); n.src = info.url; n.alt = info.name; $('lightbox-dialog').showModal(); }
 let splitSession = null;
+function formatSplitMessage(res) {
+  const s = (res && res.split_summary) || {};
+  const unsplit = (s.unsplit_files || []).length;
+  if (s.split_count > 0 && unsplit) return `已智能切段 ${s.split_count} 张（生成 ${s.generated_count} 段）；另有 ${unsplit} 张无通栏白边未自动硬切，请点「预览切线并确认切段」。`;
+  if (s.split_count > 0) return `已智能切段 ${s.split_count} 张超长详情图（生成 ${s.generated_count} 段），375px 预览已同步更新。`;
+  if (unsplit) return `未检出安全通栏白边（${unsplit} 张未自动硬切），请在详情区点「预览切线并确认切段」人工确认。`;
+  return '当前没有需要切段的超长详情图。';
+}
 async function openSplitPreview(target, filename) {
   const row = getRow(target.folder_name), dialog = $('split-preview-dialog');
   const previous = document.activeElement;
@@ -1544,7 +1552,7 @@ async function openSplitPreview(target, filename) {
   dialogFocus.set('split-preview-dialog', previous);
   const status = $('split-preview-status'), lines = $('split-preview-lines'), image = $('split-preview-image');
   status.textContent = preview.can_auto_split ? '已识别白边安全切缝' : '未检出通栏白边 · 需人工确认均匀切线';
-  status.className = preview.can_auto_split ? 'badge ready' : 'badge warning';
+  status.className = preview.can_auto_split ? 'badge ready' : 'badge warn';
   $('split-preview-heights').textContent = preview.segment_heights.join(' / ') + ' px';
   lines.replaceChildren();
   for (const cut of preview.cuts) {
@@ -1563,7 +1571,7 @@ $('split-confirm').addEventListener('click', () => run(async () => {
   const {target, filename, cuts, revision} = splitSession;
   $('split-preview-dialog').close();
   await enqueueWrite({target, action:'detail/split-tall', expectedRevision:revision,
-    buildBody:() => ({files:[filename], allow_fallback:true, custom_cuts:cuts})});
+    buildBody:() => ({files:[filename], allow_fallback:true, custom_cuts:cuts}), onSuccess:formatSplitMessage});
 }));
 $('split-preview-dialog').addEventListener('close', () => {
   splitSession = null;

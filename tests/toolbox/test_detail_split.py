@@ -4,6 +4,7 @@ import json
 import pytest
 from PIL import Image
 
+from toolbox.materials.detail_split import analyze_detail_splits
 from toolbox.materials.precheck import legacy_images
 from toolbox.organizer.workspace import MaterialWorkspace
 from .pack_d_http import memory_http
@@ -70,6 +71,15 @@ def test_fallback_requires_single_explicit_target_and_valid_cuts(material):
         with pytest.raises(ValueError, match='切线'):
             ws.split_tall_details(item.name, files=['tall.PNG'], custom_cuts=cuts)
     assert ws.split_tall_details(item.name, files=['tall.PNG'], allow_fallback=True)['split_summary']['split_count'] == 1
+
+
+def test_tiny_image_and_invalid_files_list(material):
+    ws, item, _ = material
+    with Image.new('RGB', (1, 10), 'white') as tiny:
+        assert analyze_detail_splits(tiny)['can_auto_split'] is False
+    for bad in ([], ['tall.PNG', 'tall.PNG']):
+        with pytest.raises(ValueError, match='不重复'):
+            ws.split_tall_details(item.name, files=bad)
 
 
 def test_limit_before_transaction(material, monkeypatch):

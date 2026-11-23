@@ -1922,8 +1922,9 @@ class MaterialWorkspace:
         if order['warnings'] or order['untracked_files']:
             raise ValueError('请先修复详情图顺序并确认新增图片')
         ordered, disabled = order['ordered_files'], order['disabled_files']
-        if files is not None and (not isinstance(files, list) or any(n not in ordered for n in files)):
-            raise ValueError('只能切段已启用的详情图')
+        if files is not None and (not isinstance(files, list) or not files
+                                  or len(set(files)) != len(files) or any(n not in ordered for n in files)):
+            raise ValueError('请选择不重复的已启用详情图')
         state = self._read_organizer_state(item)
         used = {p.name.casefold() for p in folder.iterdir()}
         plans, new_ordered, unsplit = [], [], []

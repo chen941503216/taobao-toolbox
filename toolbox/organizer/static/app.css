@@ -322,22 +322,22 @@ header button:hover,header .button:hover,header summary:hover{background:var(--s
   .card.skip-highlight{animation-timing-function:steps(1,end)}
 }
 
-.detail-split-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
-.detail-split-bar[hidden] { display: none; }
-.detail-split-notice { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; flex-basis: 100%; color: #854d0e; background: #fffbeb; padding: 8px; border-radius: 6px; }
-#split-preview-scroll { max-height: 55vh; overflow: auto; }
-#split-preview-stage { position: relative; width: fit-content; margin: auto; }
-#split-preview-image { display: block; max-width: 100%; height: auto; }
-#split-preview-lines { position: absolute; inset: 0; pointer-events: none; }
-.split-preview-line { position: absolute; left: 0; right: 0; border-top: 2px dashed #b45309; box-shadow: 0 1px 0 #FFFFFF; }
+.detail-split-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:6px 0;padding:5px 8px;border-radius:7px;background:var(--surface-subtle);border:1px solid var(--line)}
+.detail-split-bar[hidden]{display:none}
+.detail-split-notice{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;flex-basis:100%;color:#91470e;background:var(--amber-soft);border:1px solid rgba(198,106,25,.28);padding:5px 8px;border-radius:6px;font-size:11.5px}
+#split-preview-scroll{max-height:64vh;max-height:64dvh;overflow:auto;padding:8px;margin:6px 0;background:var(--tray);border:1px solid var(--line);border-radius:8px}
+#split-preview-stage{position:relative;width:fit-content;margin:auto}
+#split-preview-image{display:block;max-width:min(360px,78vw);height:auto}
+#split-preview-lines{position:absolute;inset:0;pointer-events:none}
+.split-preview-line{position:absolute;left:0;right:0;border-top:2px dashed var(--amber);box-shadow:0 1px 0 #FFFFFF}
 
-@media (hover: hover) {
-  .detail-split .card .detail-hover-bar { opacity: 0; pointer-events: none; }
+@media (hover: hover){
+  .detail-split .card .detail-hover-bar{position:absolute;left:4px;right:4px;bottom:4px;margin:0;padding:4px;border-radius:6px;background:rgba(255,255,255,.94);backdrop-filter:blur(6px);border:1px solid var(--line-strong);box-shadow:var(--shadow-sm);opacity:0;pointer-events:none;transition:opacity 120ms ease}
   .detail-split .card:hover .detail-hover-bar,
   .detail-split .card:focus-within .detail-hover-bar,
-  .detail-split .card.selected .detail-hover-bar { opacity: 1; pointer-events: auto; }
+  .detail-split .card.selected .detail-hover-bar{opacity:1;pointer-events:auto}
 }
-@media (hover: none) {
-  .detail-split .card .detail-hover-bar { opacity: 1; pointer-events: auto; }
+@media (hover: none){
+  .detail-split .card .detail-hover-bar{opacity:1;pointer-events:auto}
 }
-.detail-split .card.drop-replace { outline-offset: 3px; box-shadow: inset 0 0 0 2px #dc9d34; }
+.detail-split .card.drop-replace{outline-offset:3px;box-shadow:inset 0 0 0 2px #dc9d34}

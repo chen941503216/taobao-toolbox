@@ -16,6 +16,8 @@ def load_detail_rgb(path):
 
 def _white_candidates(rgb, max_h):
     width, height = rgb.size
+    if width < 2 or height < 2:
+        return {}
     red, green, blue = rgb.split()
     low = memoryview(ImageChops.darker(ImageChops.darker(red, green), blue).tobytes())
     high = memoryview(ImageChops.lighter(ImageChops.lighter(red, green), blue).tobytes())

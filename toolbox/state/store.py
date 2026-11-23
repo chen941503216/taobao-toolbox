@@ -507,9 +507,12 @@ class StateStore:
         with self.connection:
             for module in modules:
                 self._module(module["module"])
+                fields = {"reason": reason, "action": action}
+                if source_run_id is not None:
+                    fields["source_run_id"] = source_run_id
                 self.connection.execute(
                     "UPDATE modules SET status=?,fingerprint=?,fields=?,updated_at=? WHERE item_id=? AND module=?",
-                    (status, module["fingerprint"], dump(safe_data({"reason": reason, "action": action})),
+                    (status, module["fingerprint"], dump(safe_data(fields)),
                      now, item_id, module["module"]))
             if action == "resolve" and source_run_id is not None:
                 self.connection.execute("INSERT INTO submission_resolutions VALUES(?,?,?,?,?)",

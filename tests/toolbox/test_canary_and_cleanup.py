@@ -79,7 +79,12 @@ class Page:
 async def test_canary_health_and_early_stop(monkeypatch, trouble, kind):
     page, library = Page(trouble), Page()
     session = SimpleNamespace(new_page=AsyncMock(side_effect=[page, library]))
-    read = AsyncMock(return_value={'route': 'inline', 'colors': ['白'], 'images': ['key'], 'color_prop': '花型'})
+    read = AsyncMock(return_value={
+        'route': 'inline',
+        'colors': ['白', '黑'],
+        'images': [{'color': '白', 'key': 'O1CN01WHITE_!!1.jpg'}, {'color': '黑', 'key': None}],
+        'color_prop': '花型',
+    })
     monkeypatch.setattr(canary.SkuImageAdapter, 'read', read)
     report = await canary.run_readonly_canary(session, ITEM, expected_shop_name=SHOP)
     page.close.assert_awaited_once()
@@ -92,6 +97,8 @@ async def test_canary_health_and_early_stop(monkeypatch, trouble, kind):
         assert set(report['modules']) == set(MODULE_ORDER) | {'smart_discount'}
         assert all(report['sucai'].values())
         assert report['modules']['sku_images']['property'] == '花型'
+        assert report['modules']['sku_images']['rows'] == 2
+        assert report['modules']['sku_images']['filled'] == 1
         read.assert_awaited_once_with(readonly=True)
         library.close.assert_awaited_once()
     assert ITEM in canary.format_canary_report(report)
@@ -518,3 +525,69 @@ def test_cleanup_existing_output_aborts_before_marking_purged(tmp_path):
                      '--mark-purged', first, '--output', str(out)]) == 2
     assert ledger.read_bytes() == before
     assert out.read_text(encoding='utf-8') == 'keep'
+
+
+def test_sku_manual_resolve_saved_never_uses_older_run_readback(tmp_path, monkeypatch):
+    monkeypatch.setattr(cleanup, 'default_lock_path', lambda: tmp_path / 'cleanup.lock')
+    task = Task(ITEM, tmp_path / 'materials')
+    sku_dir = task.material_dir / 'SKU图'
+    sku_dir.mkdir(parents=True)
+
+    Image.new('RGB', (80, 80), color=(220, 40, 40)).save(sku_dir / '红色.jpg')
+    fp_red = precheck_task(task)['sku_images'].fingerprint
+    (sku_dir / '红色.jpg').unlink()
+    Image.new('RGB', (80, 80), color=(20, 20, 20)).save(sku_dir / '黑色.jpg')
+    fp_black = precheck_task(task)['sku_images'].fingerprint
+    (sku_dir / '黑色.jpg').unlink()
+    Image.new('RGB', (80, 80), color=(220, 40, 40)).save(sku_dir / '红色.jpg')
+    assert precheck_task(task)['sku_images'].fingerprint == fp_red
+
+    red_name = f'{ITEM}_{fp_red[:6]}_sku_01.jpg'
+    black_name = f'{ITEM}_{fp_black[:6]}_sku_01.jpg'
+    old_white = f'{ITEM}_111111_sku_01.jpg'
+    ledger = tmp_path / 'ledger.jsonl'
+    append_ledger(dict(type='file', status='ok', name=old_white, url='https://img.alicdn.com/imgextra/i1/1/O1CN01WHITE_!!1.jpg', fileId=901, ts='2020-01-01'), ledger)
+    append_ledger(dict(type='file', status='ok', name=red_name, url='https://img.alicdn.com/imgextra/i1/1/O1CN01RED1_!!1.jpg', fileId=902, ts='2020-01-01'), ledger)
+    append_ledger(dict(type='file', status='ok', name=black_name, url='https://img.alicdn.com/imgextra/i1/1/O1CN01BLACK2_!!1.jpg', fileId=903, ts='2020-01-01'), ledger)
+
+    def write_after(run_id, entries):
+        proof_dir = tmp_path / f'runs/{run_id}/proofs/{ITEM}'
+        proof_dir.mkdir(parents=True, exist_ok=True)
+        (proof_dir / 'after.json').write_text(json.dumps({
+            'stage': 'readback', 'item_id': ITEM, 'warnings': [],
+            'modules': {'sku_images': {'images': entries}},
+        }), encoding='utf-8')
+
+    write_after('run-1', [{'color': '白色', 'key': 'O1CN01WHITE_!!1.jpg'}, {'color': '红色', 'key': 'O1CN01RED1_!!1.jpg'}])
+    write_after('run-2', [{'color': '红色', 'key': 'O1CN01RED1_!!1.jpg'}, {'color': '黑色', 'key': 'O1CN01BLACK2_!!1.jpg'}])
+
+    with StateStore(tmp_path / 'state.db') as store:
+        store.upsert_task(task)
+        for rid in ('run-1', 'run-2', 'run-3'):
+            store.connection.execute(
+                "INSERT INTO runs VALUES(?,?,?,?,?,?)",
+                (rid, '2026-11-23T00:00:00+08:00', '2026-11-23T00:01:00+08:00', 'finished', '{}', '{}'),
+            )
+        store.set_module(ITEM, 'sku_images', 'done', run_id='run-1', fingerprint=fp_red,
+                         source_run_id='run-1', action='readback')
+        store.set_module(ITEM, 'sku_images', 'done', run_id='run-2', fingerprint=fp_black,
+                         source_run_id='run-2', action='readback')
+        store.set_module(ITEM, 'sku_images', 'attention', run_id='run-3', fingerprint=fp_red,
+                         source_run_id='run-3', action='readback')
+        store.apply_manual_action(
+            ITEM, [{'module': 'sku_images', 'fingerprint': fp_red}],
+            'resolve', '后台核对已保存', outcome='saved', source_run_id='run-3',
+        )
+        assert store.get_module(ITEM, 'sku_images')['source_run_id'] == 'run-3'
+        plan = cleanup.plan_sucai_cleanup(store, ledger, keep_days=0)
+        assert black_name not in plan['stale_candidates']
+        assert old_white not in plan['stale_candidates']
+
+        # 兼容历史遗留无 source_run_id 的 resolve 行：绝不回退匹配旧批次 run-1。
+        store.connection.execute(
+            "UPDATE modules SET fields=? WHERE item_id=? AND module='sku_images'",
+            ('{"action":"resolve","reason":"legacy"}', ITEM),
+        )
+        plan_legacy = cleanup.plan_sucai_cleanup(store, ledger, keep_days=0)
+        assert black_name not in plan_legacy['stale_candidates']
+        assert old_white not in plan_legacy['stale_candidates']

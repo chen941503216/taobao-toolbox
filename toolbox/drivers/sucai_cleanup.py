@@ -167,6 +167,38 @@ def _load_baseline_keys_by_module(store):
     return keys_by_module
 
 
+def _authoritative_sku_readback_keys(store, item_id, row):
+    if row.get('action') == 'resolve':
+        return None
+    run_id = row.get('source_run_id')
+    if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
+        return None
+    conn = store.connection
+    has_table = lambda name: conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone() is not None
+    if has_table('run_modules'):
+        rows = conn.execute(
+            "SELECT run_id, status FROM run_modules WHERE item_id=? AND module='sku_images' ORDER BY rowid DESC",
+            (item_id,),
+        ).fetchall()
+        active_rows = [r for r in rows if r['status'] in ('done', 'unknown', 'attention')]
+        if active_rows and (active_rows[0]['run_id'] != run_id or active_rows[0]['status'] != 'done'):
+            return None
+    if has_table('submission_resolutions') and has_table('runs'):
+        later_saved = conn.execute(
+            "SELECT sr.run_id, r.rowid AS run_rowid FROM submission_resolutions sr "
+            "LEFT JOIN runs r ON r.run_id = sr.run_id "
+            "WHERE sr.item_id=? AND sr.outcome='saved' AND sr.run_id != ?",
+            (item_id, run_id),
+        ).fetchall()
+        if later_saved:
+            src_run = conn.execute("SELECT rowid FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if src_run is None or any(r['run_rowid'] is None or r['run_rowid'] >= src_run['run_rowid'] for r in later_saved):
+                return None
+    return _load_sku_readback_keys(store, item_id, run_id)
+
+
 def _record_assets(copies):
     keys, fids = set(), set()
     for rec in copies:
@@ -227,16 +259,7 @@ def plan_sucai_cleanup(store, ledger_path, *, keep_days=7, now_dt=None, min_item
             elif module == 'sku_images':
                 readback_keys = None
                 if fp and _HEX64_RE.fullmatch(fp) and local_fp and fp == local_fp and item_id not in protected:
-                    run_id = row.get('source_run_id')
-                    if not run_id and store.connection.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_modules'"
-                    ).fetchone():
-                        hit = store.connection.execute(
-                            "SELECT run_id FROM run_modules WHERE item_id=? AND module='sku_images' AND status='done' AND fingerprint=? ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-                            (item_id, row['fingerprint']),
-                        ).fetchone()
-                        run_id = hit['run_id'] if hit else None
-                    readback_keys = _load_sku_readback_keys(store, item_id, run_id)
+                    readback_keys = _authoritative_sku_readback_keys(store, item_id, row)
                 if readback_keys is not None:
                     sku_readback_verified.add(item_id)
                     protected_file_keys.update(readback_keys)

@@ -70,8 +70,10 @@ async def run_readonly_canary(session, item_id, *, expected_shop_name, check_suc
         modules['detail'] = dict(ok=await detail.count() == 1, images=await detail.locator('img').count())
         try:
             sku = await SkuImageAdapter(page, item_id, guard=guard).read(readonly=True)
-            modules['sku_images'] = dict(ok=True, route=sku['route'], property=sku['color_prop'],
-                                         rows=len(sku['colors']), filled=sum(map(bool, sku['images'])))
+            modules['sku_images'] = dict(
+                ok=True, route=sku['route'], property=sku['color_prop'], rows=len(sku['colors']),
+                filled=sum(bool(item.get('key') if isinstance(item, dict) else item) for item in sku['images']),
+            )
         except DriverError as exc:
             if exc.kind not in ('no_entry', 'mismatch'):
                 raise

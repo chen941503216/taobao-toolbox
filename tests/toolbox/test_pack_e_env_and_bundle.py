@@ -316,7 +316,9 @@ def test_all_live_document_relative_links_exist():
 def test_bundled_docs_avoid_non_bundled_and_autolist_archive_links():
     from urllib.parse import unquote
     bundled = {p.as_posix() for p in bundle.collect_bundle_files(ROOT)}
-    for relative in ('README.md', 'docs/toolbox/使用说明.md'):
+    bundled_md = sorted(p for p in bundled if p.endswith('.md'))
+    assert set(bundled_md) == {'README.md', 'CHANGELOG.md', 'docs/toolbox/使用说明.md', 'docs/toolbox/规划书-v3.md'}
+    for relative in bundled_md:
         path = ROOT / relative
         for link in re.findall(r'\]\(([^)]+)\)', path.read_text(encoding='utf-8')):
             if '://' in link or link.startswith('#'):

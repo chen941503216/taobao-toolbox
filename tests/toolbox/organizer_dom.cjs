@@ -81,7 +81,6 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
     if (url.includes('catalog_search')) return response([]);
     if (url === '/api/size-chart/candidates') return response([info('b.jpg','detail',{hit_words:['尺码']})]);
     if (url === '/api/clear_conflict') { backend.rollback_conflicts = []; return response({cleared:['款A']}); }
-    if (url === '/api/console/pending_reviews') return response({item_ids:['123456789001']});
     if (!body) throw new Error('Unexpected GET ' + url);
     assert.equal(body.scope,'scope-a'); assert.equal(options.headers['X-Organizer-Token'],'csrf');
     if (url === '/api/batch_auto_organize') return response({organized_count:1,total_count:2,organized_folders:['款B']});
@@ -92,7 +91,7 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
       backend.items.forEach(it => { it.png_count = 0; });
       return response({converted_count:1,total_pngs:reused ? 0 : 3,reused_pngs:reused,converted_folders:['款B'],skipped_folders:[],errors:[]});
     }
-    if (url === '/api/sync_tasks') return response({imported:backend.items.filter(r=>r.bound).length,unreviewed_chart_ids:[],errors:[]});
+    if (url === '/api/sync_tasks') return response({imported:backend.items.filter(r=>r.bound).length,unreviewed_chart_ids:['123456789001'],errors:[]});
     if (url === '/api/sync_live_skus') {
       if (body.folder_name) {
         const liveRow = currentBackend(body);
@@ -346,7 +345,7 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.ok(detailThumb.endsWith('&w=750'));
   assert.equal(scopeFromImage(detailThumb), 'scope-a');
   assert.deepEqual(phoneNames(),['a.jpg','b.jpg','c.jpg']);
-  assert.ok(moduleBox('detail').textContent.includes('启用 4 张 · 预检通过 3 张 · 跳过超长 1 张'));
+  assert.ok(moduleBox('detail').textContent.includes('启用 4 张 · 素材检查通过 3 张 · 跳过超长 1 张'));
   const mode = find(moduleBox('detail'),e => e.tagName === 'SELECT'); mode.value = 'skipped'; await mode.fire('change'); assert.ok(byClass(moduleBox('detail'),'phone').textContent.includes('超长不上传')); mode.value = 'accepted'; await mode.fire('change');
   for (const flag of ['globalBusy', 'syncingTasks']) {
     evaluate(flag + ' = true; updateUnloadGuard()');
@@ -428,7 +427,7 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   // Thumbnail modifier clicks use the same range and multiselect semantics.
   await card('a.jpg').querySelector('img').fire('click'); await card('b.jpg').querySelector('img').fire('click',{metaKey:true}); assert.ok(card('a.jpg').classList.contains('selected')); assert.ok(card('b.jpg').classList.contains('selected'));
   // Clear supplies identity/version/op ID, with exact backup/online-skip disclosure.
-  await btn(moduleBox('images_11'),'清空本模块素材').click(); await idle(); const clear = requests.filter(r => r.url === '/api/clear').at(-1); assert.equal(clear.body.module,'images_11'); assert.ok(clear.body.expected_revision && clear.body.op_id); assert.match(confirms.at(-1),/1 个文件.*\.originals\/.*跑批跳过.*不删线上内容/);
+  await btn(moduleBox('images_11'),'清空本模块素材').click(); await idle(); const clear = requests.filter(r => r.url === '/api/clear').at(-1); assert.equal(clear.body.module,'images_11'); assert.ok(clear.body.expected_revision && clear.body.op_id); assert.match(confirms.at(-1),/1 个文件.*备份.*跑批跳过.*不删线上内容/);
   // Preview and left card locate each other.
   const phone = byClass(moduleBox('detail'),'phone'); await phone.children[0].click(); assert.ok(card(phone.children[0].alt).scrolled); const located = phone.children[0].alt; await card(located).querySelector('img').click(); assert.ok(find(byClass(moduleBox('detail'),'phone'),n => n.alt === located).scrolled);
   // Three chart states and in-page OCR review dialog; visual crop waits for load.

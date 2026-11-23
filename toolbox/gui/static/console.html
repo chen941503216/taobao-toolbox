@@ -20,7 +20,6 @@
       <button id="attention" type="button">待人工 <span class="badge-count" id="attention-count">0</span></button>
       <button id="settings" type="button">环境与设置</button>
       <button id="reports" type="button">验收报告</button>
-      <span class="classic-hint" title="可在本机守护小窗切换为经典桌面窗口">经典桌面可用</span>
     </div>
   </header>
   <div class="real-shop-strip" id="real-shop" hidden>
@@ -37,11 +36,11 @@
   <main>
     <section class="panel-box" id="panel-1" aria-labelledby="task-heading">
       <div class="hero-row">
-        <div><h2 id="task-heading">任务与素材</h2><p class="muted" id="task-identity"></p></div>
+        <div><h2 id="task-heading">准备素材</h2><p class="muted" id="task-identity"></p></div>
         <div class="actions">
           <button id="scan" class="primary" type="button" disabled>扫描目录</button>
-          <button id="open-organizer" type="button" disabled>打开整理台</button>
-          <details class="dropdown"><summary>更多导入</summary><div class="dropdown-panel">
+          <button id="open-organizer" type="button" disabled>打开整理台整理</button>
+          <details class="dropdown"><summary>更多导入方式</summary><div class="dropdown-panel">
             <label class="menu-item">上传任务表<input id="task-upload" type="file" accept=".csv,.xlsx" hidden></label>
             <button id="task-import-path" type="button">从本机路径导入任务表</button>
             <label class="menu-item">导入商品索引<input id="catalog-upload" type="file" accept=".csv,.xlsx" hidden></label>
@@ -49,8 +48,8 @@
           </div></details>
         </div>
       </div>
-      <div class="root-row"><label for="material-root">素材根目录</label><input id="material-root" type="text" placeholder="输入本机素材目录"><button id="pick-root" type="button">选择目录</button><button id="save-root" type="button" disabled>应用目录</button></div>
-      <div class="callout warning" id="pending-review" hidden><span id="pending-review-text"></span><button id="pending-review-open" type="button">一键审核</button></div>
+      <div class="root-row"><label for="material-root">素材根目录</label><input id="material-root" type="text" placeholder="输入本机素材目录"><button id="pick-root" type="button">选择目录</button></div>
+      <div class="callout warning" id="pending-review" hidden><span id="pending-review-text"></span><button id="pending-review-open" type="button">去整理台审核</button></div>
       <div class="filter-bar">
         <div class="filter-pills" aria-label="任务筛选">
           <button id="filter-all" class="active" type="button">全部</button><button id="filter-unfinished" type="button">未完成</button>
@@ -61,34 +60,34 @@
       <div class="table-wrap"><table class="task-table">
         <thead><tr><th><input id="select-all" type="checkbox" aria-label="勾选可见任务"></th><th>宝贝 ID / 备注</th><th>七个模块</th><th>最近结果</th><th>操作</th></tr></thead>
         <tbody id="tasks"></tbody>
-      </table><div id="task-empty" class="empty-state">正在读取登记任务…</div></div>
+      </table><div id="task-empty" class="empty-state"><p id="empty-text">正在读取登记任务…</p><div id="empty-actions" hidden><button id="empty-scan" class="primary" type="button">直接读取为任务</button> <button id="empty-organize" type="button">打开整理台整理</button></div></div></div>
       <div class="panel-footer"><span id="selection-summary" class="muted"></span><button class="primary" id="next-plan" type="button">下一步 · 检查并选择方案</button></div>
     </section>
     <section class="panel-box" id="panel-2" aria-labelledby="plan-heading" hidden>
-      <div class="hero-row"><div><h2 id="plan-heading">更换方案</h2><p class="muted">选定模块、运行范围和模式后，对本次素材检查素材。</p></div>
+      <div class="hero-row"><div><h2 id="plan-heading">检查并选择方案</h2><p class="muted">选定模块、运行范围和模式后，检查本次素材。</p></div>
         <div class="actions"><select id="presets" aria-label="快捷方案"></select><select id="plans" aria-label="已保存方案"></select><button id="plan-load" type="button">加载</button><button id="plan-save" type="button">另存方案</button></div>
       </div>
       <div class="section"><label>方案名称 <input id="plan-name" type="text"></label><div id="module-grid" class="module-grid"></div></div>
       <div class="controls-grid">
         <div class="sub-box"><h3>运行范围</h3><p class="muted">按本方案和当前素材实时计算范围</p><label><input type="radio" name="scope" id="scope-all"> 全部任务</label><label><input type="radio" name="scope" id="scope-unfinished" checked> 仅未完成</label><label><input type="radio" name="scope" id="scope-failed"> 仅失败</label><label><input type="radio" name="scope" id="scope-selected"> <span id="scope-selected-label">仅已勾选 0 项</span></label></div>
         <div class="sub-box"><h3>运行模式</h3><select id="run-mode" aria-label="运行模式"><option value="confirm">逐品确认（推荐）</option><option value="dry" id="dry-option">演练（不提交）</option><option value="auto">自动（无人值守提交）</option></select></div>
-        <div class="sub-box"><h3>缺入口策略</h3><select id="no-entry" aria-label="缺入口策略"><option value="skip_note">跳过并备注</option><option value="abort_item">中止这个链接</option></select></div>
+        <div class="sub-box"><h3>页面上找不到这个功能时</h3><select id="no-entry" aria-label="页面上找不到这个功能时"><option value="skip_note">跳过并备注</option><option value="abort_item">中止这个链接</option></select></div>
         <div class="sub-box"><h3>店铺智能优惠</h3><select id="smart-discount" aria-label="店铺智能优惠"><option value="decline">放弃机会（默认）</option><option value="enable">开启智能优惠</option></select><p id="discount-warning" class="warning-text" hidden>开启涉及平台协议。请先在千牛阅读并由本人同意相关协议。工具箱遇到需要本人确认的协议将停止本链接提交。</p></div>
       </div>
-      <details class="advanced-fold"><summary>高级设置 · 节奏、重试与停批</summary><div class="advanced-body" id="advanced-fields"></div></details>
+      <details class="advanced-fold"><summary>高级设置 · 节奏、重试与整批暂停</summary><div class="advanced-body" id="advanced-fields"></div></details>
       <p id="plan-errors" class="warning-text" role="status"></p>
       <div class="precheck-card">
-        <div class="actions spread"><h3>本次素材检查</h3><select id="precheck-filter" aria-label="预检筛选"><option value="all">全部</option><option value="runnable">可以跑</option><option value="skipped">会跳过</option><option value="invalid">不合格</option></select><button id="precheck" class="primary" type="button">检查素材</button></div>
+        <div class="actions spread"><h3>本次素材检查</h3><select id="precheck-filter" aria-label="检查结果筛选"><option value="all">全部</option><option value="runnable">可以跑</option><option value="skipped">会跳过</option><option value="invalid">不合格</option></select><button id="precheck" class="primary" type="button">检查素材</button></div>
         <div id="precheck-summary" class="actions"></div><p id="precheck-blocked" class="warning-text" role="status" hidden></p><div id="precheck-groups"></div>
       </div>
       <section id="start-card" class="start-card" hidden aria-labelledby="start-heading">
         <h3 id="start-heading">开跑确认</h3>
         <div id="start-context"></div><div id="start-modules" class="actions"></div>
         <p id="estimate-text"></p>
-      <div class="scenario-bar" id="scenario-area"><label>模拟场景 <select id="scenario"><option value="success">正常成功</option><option value="captcha">提交前验证码</option><option value="mandatory_fields">平台要求补必填项</option><option value="readback_mismatch">提交后回读不一致</option></select></label></div>
+        <div class="scenario-bar" id="scenario-area"><label>模拟场景 <select id="scenario"><option value="success">正常成功</option><option value="captcha">提交前验证码</option><option value="mandatory_fields">平台要求补必填项</option><option value="readback_mismatch">保存后复查不一致</option></select></label></div>
         <div class="start-confirm"><label id="precheck-seen-label" hidden><input id="precheck-seen" type="checkbox"> 我已查看本次检查结果</label><label id="auto-label" hidden><input id="confirm-auto" type="checkbox"> 我确认使用自动模式</label><button id="start" class="primary" type="button" disabled>确认并开始</button></div>
       </section>
-      <div class="panel-footer"><button id="back-tasks" type="button">上一步 · 任务与素材</button></div>
+      <div class="panel-footer"><button id="back-tasks" type="button">上一步 · 准备素材</button></div>
     </section>
     <section class="panel-box" id="panel-3" aria-labelledby="run-heading" hidden>
       <div class="hero-row"><div><h2 id="run-heading">运行与验收</h2><p class="muted" id="run-status">等待主控台就绪</p></div>
@@ -102,7 +101,7 @@
       <div id="result-banner" class="callout" hidden><span id="result-text"></span><div class="actions" id="result-actions"></div></div>
       <p id="report-warning" class="callout warning" role="status" hidden></p>
       <h3 class="log-heading">实时日志</h3><div id="log-list" class="log-list" role="log" aria-label="运行日志"></div>
-      <div class="panel-footer"><button id="back-plan" type="button">回到方案与预检</button><button id="run-reports" type="button">查看历史报告</button></div>
+      <div class="panel-footer"><button id="back-plan" type="button">回到方案</button><button id="run-reports" type="button">查看历史报告</button></div>
     </section>
   </main>
 </div>

@@ -19,3 +19,37 @@ def test_estimate_run_seconds(n, driver, quota, effective, item, batch, seconds)
     assert result["seconds"] == seconds
     assert (result["effective_count"], result["item_waits"], result["batch_waits"]) == (effective, item, batch)
     assert result["truncated"] is (n > effective)
+
+
+def test_history_uses_real_single_attempts_without_pauses_or_confirmations(tmp_path):
+    from datetime import datetime, timedelta
+    from toolbox.engine.plan import preset_plan
+    from toolbox.gui.reader import GuiReader
+    from toolbox.models import Task
+    from toolbox.state import StateStore
+
+    path = tmp_path / "state.sqlite3"
+    chosen = dict(preset_plan("只换主图"), run_mode="auto")
+    opened = datetime.now().replace(hour=1, minute=0, second=0, microsecond=0)
+    with StateStore(path) as store:
+        item = Task("900000000001", tmp_path)
+        store.upsert_task(item)
+        for driver, mode, duration, paused, counted in [
+            ("real", "auto", 90, False, True), ("real", "auto", 100, False, True),
+            ("real", "auto", 110, False, True), ("real", "auto", 800, True, True),
+            ("real", "confirm", 600, False, True), ("fake", "auto", 2, False, True),
+            ("real", "auto", 999, False, False),
+        ]:
+            run = store.start_run(dict(chosen, run_mode=mode), driver=driver)
+            store.record_item(run, item.item_id, "done", counted=counted, attempts=1, opened_at=opened.isoformat(),
+                              finished_at=(opened + timedelta(seconds=duration)).isoformat())
+            if paused:
+                store.record_event(dict(run_id=run, action="paused", type="paused"))
+            store.finish_run(run, status="completed")
+    reader = GuiReader(path)
+    try:
+        assert reader.processing_range(chosen) == ((75, 125), 3)
+        assert reader.processing_range(dict(chosen, run_mode="confirm")) == ((35, 105), 0)
+        assert reader.daily_count() == 6
+    finally:
+        reader.close()

@@ -1,8 +1,8 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-WEB_BUTTONS = ("选择目录", "应用目录", "扫描目录", "打开整理台", "完成整理，去检查方案",
-               "检查素材", "确认并开始", "确认并开始（先只读自检）", "暂停", "继续", "安全停止", "查看历史报告")
+WEB_BUTTONS = ("选择目录", "直接读取为任务", "扫描目录", "打开整理台整理", "更多导入方式", "完成整理，去检查方案",
+               "只同步就绪款（N）", "检查素材", "确认并开始", "确认并开始（先只读自检）", "暂停", "继续", "安全停止", "查看历史报告")
 
 
 def test_daily_workflow_uses_web_button_labels():
@@ -13,4 +13,7 @@ def test_daily_workflow_uses_web_button_labels():
         "toolbox/organizer/static/index.html", "toolbox/organizer/static/app.js"))
     for label in WEB_BUTTONS:
         assert "「" + label + "」" in section, label
-        assert label in assets, label
+        if label == "只同步就绪款（N）":
+            assert "'只同步就绪款（' + readyCount + '）'" in assets
+        else:
+            assert label in assets, label

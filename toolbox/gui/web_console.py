@@ -22,6 +22,7 @@ from toolbox.gui import mode_policy as policy, presentation as view
 from toolbox.gui.data_layout import checked_path, validated_material_root
 from toolbox.gui.reader import GuiReader
 from toolbox.gui.service import TaskMaterialUnavailable
+from toolbox.materials.scan import count_named_folders
 from toolbox.models import MODULE_LABELS, MODULE_ORDER
 from toolbox.organizer.server import (
     ACTION_ALIASES, ASSETS as ORGANIZER_ASSETS, CSP, MAX_BODY,
@@ -244,6 +245,8 @@ class StudioWebServer:
         if kind == "run_accepted":
             runtime["running"] = True
             batch = {key: event[key] for key in ("plan", "scope", "selected_ids", "runnable_ids") if key in event}
+            if batch.get("plan"):
+                batch["form"] = view.plan_to_form(batch["plan"])
             runtime["batch"] = batch
             if event.get("timing"):
                 batch["estimate"] = self._estimate(batch["plan"], len(batch["runnable_ids"]), driver, event["timing"])
@@ -366,6 +369,15 @@ class StudioWebServer:
         try:
             snapshot, runs = reader.snapshot(), reader.runs()
             daily_count = reader.daily_count()
+            attention = self._attention(snapshot)
+            for row in attention:
+                if row["pre_submit"] and row["source_run_id"]:
+                    source = reader.store.get_run(row["source_run_id"]) or {}
+                    row["original_scope"] = source.get("scope")
+                    row["selected_ids"] = source.get("selected_ids")
+                if not row["can_save"]:
+                    row["save_blocked_reason"] = ("提交阶段未明，无法确认本次提交的内容。" if row["stage_unknown"]
+                                                  else "本次记录缺少可核对的提交证据。")
         finally:
             reader.close()
         tasks, modules, latest = snapshot["tasks"], snapshot["modules"], snapshot["latest"]
@@ -395,7 +407,8 @@ class StudioWebServer:
                 run.update(self._report_info(context, run["run_id"]))
             except ValueError:
                 run.update(has_visual_report=False, has_report_xlsx=False, visual_url=None, xlsx_url=None)
-        return dict(context, **self.runtime(context["space_key"]), tasks=rows, daily_count=daily_count, attention_rows=self._attention(snapshot), runs=runs,
+        return dict(context, **self.runtime(context["space_key"]), tasks=rows, daily_count=daily_count,
+                    ready_folder_count=count_named_folders(context["settings"]["material_root"]) if not rows else 0, attention_rows=attention, runs=runs,
                     csrf_token=self.token, version=VERSION, module_order=MODULE_ORDER,
                     module_labels=MODULE_LABELS, preset_names=list(PRESETS),
                     plan_form=self._plan_form(context["settings"]["plan"], context))
@@ -498,7 +511,15 @@ class StudioWebServer:
 
         response = organizer.request(action, data, readonly=readonly, dispatch=dispatch)
         if action == "state":
-            response = dict(response, console_url="/console", csrf_token=self.token, space_key=args["_expected_space"])
+            response = dict(response, console_url="/console", csrf_token=self.token)
+        elif action == "sync_tasks" and not response.get("errors"):
+            # The registration lock has been released. Reuse the service's worker
+            # scan, pinned to the original shop, before returning the sync summary.
+            try:
+                pending = self._submit("pending_reviews", **args)
+            except (ValueError, RuntimeError, OSError) as exc:
+                return dict(response, errors=["任务已登记，待审数量读取失败：" + str(exc)])
+            response = dict(response, unreviewed_chart_ids=pending["item_ids"])
         return response
 
     def organizer_image(self, query):
@@ -632,6 +653,8 @@ class StudioWebServer:
             plan = result["plan"]
             result["estimate"] = self._estimate(plan, result["summary"]["runnable"], context["mode_info"]["driver"],
                                                 self._timing(context, plan))
+        elif action == "settings_save" and "material_root" in data["settings"]:
+            result["ready_folder_count"] = count_named_folders(result["material_root"])
         elif action == "ocr":
             for key in ("preview_png", "source_preview_png"):
                 if isinstance(result.get(key), bytes):

@@ -16,7 +16,12 @@ const queue = [], drafts = new Map(), histories = new Map(), selections = new Ma
 function el(tag, text, cls) { const n = document.createElement(tag); if (text !== undefined) n.textContent = text; if (cls) n.className = cls; return n; }
 function append(parent, ...children) { children.forEach(n => parent.appendChild(n)); return parent; }
 function input(value = '', placeholder = '') { const n = el('input'); n.value = value || ''; n.placeholder = placeholder; return n; }
-function message(text, error = false) { if (errorVisible && !error) return; errorVisible = error; $('message').textContent = text; $('message').className = error ? 'error' : ''; }
+function organizerMessage(text) {
+  const message = studioConsole ? String(text ?? '').replaceAll('桌面工具箱', '主控台').replaceAll('桌面端', '主控台') : String(text ?? '');
+  return message.replaceAll('.originals/', '原图备份').replaceAll('.order.json', '图片排序清单')
+    .replaceAll('review_identity', '审核稿版本').replaceAll('预检', '素材检查').replaceAll('回读', '保存后复查');
+}
+function message(text, error = false) { if (errorVisible && !error) return; errorVisible = error; $('message').textContent = organizerMessage(text); $('message').className = error ? 'error' : ''; }
 async function run(action) { try { return await action(); } catch (error) { message(error.message, true); } }
 function button(text, action, cls) { const n = el('button', text, cls); n.type = 'button'; n.addEventListener('click', () => run(action)); return n; }
 function busyButton(text, action, cls) {
@@ -87,7 +92,7 @@ async function api(action, data = null, target = null) {
   const response = await fetch('/api/' + action, options);
   if (response.headers?.get('X-Studio-Console') === '/console') showStudioNavigation();
   const result = await response.json();
-  if (!response.ok) { const error = new Error(result.error || '本地请求失败'); error.status = response.status; throw error; }
+  if (!response.ok) { const error = new Error(organizerMessage(result.error || '本地请求失败')); error.status = response.status; throw error; }
   return result;
 }
 function hasPending(target) { return queue.some(task => task.target.scope === target.scope && task.target.folder_name === target.folder_name); }
@@ -104,6 +109,7 @@ function updateItem(target, result) {
     if (fileSignature(old.modules[module]) !== fileSignature(result.modules[module])) { histories.delete(k); selections.delete(k); drafts.delete(k); }
   });
   state.items[index] = result;
+  renderSyncControls();
   if (current && current.folder_name === target.folder_name) current = result;
   if (result.folder_name !== target.folder_name) {
     const displayIndex = displayOrder.indexOf(target.folder_name);
@@ -174,10 +180,10 @@ async function pump() {
           }
         }
       }
-      message(typeof customMessage === 'string' && customMessage ? customMessage : '已自动保存到本地。完成整理后同步任务并重新预检。'); task.resolve(result);
+      message(typeof customMessage === 'string' && customMessage ? customMessage : '已自动保存到本地。完成整理后同步任务并重新检查素材。'); task.resolve(result);
     } catch (error) {
       recovering.add(identity(target.scope, target.folder_name)); cancelWaiting(target); clearItemMemory(target);
-      try { if (sameTarget(target)) await recoverItem(target); } catch (refreshError) { error.message += '；回读失败：' + refreshError.message; }
+      try { if (sameTarget(target)) await recoverItem(target); } catch (refreshError) { error.message += '；重新读取失败：' + refreshError.message; }
       message((error.status === 409 ? '版本或写锁冲突：' : '') + error.message + ' 后续排队操作已取消，请核对最新状态。', true);
       recovering.delete(identity(target.scope, target.folder_name)); queue.shift(); updateUnloadGuard(); task.reject(error);
     }
@@ -209,7 +215,7 @@ async function syncTasks(onlyReady = false) {
     message('');
   }
   lastSyncError = '';
-  const scope = state.scope, token = csrf, spaceKey = state.space_key;
+  const scope = state.scope, token = csrf;
   let destination = '';
   $('sync-ready').disabled = true;
   syncingTasks = true; updateUnloadGuard();
@@ -235,14 +241,8 @@ async function syncTasks(onlyReady = false) {
       return;
     }
     if (state.console_url === '/console') {
-      // Read the authoritative pending list separately, after the task transaction commits.
-      const pending = await fetch('/api/console/pending_reviews', {method:'POST', credentials:'same-origin',
-        headers:{'Content-Type':'application/json', 'X-Console-Token':token},
-        body:JSON.stringify({space_key:spaceKey})});
-      const data = await pending.json();
-      if (!pending.ok) throw new Error(data.error || '任务已同步，待审数量读取失败。');
       if (state.scope !== scope || csrf !== token) throw new Error('工作区已切换，请刷新任务。');
-      destination = '/console#synced=' + result.imported + '&pending=' + data.item_ids.length;
+      destination = '/console#synced=' + result.imported + '&pending=' + result.unreviewed_chart_ids.length;
     } else {
       message('已同步 ' + result.imported + ' 个任务到桌面端。请在桌面端继续检查方案。');
     }
@@ -251,7 +251,7 @@ async function syncTasks(onlyReady = false) {
     throw error;
   } finally {
     syncingTasks = false; updateUnloadGuard();
-    renderHeader();
+    renderSyncControls();
     control.disabled = false;
   }
   if (destination) window.location.assign(destination);
@@ -366,11 +366,15 @@ function renderHeader() {
   const conflicts = state.rollback_conflicts || [];
   $('write-state').textContent = conflicts.length ? `回滚冲突 ${conflicts.length} 款 · 写入锁定` : state.write_locked ? '运行 / 切换中 · 仅浏览' : '本地工作区 · 可整理';
   $('write-state').className = 'badge' + (conflicts.length ? ' invalid' : ''); $('clear-conflict').hidden = !conflicts.length;
+  renderSyncControls();
+  if (conflicts.length) message('回滚未完整恢复，请先核对磁盘文件与原图备份：\n' + conflicts.map(c => c.folder_name + '：' + c.message + ' ' + (c.conflicts || []).join('；')).join('\n'), true);
+}
+function renderSyncControls() {
   const readyCount = state.items.filter(isItemReady).length;
   $('sync-ready').textContent = '只同步就绪款（' + readyCount + '）';
   $('sync-ready').disabled = !readyCount || syncingTasks || state.write_locked;
   if (!syncingTasks && $('sync-tasks')) $('sync-tasks').textContent = syncTasksLabel();
-  if (conflicts.length) message('回滚未完整恢复，请先核对磁盘文件与 .originals/ 留底：\n' + conflicts.map(c => c.folder_name + '：' + c.message + ' ' + (c.conflicts || []).join('；')).join('\n'), true);
+
 }
 function needsAttention(row) { return !!(row.error || row.untracked_count || Object.values(row.modules || {}).some(v => v.status === 'invalid')); }
 function matchesFilter(row, filter) { return filter === 'all' || filter === 'draft' && !row.bound || filter === 'invalid' && needsAttention(row) || filter === 'ready' && isItemReady(row); }
@@ -870,7 +874,7 @@ function status(box, row, module) {
 }
 function clearButton(row, module) {
   const target = frozenTarget(row,module), count = row.modules[module].files.length;
-  return button('清空本模块素材', () => { if (confirm(`清空「${LABELS[module]}」的 ${count} 个文件？原图与关联清单将移入 .originals/ 留底。清空后跑批跳过该模块，不删线上内容。`)) return mutate(target,'clear'); }, 'danger');
+  return button('清空本模块素材', () => { if (confirm(`清空「${LABELS[module]}」的 ${count} 个文件？原图和排序信息将备份，可恢复。清空后跑批跳过该模块，不删线上内容。`)) return mutate(target,'clear'); }, 'danger');
 }
 function picker(parent, target, label = '导入图片', options = {}) {
   const field = input(); field.type = 'file'; field.accept = '.jpg,.jpeg,.png,.webp'; field.multiple = !options.single; field.hidden = true;
@@ -968,7 +972,7 @@ function renderOrdered(row, module, parent) {
     if (detail) {
       statusBadge.textContent = VISUAL_LABELS[visual];
       if (value.status === 'ready') {
-        detailHint.textContent = `启用 ${value.ordered_files.length} 张 · 预检通过 ${value.accepted_files.length} 张 · 跳过超长 ${value.ordered_files.filter(n => (infos.get(n) || {}).too_tall).length} 张`;
+        detailHint.textContent = `启用 ${value.ordered_files.length} 张 · 素材检查通过 ${value.accepted_files.length} 张 · 跳过超长 ${value.ordered_files.filter(n => (infos.get(n) || {}).too_tall).length} 张`;
         detailHint.hidden = false;
       } else { detailHint.textContent = ''; detailHint.hidden = true; }
     } else {
@@ -996,8 +1000,8 @@ function renderOrdered(row, module, parent) {
       !(tall || undoable.length || value.stale_split_count));
     if (splitBar.hidden) return;
     if (tall) append(splitBar, busyButton('一键白边智能切段', () => enqueueWrite({target, action:'detail/split-tall', onSuccess:formatSplitMessage}), 'primary'));
-    if (undoable.length) append(splitBar, busyButton('撤销切段', () => enqueueWrite({target, action:'detail/undo-split', buildBody:() => ({split_id:undoable[undoable.length - 1].split_id}), onSuccess:() => '已撤销切段并从 .originals/ 恢复原详情图。'})));
-    else if (value.stale_split_count) append(splitBar, el('p', '切段记录已失效，原图备份在 .originals/。', 'hint'));
+    if (undoable.length) append(splitBar, busyButton('撤销切段', () => enqueueWrite({target, action:'detail/undo-split', buildBody:() => ({split_id:undoable[undoable.length - 1].split_id}), onSuccess:() => '已撤销切段并从备份恢复原详情图。'})));
+    else if (value.stale_split_count) append(splitBar, el('p', '切段记录已失效，原图已备份，可恢复。', 'hint'));
     for (const entry of (currentRow.split_summary || {}).unsplit_files || []) {
       if (!local.ordered.includes(entry.name)) continue;
       const notice = el('div', undefined, 'warning detail-split-notice');
@@ -1122,7 +1126,7 @@ function renderOrdered(row, module, parent) {
     const accepted = new Set(value.accepted_files || []), names = view(currentRow).preview === 'accepted' ? local.ordered.filter(n => accepted.has(n)) : local.ordered;
     names.forEach(name => {
       const info = infos.get(name); if (!info) return;
-      if (!accepted.has(name)) { const mark = el('div',`${name} · ${info.too_tall ? '超长不上传切片' : '模块未通过预检，不上传'}`,'skip-marker'); mark.dataset.filename = name; mark.addEventListener('click',() => locate(name,true)); phone.appendChild(mark); }
+      if (!accepted.has(name)) { const mark = el('div',`${name} · ${info.too_tall ? '超长不上传切片' : '模块未通过检查，不上传'}`,'skip-marker'); mark.dataset.filename = name; mark.addEventListener('click',() => locate(name,true)); phone.appendChild(mark); }
       else { const n = image(info, 750); n.dataset.filename = name; if (selected.has(name)) n.classList.add('located'); n.addEventListener('click',() => locate(name,true)); phone.appendChild(n); }
     });
   }
@@ -1411,7 +1415,7 @@ function renderSKU(row, parent) {
           });
         }),
         button('移除', () => {
-          if (matched && !confirm(`移除 SKU「${color}」？对应本地图片将移入 .originals/ 留底。`)) return;
+          if (matched && !confirm(`移除 SKU「${color}」？对应本地图片将备份，可恢复。`)) return;
           const nextList = colors.filter(c => c !== color);
           return enqueueWrite({
             target, action:'sku_targets',
@@ -2049,7 +2053,7 @@ if ($('nav-console')) $('nav-console').addEventListener('click', () => {
 });
 $('sync-ready').addEventListener('click', () => { closeHeaderMenus(); return run(() => syncTasks(true)); });
 $('sync-tasks').addEventListener('click',() => { closeHeaderMenus(); return run(syncTasks); });
-$('clear-conflict').addEventListener('click',() => run(async () => { if (confirm('确认已逐项核对冲突路径、正式素材与 .originals/ 留底？解除锁定不会自动修复磁盘文件。')) { await globalWrite('clear_conflict'); errorVisible = false; message('已解除冲突锁定，请重新预检。'); } }));
+$('clear-conflict').addEventListener('click',() => run(async () => { if (confirm('确认已逐项核对冲突路径、正式素材与原图备份？解除锁定不会自动修复磁盘文件。')) { await globalWrite('clear_conflict'); errorVisible = false; message('已解除冲突锁定，请重新检查素材。'); } }));
 $('catalog-file').addEventListener('change',() => { closeHeaderMenus(); return run(async () => { const file = $('catalog-file').files[0]; if (!file) return; if (file.size > 16 * 1024 * 1024) throw new Error('商品表不能超过 16MB'); const content = await readBase64(file); const r = await globalWrite('catalog_import',{filename:file.name,content_base64:content}); message(`已导入 ${r.imported} 条商品索引，可点顶栏「一键智能整理」自动匹配绑 ID。\n${(r.warnings || []).join('\n')}`); $('catalog-file').value = ''; }); });
 function protectWrite(event) {
   event.preventDefault();

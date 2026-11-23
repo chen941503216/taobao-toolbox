@@ -1,9 +1,13 @@
 """Tk 控件与后台服务的薄连接；所有文件处理及写入都发往服务。"""
+import argparse
 import ctypes
 import os
+from concurrent.futures import Future, TimeoutError
 from pathlib import Path
-from queue import Empty
+from queue import Empty, Queue
 import sys
+from threading import Lock
+import webbrowser
 import tkinter as tk
 from tkinter import filedialog, font, messagebox, simpledialog, ttk
 
@@ -89,7 +93,7 @@ def table(parent, columns, height=10):
 
 
 class ToolboxApp:
-    def __init__(self, root, service):
+    def __init__(self, root, service, *, initial_ready=None):
         self.root, self.service = root, service
         self.reader = None
         self.pending = []
@@ -178,7 +182,7 @@ class ToolboxApp:
         self._build_settings()
         self._load_form(default_plan())
         root.protocol("WM_DELETE_WINDOW", self.request_close)
-        self.pending.append((service.ready, self._ready, "初始化"))
+        self.pending.append((initial_ready or service.ready, self._ready, "初始化"))
         self.poll_id = root.after(80, self._poll)
 
     def _send(self, command, callback=None, **kwargs):
@@ -2106,15 +2110,257 @@ class ToolboxApp:
         # 等设置写入完成再关闭服务，避免 closing 标记拒绝已排队的保存命令。
 
 
-def main():
+
+class StudioLauncherApp:
+    """Tk 负责原生对话框和进程寿命，工作台负责 Web 状态与事件。"""
+
+    PICKER_TIMEOUT = 180
+    PICKER_BUSY = "已有系统文件选择窗口正在打开，请先完成选择"
+
+    def __init__(self, root, service, *, open_browser=True, browser_opener=None):
+        from toolbox.gui.web_console import StudioWebServer
+
+        self.root, self.service = root, service
+        self.browser_opener = browser_opener or webbrowser.open
+        self.picker_queue = Queue()
+        self._picker_lock = Lock()
+        self._picker_active = None
+        self._picker_showing = False
+        self._picker_blocked = False
+        self.closing = False
+        self.handoff = None
+        self.shutdown = None
+        self.started = service.ready
+        root.title("淘宝工具箱 · Studio")
+        root.geometry("440x240")
+        root.configure(background="#F5F4F1")
+        root.protocol("WM_DELETE_WINDOW", self.request_close)
+        configure_display(root)
+        card = ttk.Frame(root, padding=18)
+        card.pack(fill="both", expand=True)
+        ttk.Label(card, text="淘宝链接优化工具", font="TkHeadingFont").pack(anchor="w")
+        self.status = tk.StringVar(master=root, value="正在启动本地工作台…")
+        ttk.Label(card, textvariable=self.status, wraplength=390).pack(anchor="w", pady=(5, 12))
+        ttk.Button(card, text="打开 Web 主控台", command=self.open_console).pack(fill="x", pady=2)
+        ttk.Button(card, text="打开素材整理台", command=lambda: self.open_console("#organizer")).pack(fill="x", pady=2)
+        ttk.Button(card, text="切换为经典桌面窗口（备用）", command=self.request_classic).pack(fill="x", pady=2)
+        ttk.Button(card, text="安全退出", command=self.request_close).pack(fill="x", pady=2)
+        self.auto_open = open_browser
+        self.root.after(40, self._poll)
+        self.studio = StudioWebServer(service, path_picker=self.pick_path)
+
+    def open_console(self, fragment=""):
+        if self.closing or self.handoff is not None:
+            return
+        try:
+            opened = self.browser_opener(self.studio.mint_bootstrap_url(fragment))
+        except Exception:
+            opened = False
+        if opened is False:
+            self.status.set("默认浏览器未打开，请再次点击或切换为经典桌面窗口。")
+
+    def pick_path(self, kind, purpose=None):
+        answer = Future()
+        with self._picker_lock:
+            if self._picker_blocked:
+                return ""
+            if self._picker_active is not None or self._picker_showing:
+                raise RuntimeError(self.PICKER_BUSY)
+            self._picker_active = answer
+            self.picker_queue.put((kind, purpose, answer))
+        try:
+            return answer.result(timeout=self.PICKER_TIMEOUT)
+        except TimeoutError:
+            with self._picker_lock:
+                if not answer.done():
+                    answer.set_exception(RuntimeError("等待系统文件选择超时，请关闭选择窗口后重试"))
+                    self._clear_picker_queue()
+            return answer.result()
+        finally:
+            with self._picker_lock:
+                if self._picker_active is answer:
+                    self._picker_active = None
+
+    def _clear_picker_queue(self):
+        while True:
+            try:
+                _, _, answer = self.picker_queue.get_nowait()
+            except Empty:
+                return
+            if not answer.done():
+                answer.set_result("")
+
+    def _drain_pickers(self):
+        with self._picker_lock:
+            self._picker_blocked = True
+            answer, self._picker_active = self._picker_active, None
+            if answer is not None and not answer.done():
+                answer.set_result("")
+            self._clear_picker_queue()
+
+    def _resume_commands(self):
+        self.studio.resume_commands()
+        with self._picker_lock:
+            self._picker_blocked = False
+
+    def close(self):
+        self._drain_pickers()
+        self.studio.close()
+
+    def _service_picker(self):
+        with self._picker_lock:
+            try:
+                kind, purpose, answer = self.picker_queue.get_nowait()
+            except Empty:
+                return
+            if answer.done():
+                return
+            self._picker_showing = True
+        options = {"parent": self.root}
+        if kind == "open":
+            options["filetypes"] = [("任务表", "*.csv *.xlsx")]
+        if kind == "save":
+            suffix = ".zip" if purpose == "diagnostics" else ".xlsx"
+            options.update(defaultextension=suffix, filetypes=[("导出文件", "*" + suffix)])
+        value, error = "", None
+        try:
+            try:
+                self.root.deiconify()
+                self.root.lift()
+                self.root.attributes("-topmost", True)
+                self.root.update_idletasks()
+            except tk.TclError:
+                pass
+            if not answer.done():
+                picker = {"directory": filedialog.askdirectory, "open": filedialog.askopenfilename,
+                          "save": filedialog.asksaveasfilename}[kind]
+                value = picker(**options) or ""
+        except Exception as exc:
+            error = exc
+        finally:
+            try:
+                self.root.attributes("-topmost", False)
+            except tk.TclError:
+                pass
+            with self._picker_lock:
+                self._picker_showing = False
+                if not answer.done():
+                    if error is None:
+                        answer.set_result(value)
+                    else:
+                        answer.set_exception(error)
+
+    def _poll(self):
+        self._service_picker()
+        if self.started is not None and self.started.done():
+            try:
+                self.started.result()
+            except Exception as exc:
+                self.status.set("启动失败：" + str(exc))
+            else:
+                self.status.set("本地工作台已就绪。请保留此窗口以便安全退出。")
+                if self.auto_open:
+                    self.open_console()
+            self.started = None
+        if self.handoff is not None and self.handoff.done():
+            try:
+                self.handoff.result()
+            except Exception as exc:
+                self.handoff = None
+                self._resume_commands()
+                self.status.set(str(exc))
+            else:
+                self.close()
+                for widget in self.root.winfo_children():
+                    widget.destroy()
+                ToolboxApp(self.root, self.service, initial_ready=self.handoff)
+                return
+        if self.shutdown is not None and self.shutdown.done():
+            try:
+                self.shutdown.result()
+            except Exception as exc:
+                self.shutdown = None
+                self.closing = False
+                self._resume_commands()
+                self.status.set("安全退出失败，请重试：" + str(exc))
+            else:
+                self.close()
+                self.root.destroy()
+                return
+        self.root.after(60, self._poll)
+
+    def request_classic(self):
+        if self.closing or self.handoff is not None:
+            return
+        if self.service.is_running:
+            self.status.set("请等待批次安全结束后再切换。")
+            return
+        self.studio.suspend_commands()
+        self._drain_pickers()
+        self.handoff = self.service.submit("studio_handoff")
+
+    def request_close(self):
+        if self.closing or self.handoff is not None:
+            return
+        if self.service.is_running and not messagebox.askyesno(
+                "停止并退出", "确认停止并等待安全收尾后退出？已进入提交的链接会完成保存确认与回读。",
+                parent=self.root):
+            return
+        self.closing = True
+        self.studio.suspend_commands()
+        self._drain_pickers()
+        self.status.set("正在等待后台安全退出…")
+        self.shutdown = self.service.close()
+
+
+def main(argv=None):
     from toolbox.gui.service import ToolboxService
+
+    parser = argparse.ArgumentParser(description="淘宝链接优化工具")
+    parser.add_argument("--classic", action="store_true", help="启用经典桌面窗口")
+    parser.add_argument("--no-browser", action="store_true", help="仅启动工作台，不自动打开浏览器")
+    args = parser.parse_args(argv)
+    classic = args.classic or os.environ.get("TOOLBOX_GUI_CLASSIC") == "1"
     enable_dpi()
     try:
         root = tk.Tk()
     except tk.TclError as exc:
+        if args.no_browser and not classic:
+            return _headless_studio(ToolboxService())
         print("无法启动图形界面，请在有桌面显示的环境运行：{}".format(exc), file=sys.stderr)
         return 1
     service = ToolboxService()
-    ToolboxApp(root, service)
-    root.mainloop()
+    launcher = None
+    try:
+        if classic:
+            ToolboxApp(root, service)
+        else:
+            launcher = StudioLauncherApp(root, service, open_browser=not args.no_browser)
+        root.mainloop()
+    finally:
+        try:
+            if launcher is not None:
+                launcher.close()
+        finally:
+            if not service.is_closed:
+                service.close().result()
+    return 0
+
+
+def _headless_studio(service):
+    from toolbox.gui.web_console import StudioWebServer
+
+    studio = StudioWebServer(service)
+    try:
+        service.ready.result()
+        print("在本机浏览器打开 " + studio.bootstrap_url, flush=True)
+        while not service.is_closed:
+            studio._closed.wait(1)
+    except KeyboardInterrupt:
+        studio.suspend_commands()
+    finally:
+        try:
+            service.close().result()
+        finally:
+            studio.close()
     return 0

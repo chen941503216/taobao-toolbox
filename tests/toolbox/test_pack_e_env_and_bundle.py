@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_version_cli_and_diagnostic_manifest_agree(tmp_path, capsys):
     from toolbox.cli import main
-    assert VERSION == toolbox.__version__ == '0.7.7'
+    assert VERSION == toolbox.__version__ == '0.7.8'
     with pytest.raises(SystemExit) as done:
         main(['--version'])
     assert done.value.code == 0 and VERSION in capsys.readouterr().out

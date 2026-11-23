@@ -26,6 +26,8 @@ SOURCE_SUFFIXES = frozenset(('.py', '.json', '.md', '.txt', '.bat', '.xls', '.ht
 RUNTIME_TEST_NAMES = frozenset(('test', 'testing', '_pytest', 'pytest', 'pytest_asyncio', 'idlelib',
                               'pip', 'ensurepip', 'scripts'))
 REQUIRED_FILES = ('toolbox/__init__.py', 'toolbox/version.py', 'toolbox/gui/__main__.py',
+    'toolbox/gui/web_console.py', 'toolbox/gui/static/console.html',
+    'toolbox/gui/static/console.css', 'toolbox/gui/static/console.js',
     'toolbox/drivers/real.py', 'toolbox/drivers/verified_modules.json', 'toolbox/core/env_check.py',
     'toolbox/organizer/static/index.html', 'toolbox/organizer/static/app.js', 'toolbox/organizer/static/app.css',
     'toolbox/assets/尺码模板.xls', 'sizechart-tool/template/崔婶儿尺码表模板.xls',

@@ -9,6 +9,7 @@ const BATCH_BYTES = 15 * 1024 * 1024;
 let state = null, current = null, csrf = '', refreshSerial = 0, opSerial = 0;
 let pumping = false, refreshing = false, globalBusy = false, syncingTasks = false, errorVisible = false, cropSession = null, chartSession = null, chartReqSeq = 0, draggingModule = '';
 let displayOrder = [];
+let studioConsole = '', imageScopeProbe = null, expiredImageScope = '';
 let lastSyncError = '';
 const dialogFocus = new Map();
 const queue = [], drafts = new Map(), histories = new Map(), selections = new Map(), views = new Map(), recovering = new Set();
@@ -36,10 +37,42 @@ function swapNode(oldNode, newNode) {
   if (idx < 0) return;
   children[idx] = newNode; parent.replaceChildren(...children);
 }
+function reportImageScope(img) {
+  const {imageScope: scope, imageUrl: url} = img.dataset;
+  if (!studioConsole || !img.src || !scope || state?.scope !== scope || expiredImageScope === scope || imageScopeProbe) return;
+  imageScopeProbe = fetch(url, {credentials:'same-origin', cache:'no-store'}).then(async response => {
+    let warning = '';
+    if (response.status === 409) {
+      warning = '店铺空间或素材目录已切换，请刷新页面。';
+    } else if (response.status === 400) {
+      const {error} = await response.json();
+      if (/素材根目录|当前空间或素材目录/.test(error)) {
+        warning = '当前空间或素材目录已切换或失效，请刷新后返回主控台核对。';
+      }
+    }
+    if (warning && state?.scope === scope) {
+      expiredImageScope = scope;
+      const lightbox = $('lightbox-dialog');
+      if (lightbox.open) lightbox.close();
+      showStudioNavigation();
+      message(warning, true);
+    }
+  }).catch(() => {}).finally(() => { imageScopeProbe = null; });
+  return imageScopeProbe;
+}
+function setImageSource(img, url, thumbWidth = null) {
+  if (typeof url !== 'string' || !url.startsWith('/image?')) return;
+  const scope = state?.scope;
+  const scoped = url + (scope ? '&scope=' + encodeURIComponent(scope) : '') + (thumbWidth ? '&w=' + thumbWidth : '');
+  if (!img.dataset.imageUrl) img.addEventListener('error', () => reportImageScope(img));
+  img.dataset.imageScope = scope || '';
+  img.dataset.imageUrl = scoped;
+  img.src = scoped;
+}
 function image(info, thumbWidth = 320, eager = false) {
   const n = el('img');
   n.draggable = false;
-  if (typeof info.url === 'string' && info.url.startsWith('/image?')) n.src = thumbWidth ? info.url + '&w=' + thumbWidth : info.url;
+  setImageSource(n, info.url, thumbWidth);
   n.alt = info.name; n.decoding = 'async'; n.loading = eager ? 'eager' : 'lazy'; return n;
 }
 function key(folder, module, scope = state.scope) { return JSON.stringify([scope, folder, module]); }
@@ -52,6 +85,7 @@ async function api(action, data = null, target = null) {
   const options = {credentials:'same-origin', headers:{}};
   if (data !== null) { options.method = 'POST'; options.headers = {'Content-Type':'application/json','X-Organizer-Token':target ? target.token : csrf}; options.body = JSON.stringify(data); }
   const response = await fetch('/api/' + action, options);
+  if (response.headers?.get('X-Studio-Console') === '/console') showStudioNavigation();
   const result = await response.json();
   if (!response.ok) { const error = new Error(result.error || '本地请求失败'); error.status = response.status; throw error; }
   return result;
@@ -198,7 +232,11 @@ async function syncTasks() {
       : ((state && state.items) || []).filter(r => !r.error && r.bound && r.modules && r.modules.size_chart && r.modules.size_chart.status === 'invalid').length;
     const extra = (result.errors || []).length ? '\n' + result.errors.join('\n') : '';
     const nextTip = pendingCharts ? `其中 ${pendingCharts} 个尺码表待审核（点「识别并审核尺码表」或回桌面点「一键审核」）。` : '请回桌面端选要更换的内容并开跑。';
-    message(`已同步 ${result.imported} 个任务到桌面端。${nextTip}${extra}`);
+    const synchronized = state.console_url === '/console'
+      ? `已同步 ${result.imported} 个任务。可点顶部「返回主控台」继续。${pendingCharts ? `其中 ${pendingCharts} 个尺码表待审核。` : ''}`
+      : `已同步 ${result.imported} 个任务到桌面端。${nextTip}`;
+    if (state.console_url === '/console') $('nav-console').textContent = '返回主控台';
+    message(synchronized + extra);
   } catch (error) {
     lastSyncError = error.message;
     throw error;
@@ -240,19 +278,44 @@ function consumeUrlFocus() {
   }
   return parsed;
 }
+function showStudioNavigation() {
+  studioConsole = '/console';
+  if ($('studio-nav')) $('studio-nav').hidden = false;
+}
 function resolveFocusTarget(result, focus) {
   if (!focus || !result || !Array.isArray(result.items)) return null;
   const items = result.items.filter(r => !r.error);
-  const row = (focus.folder && items.find(r => r.folder_name === focus.folder))
-    || (focus.item_id && items.find(r => r.item_id === focus.item_id))
-    || (focus.folder ? items.find(r => r.folder_name.endsWith('_' + focus.folder) || r.folder_name === focus.item_id) : null)
-    || null;
-  const mod = focus.module && MODULES.includes(focus.module) ? focus.module : '';
-  return (row || mod) ? {row, module: mod} : null;
+  const module = MODULES.includes(focus.module) ? focus.module : '';
+  let row = null;
+  if (focus.folder) {
+    const folderRow = items.find(r => r.folder_name === focus.folder);
+    if (focus.item_id && folderRow?.bound && folderRow.item_id && folderRow.item_id !== focus.item_id) {
+      return {row: null, module, conflict: {folder: folderRow.folder_name, boundId: folderRow.item_id, expectedId: focus.item_id}};
+    }
+    row = folderRow || null;
+  } else if (focus.item_id) {
+    const byId = items.filter(r => r.item_id === focus.item_id);
+    if (byId.length === 1) row = byId[0];
+  }
+  const missing = !row && (focus.folder || focus.item_id);
+  return {row, module, missing, parent: focus.parent === '1'};
+}
+function showFocusedItem(focused) {
+  if (!focused) return;
+  if (focused.conflict) {
+    const {folder, boundId, expectedId} = focused.conflict;
+    message(`素材绑定冲突：目录「${folder}」已绑定商品 ID ${boundId}，任务预期商品 ID ${expectedId}。请核对绑定。`, true);
+  } else if (focused.missing) {
+    message('未在当前素材根目录找到目标款（' + focused.missing + '），请检查目录结构或重名冲突。', true);
+  } else if (focused.module && current) {
+    const box = jumpToModule(focused.module, true);
+    highlightSkippedDetail(box, focused.module);
+  }
 }
 function applyState(result, selectName = current && current.folder_name) {
   drafts.clear(); histories.clear(); selections.clear(); if (!state || state.scope !== result.scope) views.clear();
   state = result; csrf = result.csrf_token;
+  if (result.console_url === '/console') showStudioNavigation();
   const focus = consumeUrlFocus() || result.initial_focus || null;
   const focused = resolveFocusTarget(result, focus);
   displayOrder = result.items.map(row => {
@@ -260,12 +323,11 @@ function applyState(result, selectName = current && current.folder_name) {
       MODULES.some(module => moduleVisualState(row, module) === 'warn') ? 2 : isItemReady(row) ? 3 : 4;
     return {folder: row.folder_name, priority};
   }).sort((a, b) => a.priority - b.priority).map(entry => entry.folder);
-  current = (focused && focused.row) || (selectName && result.items.find(r => r.folder_name === selectName && !r.error)) || result.items.find(r => !r.error) || null;
-  renderHeader(); renderItems(); if (current) renderItem(true); else $('workspace').replaceChildren(el('div','从左侧选择一款，开始整理。','empty'));
-  if (focused && focused.module && current) {
-    const box = jumpToModule(focused.module, true);
-    highlightSkippedDetail(box, focused.module);
-  }
+  current = (focused?.missing || focused?.conflict) ? null : focused?.row ||
+    (selectName && result.items.find(r => r.folder_name === selectName && !r.error)) || result.items.find(r => !r.error) || null;
+  renderHeader(); renderItems(); if (current) renderItem(true); else renderEmptyWorkspace();
+  showFocusedItem(focused);
+  return focused;
 }
 async function refresh() {
   if (queue.length) throw new Error('请等待自动保存与导入完成后刷新。');
@@ -273,7 +335,10 @@ async function refresh() {
   refreshing = true;
   try {
     const result = await api('state?fast=1'); if (serial !== refreshSerial) return;
-    applyState(result); message(`已刷新 ${result.items.length} 款。调序自动保存，整理完成后同步任务。`);
+    const focused = applyState(result);
+    if (focused?.missing || focused?.conflict) return;
+    if (focused?.parent) message('已切换到该款所在的上级目录：' + result.root);
+    else message(`已刷新 ${result.items.length} 款。调序自动保存，整理完成后同步任务。`);
   } finally { if (serial === refreshSerial) refreshing = false; }
 }
 function isItemReady(row) {
@@ -320,7 +385,21 @@ function setNextPendingStatus(text) {
   status.textContent = text;
   status.hidden = !text;
 }
-function selectItem(row) { if (row.error) { message(row.error, true); return; } setNextPendingStatus(''); current = getRow(row.folder_name); if ($('items').children.length) syncActiveItem(); else renderItems(); renderItem(); }
+function renderEmptyWorkspace() {
+  setNextPendingStatus('');
+  $('workspace').replaceChildren(el('div', '从左侧选择一款，开始整理。', 'empty'));
+}
+function selectItem(row) {
+  if (row?.error) { message(row.error, true); return; }
+  current = row ? getRow(row.folder_name) : null;
+  if ($('items').children.length) syncActiveItem(); else renderItems();
+  if (current) {
+    setNextPendingStatus('');
+    renderItem();
+  } else {
+    renderEmptyWorkspace();
+  }
+}
 function hasOnlyChartInvalid(row) {
   const chart = (row.modules || {}).size_chart || {};
   return chart.status === 'invalid' && (chart.files || []).length > 0 && !row.untracked_count && MODULES.filter(m => m !== 'size_chart').every(m => ((row.modules || {})[m] || {}).status !== 'invalid');
@@ -433,7 +512,7 @@ function placeWithOptimism(target, assignments) {
           if (a.replace_file) {
             const existing = Array.from(box.querySelectorAll('.slots [data-filename]')).find(n => n.dataset.filename === a.replace_file);
             const img = existing && existing.querySelector('img');
-            if (img && typeof info.url === 'string' && info.url.startsWith('/image?')) img.src = info.url + '&w=320';
+            if (img) setImageSource(img, info.url, 320);
           } else if (emptyIdx < empties.length) {
             empties[emptyIdx++].replaceChildren(image(info, 320, true));
           }
@@ -1540,7 +1619,7 @@ async function loadChartOcr(forceOcr) {
     $('chart-review-jin').checked = actualJin;
     session.appliedJinToKg = actualJin;
     session.unitDirty = false;
-    if (res.screenshot_url) $('chart-review-image').src = res.screenshot_url;
+    setImageSource($('chart-review-image'), res.screenshot_url);
     $('chart-review-selection').textContent = res.from_saved && res.approved
       ? '已加载上次审核通过的尺码表；可直接修改并重新保存，或点「重新识别」。'
       : session.suspectSet.size
@@ -1573,14 +1652,14 @@ function openChartReview(row) {
     dirty: false, busy: true, saving: false, stale: false,
     appliedJinToKg: false, unitDirty: false,
   };
-  $('chart-review-image').src = file.url || '';
+  setImageSource($('chart-review-image'), file.url);
   $('chart-review-table-wrap').replaceChildren();
   $('chart-review-error').textContent = '';
   syncChartDialogButtons();
   $('chart-review-dialog').showModal();
   return loadChartOcr(false);
 }
-function openLightbox(info) { dialogFocus.set('lightbox-dialog',document.activeElement); const n = $('lightbox-image'); n.src = info.url; n.alt = info.name; $('lightbox-dialog').showModal(); }
+function openLightbox(info) { dialogFocus.set('lightbox-dialog',document.activeElement); const n = $('lightbox-image'); setImageSource(n, info.url); n.alt = info.name; $('lightbox-dialog').showModal(); }
 let splitSession = null;
 function formatSplitMessage(res) {
   const s = (res && res.split_summary) || {};
@@ -1611,7 +1690,7 @@ async function openSplitPreview(target, filename) {
   $('split-confirm').disabled = true;
   image.onload = () => { if (splitSession?.preview === preview) $('split-confirm').disabled = false; };
   image.onerror = () => { if (splitSession?.preview === preview) status.textContent = '原图加载失败，请重新打开。'; };
-  image.src = preview.url;
+  setImageSource(image, preview.url);
   dialog.showModal();
 }
 $('split-confirm').addEventListener('click', () => run(async () => {
@@ -1632,7 +1711,7 @@ function openCrop(target, info) {
   const n = $('crop-image'); cropSession = {target:Object.freeze({...target,module:'size_chart'}),info,ready:false,start:null,box:null}; $('crop-full').disabled = true; $('crop-confirm').disabled = true; $('crop-selection').hidden = true; $('crop-hint').textContent = '正在加载原图…';
   n.onload = () => { if (!cropSession || cropSession.info !== info) return; cropSession.ready = n.naturalWidth >= 8 && n.naturalHeight >= 8; $('crop-full').disabled = !cropSession.ready; $('crop-hint').textContent = cropSession.ready ? '拖拽框选尺码区域。' : '图片尺寸太小，无法提取。'; };
   n.onerror = () => { if (cropSession) { cropSession.ready = false; $('crop-full').disabled = true; $('crop-confirm').disabled = true; $('crop-hint').textContent = '原图加载失败，请重新打开。'; } };
-  n.src = info.url; $('crop-dialog').showModal();
+  setImageSource(n, info.url); $('crop-dialog').showModal();
 }
 $('crop-full').addEventListener('click', () => run(async () => {
   if (!cropSession?.ready) return;
@@ -1951,6 +2030,14 @@ $('sync-live-skus').addEventListener('click',() => { closeHeaderMenus(); return 
   message(parts.join('\n'), !!(r.stopped_error || (r.warnings && r.warnings.length)));
 }); });
 $('catalog-sync').addEventListener('click',() => { closeHeaderMenus(); return run(async () => { const r = await globalWrite('catalog_sync'); message(`本店索引已同步 ${r.imported} 个宝贝。\n${(r.warnings || []).join('\n')}`); }); });
+if ($('nav-console')) $('nav-console').addEventListener('click', () => {
+  if (!studioConsole) return;
+  if (queue.length || syncingTasks || globalBusy) {
+    message('请等待整理操作、保存和同步完成后返回主控台。', true);
+    return;
+  }
+  window.location.assign(studioConsole);
+});
 $('sync-tasks').addEventListener('click',() => { closeHeaderMenus(); return run(syncTasks); });
 $('clear-conflict').addEventListener('click',() => run(async () => { if (confirm('确认已逐项核对冲突路径、正式素材与 .originals/ 留底？解除锁定不会自动修复磁盘文件。')) { await globalWrite('clear_conflict'); errorVisible = false; message('已解除冲突锁定，请重新预检。'); } }));
 $('catalog-file').addEventListener('change',() => { closeHeaderMenus(); return run(async () => { const file = $('catalog-file').files[0]; if (!file) return; if (file.size > 16 * 1024 * 1024) throw new Error('商品表不能超过 16MB'); const content = await readBase64(file); const r = await globalWrite('catalog_import',{filename:file.name,content_base64:content}); message(`已导入 ${r.imported} 条商品索引，可点顶栏「一键智能整理」自动匹配绑 ID。\n${(r.warnings || []).join('\n')}`); $('catalog-file').value = ''; }); });
@@ -1963,12 +2050,11 @@ window.addEventListener('hashchange', () => {
   const focus = consumeUrlFocus();
   const focused = resolveFocusTarget(state, focus);
   if (!focused) return;
-  if (focused.row && (!current || current.folder_name !== focused.row.folder_name)) {
+  if (focused.missing || focused.conflict) {
+    selectItem(null);
+  } else if (focused.row && current?.folder_name !== focused.row.folder_name) {
     selectItem(focused.row);
   }
-  if (focused.module && current) {
-    const box = jumpToModule(focused.module, true);
-    highlightSkippedDetail(box, focused.module);
-  }
+  showFocusedItem(focused);
 });
 run(refresh);

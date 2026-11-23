@@ -2,6 +2,9 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const path = require('node:path');
+const scriptPath = process.argv[2] || path.resolve(__dirname, '../../toolbox/organizer/static/app.js');
+const cssPath = process.argv[3] || path.join(path.dirname(scriptPath), 'app.css');
 class Element {
   constructor(tag = 'div') { this.tagName = tag.toUpperCase(); this.children = []; this.listeners = {}; this.dataset = {}; this.style = {}; this.className = ''; this.value = ''; this._text = ''; this.checked = false; this.scrollTop = 0; this.hidden = false; this.open = false; this.files = []; this.rect = {left:0,top:0,width:200,height:300}; }
   set textContent(value) { this._text = String(value); this.children = []; }
@@ -46,7 +49,7 @@ function item(name, revision) {
   return {folder_name:name,revision,bound:true,item_id:name,note:attack,catalog_match:{title:attack,colors:['黑/白','黑色','RED','red','CON','点.']},candidates:[],loose_files:[],loose_count:0,png_count:0,untracked_count:0,modules};
 }
 const ids = {};
-const html = fs.readFileSync(process.argv[2].replace(/app.js$/, 'index.html'),'utf8');
+const html = fs.readFileSync(path.join(path.dirname(scriptPath), 'index.html'),'utf8');
 for (const [,tag,id] of html.matchAll(/<([a-z]+)[^>]*\bid="([^"]+)"/g)) ids[id] = new Element(tag);
 for (const value of ['all','draft','invalid','ready']) { const option = new Element('option'); option.value = value; ids.filter.appendChild(option); }
 ids.filter.value = 'all'; ids['crop-confirm'].disabled = true; ids['chart-review-approve'].disabled = true;
@@ -54,14 +57,24 @@ const backend = {space_name:attack,root:'/tmp/materials',scope:'scope-a',csrf_to
 const requests = [], confirms = [], sessions = new Map(); let orderGate = null, failOrder = false, failBatch = null, failUploadStatus = 400, rev = 1;
 let bindGate = null, failBind = false, approveGate = null, failChartConflict = false, onBatchBind = null, onBatchConvert = null, failNextRefresh = false, convertReusedOverride = 0;
 function currentBackend(body) { const row = backend.items.find(r => r.folder_name === body.folder_name); assert.ok(row, 'frozen folder exists'); return row; }
-function response(result, status = 200) { return {ok:status === 200,status,json:async () => clone(result)}; }
+let stateError = 0, imageError = '';
+function response(result, status = 200, studio = false) {
+  return {ok:status === 200,status,headers:{get: name => studio && name === 'X-Studio-Console' ? '/console' : null},
+    json:async () => clone(result)};
+}
+const scopeFromImage = src => new URL(src, 'http://local').searchParams.get('scope');
 const windows = new Element('window');
 const context = vm.createContext({document:{getElementById:id => ids[id] || find(ids.workspace,e => e.id === id), createElement:tag => new Element(tag),querySelector:selector => Object.values(ids).find(n => matches(n,selector)) || null},window:windows,confirm:text => { confirms.push(text); return true; },console,Uint8Array,btoa:raw => Buffer.from(raw,'binary').toString('base64'),
   fetch:async (url,options = {}) => {
     const body = options.body && JSON.parse(options.body); requests.push({url,options,body});
     if (url === '/api/state' || url === '/api/state?fast=1') {
       if (failNextRefresh) { failNextRefresh = false; return Promise.reject(new Error('刷新同步失败')); }
-      return response(backend);
+      if (stateError) return response({error:'请先选择素材根目录'}, stateError, true);
+      return response(backend, 200, Boolean(backend.console_url));
+    }
+    if (url.startsWith('/image?')) {
+      if (imageError) return response({error:imageError}, 400);
+      return response({}, scopeFromImage(url) === backend.scope ? 200 : 409);
     }
     if (url.startsWith('/api/item?')) { const name = new URL('http://local' + url).searchParams.get('folder_name'); return response(backend.items.find(r => r.folder_name === name)); }
     if (url.includes('catalog_search')) return response([]);
@@ -182,7 +195,7 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
     else throw new Error('Unexpected write ' + url);
     row.revision = 'rev-' + (++rev); return response(row);
   }});
-const source = fs.readFileSync(process.argv[2],'utf8'); vm.runInContext(source,context);
+const source = fs.readFileSync(scriptPath,'utf8'); vm.runInContext(source,context);
 const evaluate = code => vm.runInContext(code,context);
 async function idle() { for (let i = 0; i < 40; i++) { await tick(); if (!evaluate('queue.length || pumping')) return; } throw new Error('queue did not settle'); }
 async function assertCompositionEnterIgnored(field, endpoint) {
@@ -322,10 +335,14 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.ok(!find(moduleBox('images_11'),e => e.classList.contains('dropzone')));
   assert.ok(byClass(moduleBox('long_image'),'single-body'));
   assert.ok(byClass(moduleBox('size_chart'),'single-body'));
-  assert.ok(card('main.jpg','images_11').querySelector('img').src.endsWith('&w=320'));
+  const mainThumb = card('main.jpg','images_11').querySelector('img').src;
+  assert.ok(mainThumb.endsWith('&w=320'));
+  assert.equal(scopeFromImage(mainThumb), 'scope-a');
   assert.equal(card('main.jpg','images_11').querySelector('img').decoding,'async');
   assert.equal(card('main.jpg','images_11').querySelector('img').loading,'eager');
-  assert.ok(byClass(moduleBox('detail'),'phone').children[0].src.endsWith('&w=750'));
+  const detailThumb = byClass(moduleBox('detail'),'phone').children[0].src;
+  assert.ok(detailThumb.endsWith('&w=750'));
+  assert.equal(scopeFromImage(detailThumb), 'scope-a');
   assert.deepEqual(phoneNames(),['a.jpg','b.jpg','c.jpg']);
   assert.ok(moduleBox('detail').textContent.includes('启用 4 张 · 预检通过 3 张 · 跳过超长 1 张'));
   const mode = find(moduleBox('detail'),e => e.tagName === 'SELECT'); mode.value = 'skipped'; await mode.fire('change'); assert.ok(byClass(moduleBox('detail'),'phone').textContent.includes('超长不上传')); mode.value = 'accepted'; await mode.fire('change');
@@ -413,6 +430,7 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   await ids['crop-confirm'].click(); await idle(); const extract = requests.filter(r => r.url === '/api/size-chart/extract').at(-1); assert.deepEqual(extract.body.crop_box,[50,100,550,600]); assert.equal(extract.body.module,'size_chart');
   assert.equal(ids['crop-image'].src,undefined); assert.equal(ids['crop-image'].onload,null);
   await btn(moduleBox('size_chart'),'框选提取').click(); assert.ok(ids['crop-image'].src && !ids['crop-image'].src.includes('&w='));
+  assert.equal(scopeFromImage(ids['crop-image'].src), 'scope-a');
   await ids['crop-dialog'].fire('click',{clientX:250,clientY:50});
   assert.equal(ids['crop-dialog'].open,true,'clicking outside keeps the crop dialog open');
   await ids['crop-cancel'].click();
@@ -517,6 +535,7 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   const lightbox = ids['lightbox-dialog'], lightboxImage = ids['lightbox-image'];
   assert.equal(lightbox.open,true);
   assert.ok(lightboxImage.src);
+  assert.equal(scopeFromImage(lightboxImage.src), 'scope-a');
   await lightbox.fire('click',{clientX:50,clientY:50});
   assert.equal(lightbox.open,true,'clicking inside the preview keeps it open');
   await lightbox.fire('click',{target:lightboxImage,clientX:250,clientY:50});
@@ -826,6 +845,95 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.ok(moduleBox('detail').scrolled);
   assert.ok(card('tall.jpg').classList.contains('skip-highlight'));
 
+  windows.location.hash = '#folder=不存在&item_id=123456789999&module=detail';
+  await ids.refresh.click();
+  assert.equal(evaluate('current'), null);
+  assert.match(ids.message.textContent, /未在当前素材根目录找到目标款/);
+  assert.ok(ids.message.className.includes('error'));
+  assert.equal(find(ids.workspace, n => n.id === 'module-detail'), undefined);
+
+  const originalItems = backend.items;
+  backend.items = [
+    {...item('供应商款', 'conflict-b'), item_id: 'B'},
+    {...item('A_旧图', 'old-a'), item_id: 'A'},
+  ];
+  const conflictFocus = {folder:'供应商款', item_id:'A', module:'detail'};
+  backend.initial_focus = conflictFocus;
+  await ids.refresh.click();
+  delete backend.initial_focus;
+  function assertBindingConflict() {
+    assert.equal(evaluate('current'), null);
+    assert.ok(ids.message.classList.contains('error'));
+    assert.match(ids.message.textContent, /素材绑定冲突.*供应商款.*ID B.*任务预期商品 ID A/);
+    assert.ok(ids.items.children.every(node => !node.classList.contains('active')));
+    assert.equal(find(ids.workspace, n => n.id === 'module-detail'), undefined);
+  }
+  assertBindingConflict();
+  windows.location.hash = '#folder=不存在&item_id=A&module=detail';
+  await ids.refresh.click();
+  assert.equal(evaluate('current'), null);
+  assert.match(ids.message.textContent, /未在当前素材根目录找到目标款.*不存在/);
+  backend.initial_focus = {item_id:'A', module:'detail'};
+  await ids.refresh.click();
+  delete backend.initial_focus;
+  assert.equal(evaluate('current.folder_name'), 'A_旧图');
+  windows.location.hash = '#' + new URLSearchParams(conflictFocus);
+  await windows.fire('hashchange');
+  assertBindingConflict();
+  backend.items[0].bound = false;
+  backend.items[0].item_id = '';
+  backend.initial_focus = conflictFocus;
+  await ids.refresh.click();
+  delete backend.initial_focus;
+  assert.equal(evaluate('current.folder_name'), '供应商款');
+  backend.items = originalItems;
+
+  // Even an error response with no organizer state exposes navigation.
+  for (const code of [400, 409]) {
+    evaluate("state = null; studioConsole = '';");
+    ids['studio-nav'].hidden = true;
+    stateError = code;
+    let destination = '';
+    windows.location.assign = url => { destination = url; };
+    await ids.refresh.click();
+    assert.equal(ids['studio-nav'].hidden, false);
+    await ids['nav-console'].click();
+    assert.equal(destination, '/console');
+  }
+  stateError = 0;
+  backend.console_url = '/console';
+  await ids.refresh.click();
+  const workspaceImage = () => find(ids.workspace, n => n.tagName === 'IMG' && n.src?.startsWith('/image?'));
+  await ids['dismiss-message'].click();
+  imageError = '素材文件不存在';
+  await workspaceImage().fire('error');
+  assert.equal(ids.message.textContent, '');
+  for (const [nextScope, error, warning, preview] of [
+    ['scope-b', '', /店铺空间或素材目录已切换，请刷新页面/, false],
+    ['scope-c', '请先在主控台选择有效的素材根目录', /素材目录已切换或失效，请刷新后返回主控台核对/, true],
+  ]) {
+    if (preview) {
+      evaluate("openLightbox({url:'/image?path=main.jpg&v=1', name:'main.jpg'})");
+      assert.ok(ids['lightbox-dialog'].open);
+    }
+    const oldImage = preview ? ids['lightbox-image'] : workspaceImage();
+    const previousScope = backend.scope;
+    assert.equal(scopeFromImage(oldImage.src), previousScope);
+    backend.scope = nextScope;
+    imageError = error;
+    ids['studio-nav'].hidden = true;
+    await oldImage.fire('error');
+    assert.match(ids.message.textContent, warning);
+    assert.ok(ids.message.classList.contains('error'));
+    assert.ok(!ids['lightbox-dialog'].open);
+    assert.equal(ids['studio-nav'].hidden, false);
+    assert.equal(scopeFromImage(requests.at(-1).url), previousScope);
+    assert.equal(requests.at(-1).options.cache, 'no-store');
+    await ids.refresh.click();
+    assert.equal(scopeFromImage(workspaceImage().src), nextScope);
+    await ids['dismiss-message'].click();
+  }
+
   const openingTag = id => html.match(new RegExp(`<[^>]+\\sid="${id}"[^>]*>`))[0];
   assert.match(openingTag('lightbox-dialog'),/\sclosedby="any"(?:\s|>)/);
   assert.doesNotMatch(openingTag('crop-dialog'),/\sclosedby(?:\s|=|>)/);
@@ -841,7 +949,7 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   // Unsafe text is always text; static contracts are checked independently of event fixture.
   for (const sink of ['innerHTML','outerHTML','insertAdjacentHTML','document.write','eval(']) assert.ok(!source.includes(sink),sink);
   assert.ok(!/renderReview|review_save|api\('recognize'/.test(source)); assert.ok(!/https:\/\/|\son\w+\s*=/i.test(html));
-  const css = fs.readFileSync(process.argv[3],'utf8'); assert.match(css,/\.phone\{width:375px/); assert.match(css,/\.phone img\{display:block;width:100%;height:auto;margin:0;padding:0;border:0/);
+  const css = fs.readFileSync(cssPath,'utf8'); assert.match(css,/\.phone\{width:375px/); assert.match(css,/\.phone img\{display:block;width:100%;height:auto;margin:0;padding:0;border:0/);
   for (const legacyHex of ['#edf4f0', '#e5f2eb', '#1f483b', '#359477']) assert.ok(!css.includes(legacyHex), 'legacy green hex removed: ' + legacyHex);
   console.log('DOM contract passed: revision chain, item isolation, undo, clear, upload splitting/abort, 409 cancellation, slots, preview, SKU safety, crop, XSS');
 })().catch(error => { console.error(error); process.exitCode = 1; });

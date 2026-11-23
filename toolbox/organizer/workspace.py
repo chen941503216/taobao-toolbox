@@ -25,7 +25,7 @@ from PIL import Image, ImageOps
 
 from toolbox.compat import setup_legacy_paths
 from toolbox.core.validation import validate_item_id
-from toolbox.gui.data_layout import checked_path, atomic_json
+from toolbox.gui.data_layout import checked_path, atomic_json, validated_material_root
 from toolbox.materials.detail_split import analyze_detail_splits, encode_detail_segments, load_detail_rgb, segment_heights
 from toolbox.materials import naming as _naming
 from toolbox.materials.naming import FingerprintCache, _IMAGE_CODES, content_fingerprint
@@ -258,13 +258,8 @@ class _Transaction:
 
 
 class MaterialWorkspace:
-    def __init__(self, material_root, *, settings=None):
-        self.root = Path(material_root).expanduser().absolute()
-        if '..' in self.root.parts:
-            raise ValueError('素材根目录不能包含 ..')
-        checked_path(self.root, self.root, directory=True)
-        if not self.root.is_dir():
-            raise ValueError('素材根目录不存在或不是普通目录')
+    def __init__(self, material_root, *, settings=None, cleanup=True):
+        self.root = validated_material_root(material_root)
         self.settings = MaterialSettings(**settings) if isinstance(settings, dict) else settings or MaterialSettings()
         self.prechecker = MaterialPrechecker(self.settings)
         self._cache_lock = threading.RLock()
@@ -276,7 +271,8 @@ class MaterialWorkspace:
         self.mutation_serial = 0
         self._single_item_mode = False
         _ = self.single_item_mode
-        self._cleanup_expired_stages()
+        if cleanup:
+            self._cleanup_expired_stages()
 
     def _folder_name_binding(self, name):
         match = re.fullmatch(r'([0-9]+)(?:_(.*))?', name)

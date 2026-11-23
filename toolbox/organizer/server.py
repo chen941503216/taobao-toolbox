@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from PIL import Image, ImageOps
 
 from toolbox.compat import sanitize
-from toolbox.gui.data_layout import checked_path
+from toolbox.gui.data_layout import checked_path, validated_material_root
 from toolbox.models import MODULE_ORDER
 from .catalog import (import_catalog_bytes, load_catalog, search_catalog, sync_catalog_from_space,
                       update_catalog)
@@ -41,6 +41,7 @@ ACTION_ALIASES = {
 }
 SINGLE_ITEM_WRITE_ACTIONS = {'detail_split_tall', 'detail_undo_split', 'bind', 'convert', 'route', 'order', 'renumber', 'sku', 'sku_targets', 'place', 'auto_organize', 'extract', 'chart_approve', 'clear', 'upload'}
 WRITE_ACTIONS = SINGLE_ITEM_WRITE_ACTIONS | {'batch_auto_organize', 'batch_bind', 'batch_convert_pngs', 'upload_abort', 'clear_conflict', 'catalog_import', 'catalog_sync', 'sync_tasks', 'sync_live_skus'}
+POST_ONLY_ACTIONS = WRITE_ACTIONS | {'chart_ocr', 'detail_split_preview', 'candidates'}
 
 
 def _equal(left, right):
@@ -59,7 +60,7 @@ class OrganizerConflict(RuntimeError):
 class OrganizerServer:
     def __init__(self, material_root, space_path, *, space_name='模拟空间', write_guard=None,
                  on_mutated=None, sync_tasks=None, sync_live_skus=None, request_handler=None,
-                 workspace=None, ocr_parser=None):
+                 workspace=None, ocr_parser=None, listen=True, cleanup=True):
         self._lock = threading.RLock()
         self._image_lock = threading.Lock()
         self._socket_lock = threading.Lock()
@@ -78,7 +79,15 @@ class OrganizerServer:
         self.request_handler = request_handler
         self.ocr_parser = ocr_parser
         self._closed = False
-        self.configure(material_root, space_path, space_name, workspace=workspace)
+        self.configure(material_root, space_path, space_name, workspace=workspace, cleanup=cleanup)
+        self.httpd = self.thread = self.port = None
+        self.base_url = ''
+        if listen:
+            self.start_http()
+
+    def start_http(self):
+        if self.httpd is not None:
+            return
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -217,7 +226,7 @@ class OrganizerServer:
                         self._reply(200, (ASSETS / name).read_bytes(), types[name])
                     elif path == '/image':
                         parameters = parse_qs(parts.query, keep_blank_values=True)
-                        if not ('path' in parameters and set(parameters) <= {'path', 'v', 'w'}) or any(len(v) != 1 for v in parameters.values()):
+                        if not ('path' in parameters and set(parameters) <= {'path', 'v', 'w', 'scope'}) or any(len(v) != 1 for v in parameters.values()):
                             raise ValueError('图片路径不合法')
                         max_width = None
                         if 'w' in parameters:
@@ -225,7 +234,8 @@ class OrganizerServer:
                             if width_str not in ('160', '320', '750'):
                                 raise ValueError('缩略图尺寸不合法')
                             max_width = int(width_str)
-                        content, mime = owner.read_image(parameters['path'][0], max_width=max_width, workspace=owner.workspace)
+                        content, mime = owner.read_scoped_image(
+                            parameters['path'][0], max_width=max_width, scope=parameters.get('scope', [None])[0])
                         version = parameters.get('v', [''])[0]
                         cache_hdr = 'private, max-age=3600, immutable' if version else 'no-store'
                         self._reply(200, content, mime, cache_control=cache_hdr)
@@ -266,7 +276,7 @@ class OrganizerServer:
 
     @property
     def bootstrap_url(self):
-        return self.base_url + '/?token=' + self.token
+        return self.base_url + '/?token=' + self.token if self.httpd else '/'
 
     @staticmethod
     def _normalize_focus(*, folder=None, item_id=None, module=None):
@@ -290,10 +300,30 @@ class OrganizerServer:
         params = [(k, v) for k, v in (('folder', focus['folder']), ('item_id', focus['item_id']), ('module', focus['module'])) if v]
         return self.bootstrap_url + '#' + urlencode(params)
 
-    def configure(self, material_root, space_path, space_name, *, workspace=None):
+    @property
+    def scope(self):
+        return self._image_target[0]
+
+    @property
+    def workspace(self):
+        return self._image_target[1]
+
+    def configure(self, material_root, space_path, space_name, *, workspace=None, cleanup=True):
         with self._lock:
             if getattr(self, '_rollback_conflicts', {}):
                 raise OrganizerConflict('存在回滚冲突待人工核对，请先确认解除')
+            if not cleanup and getattr(self, '_upload_sessions', {}):
+                raise OrganizerConflict('存在分批导入，请等待完成或取消')
+            target_root = validated_material_root(material_root)
+            space = Path(space_path).absolute()
+            checked_path(space, space, directory=True)
+            load_catalog(space)
+            if workspace is None:
+                previous = getattr(self, 'workspace', None)
+                workspace = (previous if previous is not None and previous.root == target_root else
+                             MaterialWorkspace(target_root, cleanup=False))
+            elif workspace.root != target_root:
+                raise ValueError('素材工作区路径不匹配')
             old_stop = getattr(self, '_prewarm_stop', None)
             if old_stop is not None:
                 old_stop.set()
@@ -305,28 +335,15 @@ class OrganizerServer:
             for batch_id, session in list(getattr(self, '_upload_sessions', {}).items()):
                 self.workspace.cleanup_upload_stage(session['folder_name'], batch_id)
                 del self._upload_sessions[batch_id]
-            target_root = Path(material_root).expanduser().absolute()
-            if workspace is not None:
-                if '..' in target_root.parts or workspace.root != target_root:
-                    raise ValueError('素材工作区路径不匹配')
-                checked_path(workspace.root, workspace.root, directory=True)
+            if cleanup:
                 workspace._cleanup_expired_stages()
-            elif (getattr(self, 'workspace', None) is not None and '..' not in target_root.parts
-                  and self.workspace.root == target_root):
-                workspace = self.workspace
-                checked_path(workspace.root, workspace.root, directory=True)
-                workspace._cleanup_expired_stages()
-            else:
-                workspace = MaterialWorkspace(material_root)
-            space = Path(space_path).absolute()
-            checked_path(space, space, directory=True)
-            load_catalog(space)
-            self.workspace, self.space_path, self.space_name = workspace, space, space_name
-            self.scope = secrets.token_urlsafe(16)
+            self.space_path, self.space_name = space, space_name
             self._idempotency = OrderedDict()
             self._upload_sessions = {}
             self._rollback_conflicts = {}
             self._initial_focus = None
+            # Publish the scope and its workspace together for concurrent image reads.
+            self._image_target = (secrets.token_urlsafe(16), workspace)
 
     def _expire_uploads(self):
         for batch_id, session in list(self._upload_sessions.items()):
@@ -334,11 +351,12 @@ class OrganizerServer:
                 self.workspace.cleanup_upload_stage(session['folder_name'], batch_id)
                 del self._upload_sessions[batch_id]
 
-    def has_active_uploads(self):
+    def has_active_uploads(self, *, expire=True):
         if not self._upload_sessions:
             return False
         with self._lock:
-            self._expire_uploads()
+            if expire:
+                self._expire_uploads()
             return bool(self._upload_sessions)
 
     def has_rollback_conflicts(self):
@@ -405,26 +423,28 @@ class OrganizerServer:
                 self._upload_sessions.pop(batch_id, None)
             raise
 
-    def request(self, action, data, readonly=False):
+    def request(self, action, data, readonly=False, *, dispatch=None):
         action = ACTION_ALIASES.get(action, action)
-        if readonly and (action in WRITE_ACTIONS or action in {'chart_ocr', 'detail_split_preview'}):
+        if readonly and action in POST_ONLY_ACTIONS:
             raise ValueError('该操作必须使用 POST')
-        if self.request_handler is not None:
-            return self.request_handler(action, data, readonly)
+        handler = dispatch or self.request_handler
+        if handler is not None:
+            return handler(action, data, readonly)
         with self._lock:
             return self.perform(action, data, readonly)
 
-    def perform(self, action, data, readonly=False):
+    def perform(self, action, data, readonly=False, *, read_effects=True):
         """鉴权之后串行校验幂等、版本、会话与磁盘事务。"""
         action = ACTION_ALIASES.get(action, action)
         with self._lock:
             if self._closed:
                 raise OrganizerConflict('整理台已关闭')
-            if readonly and (action in WRITE_ACTIONS or action in {'chart_ocr', 'detail_split_preview'}):
+            if readonly and action in POST_ONLY_ACTIONS:
                 raise ValueError('该操作必须使用 POST')
             if data.get('scope') is not None and data['scope'] != self.scope:
                 raise OrganizerConflict('店铺空间或素材目录已切换，请刷新后操作')
-            self._expire_uploads()
+            if read_effects:
+                self._expire_uploads()
             key, digest = None, None
             if action in WRITE_ACTIONS:
                 reason = self._write_reason()
@@ -468,8 +488,9 @@ class OrganizerServer:
                 entries = load_catalog(self.space_path)
                 if action == 'state':
                     reason = self._write_reason()
-                    initial_focus = getattr(self, '_initial_focus', None)
-                    self._initial_focus = None
+                    initial_focus = self._initial_focus if read_effects else None
+                    if read_effects:
+                        self._initial_focus = None
                     payload = {'space_name': self.space_name, 'root': str(ws.root), 'scope': self.scope,
                                'csrf_token': self.token, 'min_item_id_digits': ws.settings.min_item_id_digits,
                                'write_locked': bool(reason is False or isinstance(reason, str) and reason),
@@ -477,7 +498,7 @@ class OrganizerServer:
                                'rollback_conflicts': list(self._rollback_conflicts.values()), 'items': ws.list_items(entries)}
                     if initial_focus is not None:
                         payload['initial_focus'] = initial_focus
-                    if fast:
+                    if fast and read_effects:
                         self._schedule_prewarm(ws, payload['items'], self.scope)
                     return payload
                 if action == 'item':
@@ -735,7 +756,13 @@ class OrganizerServer:
         self._prewarm_thread = thread
         thread.start()
 
-    def read_image(self, relative, *, max_width=None, workspace=None):
+    def read_scoped_image(self, relative, *, scope=None, max_width=None, strict=False):
+        current_scope, workspace = self._image_target
+        if (strict or scope is not None) and scope != current_scope:
+            raise OrganizerConflict('店铺空间或素材目录已切换，请刷新后操作')
+        return self.read_image(relative, max_width=max_width, workspace=workspace, write_cache=not strict)
+
+    def read_image(self, relative, *, max_width=None, workspace=None, write_cache=True):
         ws = workspace or self.workspace
         path = Path(relative)
         if path.is_absolute() or len(path.parts) < 2 or '..' in path.parts or '\\' in relative:
@@ -790,7 +817,8 @@ class OrganizerServer:
                         while len(self._thumb_cache) >= 2048:
                             self._thumb_cache.popitem(last=False)
                         self._thumb_cache[thumb_key] = (thumb_bytes, thumb_mime)
-                    self._write_disk_thumb(thumb_key, thumb_bytes)
+                    if write_cache:
+                        self._write_disk_thumb(thumb_key, thumb_bytes)
                 return thumb_bytes, thumb_mime
         if reliable_ctime:
             sig = (str(source), st.st_size, st.st_mtime_ns, getattr(st, 'st_ctime_ns', 0), getattr(st, 'st_dev', 0), st.st_ino)
@@ -882,7 +910,8 @@ class OrganizerServer:
                 while len(self._thumb_cache) >= 2048:
                     self._thumb_cache.popitem(last=False)
                 self._thumb_cache[thumb_key] = (thumb_bytes, thumb_mime)
-            self._write_disk_thumb(thumb_key, thumb_bytes)
+            if write_cache:
+                self._write_disk_thumb(thumb_key, thumb_bytes)
         return thumb_bytes, thumb_mime
 
     def close(self):
@@ -903,11 +932,12 @@ class OrganizerServer:
                 sock.close()
             except (OSError, AttributeError):
                 pass
-        self.httpd.shutdown()
-        self.httpd.server_close()
-        self.thread.join(timeout=5)
+        if self.httpd is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.thread.join(timeout=5)
         prewarm = getattr(self, '_prewarm_thread', None)
         if prewarm is not None and prewarm.is_alive():
             prewarm.join(timeout=2)
-        if self.thread.is_alive():
+        if self.thread is not None and self.thread.is_alive():
             raise RuntimeError('整理台 HTTP 线程未安全停止')

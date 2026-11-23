@@ -198,7 +198,11 @@ async function syncTasks() {
       : ((state && state.items) || []).filter(r => !r.error && r.bound && r.modules && r.modules.size_chart && r.modules.size_chart.status === 'invalid').length;
     const extra = (result.errors || []).length ? '\n' + result.errors.join('\n') : '';
     const nextTip = pendingCharts ? `其中 ${pendingCharts} 个尺码表待审核（点「识别并审核尺码表」或回桌面点「一键审核」）。` : '请回桌面端选要更换的内容并开跑。';
-    message(`已同步 ${result.imported} 个任务到桌面端。${nextTip}${extra}`);
+    const synchronized = state.console_url === '/console'
+      ? `已同步 ${result.imported} 个任务。可点顶部「返回主控台」继续。${pendingCharts ? `其中 ${pendingCharts} 个尺码表待审核。` : ''}`
+      : `已同步 ${result.imported} 个任务到桌面端。${nextTip}`;
+    if (state.console_url === '/console') $('nav-console').textContent = '返回主控台';
+    message(synchronized + extra);
   } catch (error) {
     lastSyncError = error.message;
     throw error;
@@ -253,6 +257,10 @@ function resolveFocusTarget(result, focus) {
 function applyState(result, selectName = current && current.folder_name) {
   drafts.clear(); histories.clear(); selections.clear(); if (!state || state.scope !== result.scope) views.clear();
   state = result; csrf = result.csrf_token;
+  if ($('studio-nav')) {
+    $('studio-nav').hidden = result.console_url !== '/console';
+    $('nav-console').textContent = '主控台';
+  }
   const focus = consumeUrlFocus() || result.initial_focus || null;
   const focused = resolveFocusTarget(result, focus);
   displayOrder = result.items.map(row => {
@@ -1951,6 +1959,14 @@ $('sync-live-skus').addEventListener('click',() => { closeHeaderMenus(); return 
   message(parts.join('\n'), !!(r.stopped_error || (r.warnings && r.warnings.length)));
 }); });
 $('catalog-sync').addEventListener('click',() => { closeHeaderMenus(); return run(async () => { const r = await globalWrite('catalog_sync'); message(`本店索引已同步 ${r.imported} 个宝贝。\n${(r.warnings || []).join('\n')}`); }); });
+if ($('nav-console')) $('nav-console').addEventListener('click', () => {
+  if (state?.console_url !== '/console') return;
+  if (queue.length || syncingTasks || globalBusy) {
+    message('请等待整理操作、保存和同步完成后返回主控台。', true);
+    return;
+  }
+  window.location.assign(state.console_url);
+});
 $('sync-tasks').addEventListener('click',() => { closeHeaderMenus(); return run(syncTasks); });
 $('clear-conflict').addEventListener('click',() => run(async () => { if (confirm('确认已逐项核对冲突路径、正式素材与 .originals/ 留底？解除锁定不会自动修复磁盘文件。')) { await globalWrite('clear_conflict'); errorVisible = false; message('已解除冲突锁定，请重新预检。'); } }));
 $('catalog-file').addEventListener('change',() => { closeHeaderMenus(); return run(async () => { const file = $('catalog-file').files[0]; if (!file) return; if (file.size > 16 * 1024 * 1024) throw new Error('商品表不能超过 16MB'); const content = await readBase64(file); const r = await globalWrite('catalog_import',{filename:file.name,content_base64:content}); message(`已导入 ${r.imported} 条商品索引，可点顶栏「一键智能整理」自动匹配绑 ID。\n${(r.warnings || []).join('\n')}`); $('catalog-file').value = ''; }); });

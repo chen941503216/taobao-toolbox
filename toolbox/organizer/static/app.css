@@ -341,3 +341,9 @@ header button:hover,header .button:hover,header summary:hover{background:var(--s
   .detail-split .card .detail-hover-bar{opacity:1;pointer-events:auto}
 }
 .detail-split .card.drop-replace{outline-offset:3px;box-shadow:inset 0 0 0 2px #dc9d34}
+
+.studio-nav { display: inline-flex; align-items: center; gap: 3px; padding: 3px; border-radius: 10px; background: #efece7; white-space: nowrap; }
+.studio-nav[hidden] { display: none; }
+.studio-nav > * { padding: 4px 9px; border-radius: 7px; font-size: 12px; }
+.studio-nav button { border: 0; background: transparent; box-shadow: none; }
+.studio-nav .active { background: #fff; color: #18181b; font-weight: 650; }

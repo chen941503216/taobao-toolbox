@@ -59,7 +59,7 @@ class OrganizerConflict(RuntimeError):
 class OrganizerServer:
     def __init__(self, material_root, space_path, *, space_name='模拟空间', write_guard=None,
                  on_mutated=None, sync_tasks=None, sync_live_skus=None, request_handler=None,
-                 workspace=None, ocr_parser=None):
+                 workspace=None, ocr_parser=None, listen=True):
         self._lock = threading.RLock()
         self._image_lock = threading.Lock()
         self._socket_lock = threading.Lock()
@@ -79,6 +79,14 @@ class OrganizerServer:
         self.ocr_parser = ocr_parser
         self._closed = False
         self.configure(material_root, space_path, space_name, workspace=workspace)
+        self.httpd = self.thread = self.port = None
+        self.base_url = ''
+        if listen:
+            self.start_http()
+
+    def start_http(self):
+        if self.httpd is not None:
+            return
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -266,7 +274,7 @@ class OrganizerServer:
 
     @property
     def bootstrap_url(self):
-        return self.base_url + '/?token=' + self.token
+        return self.base_url + '/?token=' + self.token if self.httpd else '/'
 
     @staticmethod
     def _normalize_focus(*, folder=None, item_id=None, module=None):
@@ -405,12 +413,13 @@ class OrganizerServer:
                 self._upload_sessions.pop(batch_id, None)
             raise
 
-    def request(self, action, data, readonly=False):
+    def request(self, action, data, readonly=False, *, dispatch=None):
         action = ACTION_ALIASES.get(action, action)
         if readonly and (action in WRITE_ACTIONS or action in {'chart_ocr', 'detail_split_preview'}):
             raise ValueError('该操作必须使用 POST')
-        if self.request_handler is not None:
-            return self.request_handler(action, data, readonly)
+        handler = dispatch or self.request_handler
+        if handler is not None:
+            return handler(action, data, readonly)
         with self._lock:
             return self.perform(action, data, readonly)
 
@@ -903,11 +912,12 @@ class OrganizerServer:
                 sock.close()
             except (OSError, AttributeError):
                 pass
-        self.httpd.shutdown()
-        self.httpd.server_close()
-        self.thread.join(timeout=5)
+        if self.httpd is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.thread.join(timeout=5)
         prewarm = getattr(self, '_prewarm_thread', None)
         if prewarm is not None and prewarm.is_alive():
             prewarm.join(timeout=2)
-        if self.thread.is_alive():
+        if self.thread is not None and self.thread.is_alive():
             raise RuntimeError('整理台 HTTP 线程未安全停止')

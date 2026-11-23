@@ -114,10 +114,11 @@ def _without_empty_tail(row):
     return values
 
 
-def import_tasks(path, *, min_item_id_digits=DEFAULT_MIN_ITEM_ID_DIGITS):
-    """表头为 宝贝ID、素材目录；相对目录以表格所在目录为基准。"""
+def import_tasks(path, *, min_item_id_digits=DEFAULT_MIN_ITEM_ID_DIGITS, relative_to=None):
+    """表头为 宝贝ID、素材目录；相对目录默认以表格所在目录为基准。"""
     validate_min_item_id_digits(min_item_id_digits)
     path = Path(path).expanduser().resolve()
+    relative_base = Path(relative_to).expanduser() if relative_to is not None else path.parent
     result = ScanResult()
     try:
         rows = iter(_rows(path))
@@ -148,7 +149,7 @@ def import_tasks(path, *, min_item_id_digits=DEFAULT_MIN_ITEM_ID_DIGITS):
                 continue
             folder = Path(directory).expanduser()
             if not folder.is_absolute():
-                folder = path.parent / folder
+                folder = relative_base / folder
             folder = folder.resolve()
             if not folder.is_dir():
                 result.errors.append("第 {} 行素材目录不存在：{}".format(number, folder))

@@ -5,7 +5,7 @@ param(
     [string]$PythonDir,
     [string]$EmbedZip,
     [string]$SitePackagesDir,
-    [string]$Version = '0.7.7',
+    [string]$Version = '0.7.8',
     [switch]$Zip
 )
 $ErrorActionPreference = 'Stop'

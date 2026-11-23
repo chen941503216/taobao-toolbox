@@ -1,6 +1,6 @@
-# taobao-toolbox v0.7.7 · 淘宝链接优化工具
+# taobao-toolbox v0.7.8 · 淘宝链接优化工具
 
-v0.7.7 源码与分发清单已就绪，待用户在 Windows Python 3.11 x64 实机打包。Studio v2 支持详情图拖拽、白边切段与手机预览。
+v0.7.8 源码与分发清单已就绪，待用户在 Windows Python 3.11 x64 实机打包。Studio v2 在同一个本地浏览器标签页提供主控台与素材整理台。
 
 用于已上架链接的安全局部替换：商品尺寸表、3:4/1:1 主图、宝贝长图、详情图、SKU 颜色图与单个宝贝讲解视频。阶段 7 已接入多店铺独立空间、本地素材整理台、无人值守挂机、回读验收画报和脱敏诊断包；阶段 8 H1/H2 完成离线安全加固、共享筛选/查询收敛及旧入口退役。
 
@@ -21,7 +21,7 @@ v0.7.7 源码与分发清单已就绪，待用户在 Windows Python 3.11 x64 实
 | 3:4/1:1、长图、详情图 | 演练、逐品确认、自动提交已获授权 | 已有不提交演练；真实保存回读登记待实测 |
 | SKU 图与单讲解视频 | 普通行/抽屉/空槽，动态唯一属性识别，字段保护 | 已有指定链接不提交证据；新增类目与真实保存待实测 |
 | 多店铺、挂机、整理台、画报和诊断包 | 阶段 7 离线实现与回归 | 原生 UI、实店连续运行待验收 |
-| 环境自检与 Windows 绿色包 | 离线体检、白名单脚本、包完整性门禁 | v0.7.7 待 Windows 实机打包、桌面启动与实店验收 |
+| 环境自检与 Windows 绿色包 | 离线体检、白名单脚本、包完整性门禁 | v0.7.8 待 Windows 实机打包、桌面启动与实店验收 |
 
 [verified_modules.json](toolbox/drivers/verified_modules.json) 当前仅登记商品尺寸表。运行授权不等于真实验证；其他模块不能凭代码测试或演练登记通过。演练也会预传素材并可能留下平台草稿。
 
@@ -33,19 +33,20 @@ macOS/开发环境：
 
 ```bash
 .venv/bin/python -m toolbox.gui
+.venv/bin/python -m toolbox.gui --classic
 .venv/bin/python -m toolbox.core.env_check
 .venv/bin/python -m toolbox --version
 ```
 
-本地 Web 素材整理台通过桌面「任务 → 打开素材整理台」启动，仅监听本机环回地址；先整理再同步任务，不自动运行商品操作。程序记住上次模式，启动后请核对横幅与店铺。
+默认启动本机守护小窗，并在浏览器打开 **Web 主控台**。从顶栏切换到 **整理台**，整理完成后点「完成整理，同步到桌面」，再返回主控台核对方案与预检。两页共用一个环回端口。程序记住上次模式，启动后请核对横幅与店铺。真实批次等待只读自检或逐品确认时，刷新页面可恢复同一确认窗。守护小窗提供「切换为经典桌面窗口（备用）」和「安全退出」。也可使用 `--classic` 或 `TOOLBOX_GUI_CLASSIC=1` 启动经典窗口，`--no-browser` 启动时省略自动打开浏览器。
 
 维护者在 Windows 使用带 Tk 的独立 Python 3.11 x64 及已安装根依赖的环境，构建免安装目录：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools/build_windows_bundle.ps1 -PythonDir C:\Python311 -Version 0.7.7 -Zip
+powershell -ExecutionPolicy Bypass -File tools/build_windows_bundle.ps1 -PythonDir C:\Python311 -Version 0.7.8 -Zip
 ```
 
-默认从根 `.venv\Lib\site-packages` 取运行依赖；可指定 `-SitePackagesDir`。`-EmbedZip` 可叠加本地 3.11 x64 Embeddable ZIP，仍需完整 PythonDir 提供 Tk/标准库。没有网络下载或自动安装步骤。输出默认 `dist/taobao-toolbox-win64-v0.7.7/`，拒绝覆盖旧产物；自校验通过才交付。构建与交付细节见源码仓库 `docs/archive/toolbox/阶段7-任务包E与A-交付说明.md`。
+默认从根 `.venv\Lib\site-packages` 取运行依赖；可指定 `-SitePackagesDir`。`-EmbedZip` 可叠加本地 3.11 x64 Embeddable ZIP，仍需完整 PythonDir 提供 Tk/标准库。没有网络下载或自动安装步骤。输出默认 `dist/taobao-toolbox-win64-v0.7.8/`，拒绝覆盖旧产物；自校验通过才交付。详细交付记录位于源码仓库的归档说明。
 
 ## 文档导航
 

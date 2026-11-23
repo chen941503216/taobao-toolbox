@@ -2,6 +2,9 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const path = require('node:path');
+const scriptPath = process.argv[2] || path.resolve(__dirname, '../../toolbox/organizer/static/app.js');
+const cssPath = process.argv[3] || path.join(path.dirname(scriptPath), 'app.css');
 class Element {
   constructor(tag = 'div') { this.tagName = tag.toUpperCase(); this.children = []; this.listeners = {}; this.dataset = {}; this.style = {}; this.className = ''; this.value = ''; this._text = ''; this.checked = false; this.scrollTop = 0; this.hidden = false; this.open = false; this.files = []; this.rect = {left:0,top:0,width:200,height:300}; }
   set textContent(value) { this._text = String(value); this.children = []; }
@@ -46,7 +49,7 @@ function item(name, revision) {
   return {folder_name:name,revision,bound:true,item_id:name,note:attack,catalog_match:{title:attack,colors:['黑/白','黑色','RED','red','CON','点.']},candidates:[],loose_files:[],loose_count:0,png_count:0,untracked_count:0,modules};
 }
 const ids = {};
-const html = fs.readFileSync(process.argv[2].replace(/app.js$/, 'index.html'),'utf8');
+const html = fs.readFileSync(path.join(path.dirname(scriptPath), 'index.html'),'utf8');
 for (const [,tag,id] of html.matchAll(/<([a-z]+)[^>]*\bid="([^"]+)"/g)) ids[id] = new Element(tag);
 for (const value of ['all','draft','invalid','ready']) { const option = new Element('option'); option.value = value; ids.filter.appendChild(option); }
 ids.filter.value = 'all'; ids['crop-confirm'].disabled = true; ids['chart-review-approve'].disabled = true;
@@ -182,7 +185,7 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
     else throw new Error('Unexpected write ' + url);
     row.revision = 'rev-' + (++rev); return response(row);
   }});
-const source = fs.readFileSync(process.argv[2],'utf8'); vm.runInContext(source,context);
+const source = fs.readFileSync(scriptPath,'utf8'); vm.runInContext(source,context);
 const evaluate = code => vm.runInContext(code,context);
 async function idle() { for (let i = 0; i < 40; i++) { await tick(); if (!evaluate('queue.length || pumping')) return; } throw new Error('queue did not settle'); }
 async function assertCompositionEnterIgnored(field, endpoint) {
@@ -841,7 +844,7 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   // Unsafe text is always text; static contracts are checked independently of event fixture.
   for (const sink of ['innerHTML','outerHTML','insertAdjacentHTML','document.write','eval(']) assert.ok(!source.includes(sink),sink);
   assert.ok(!/renderReview|review_save|api\('recognize'/.test(source)); assert.ok(!/https:\/\/|\son\w+\s*=/i.test(html));
-  const css = fs.readFileSync(process.argv[3],'utf8'); assert.match(css,/\.phone\{width:375px/); assert.match(css,/\.phone img\{display:block;width:100%;height:auto;margin:0;padding:0;border:0/);
+  const css = fs.readFileSync(cssPath,'utf8'); assert.match(css,/\.phone\{width:375px/); assert.match(css,/\.phone img\{display:block;width:100%;height:auto;margin:0;padding:0;border:0/);
   for (const legacyHex of ['#edf4f0', '#e5f2eb', '#1f483b', '#359477']) assert.ok(!css.includes(legacyHex), 'legacy green hex removed: ' + legacyHex);
   console.log('DOM contract passed: revision chain, item isolation, undo, clear, upload splitting/abort, 409 cancellation, slots, preview, SKU safety, crop, XSS');
 })().catch(error => { console.error(error); process.exitCode = 1; });

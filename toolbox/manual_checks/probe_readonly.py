@@ -26,10 +26,11 @@ def shop_name_locations():
 async def probe(item_id, cdp_url):
     validate_item_id(item_id)
     setup_legacy_paths()
-    from task_runner.executors.taobao_list_real import (
-        EDIT_URL, RealPublisher, guard_page, risk_widget_visible,
+    from toolbox.drivers.page_ops import (
+        EDIT_URL, guard_page, risk_widget_visible,
     )
-    from task_runner.executors.taobao_video import block_state
+    from toolbox.drivers.image_adapter import ImagePublisherAdapter
+    from toolbox.drivers.page_ops import block_state
     from uploader.verification import FORM_READER, product_id
 
     report = {"item_id": item_id, "status": "failed", "page_ready": False,
@@ -77,7 +78,7 @@ async def probe(item_id, cdp_url):
         reader = SimpleNamespace(page=page)
         report["image_cards"] = {}
         for label in ("3:4主图", "1:1主图", "宝贝长图"):
-            tiles = await RealPublisher._card_tile_srcs(reader, label)
+            tiles = await ImagePublisherAdapter._card_tile_srcs(reader, label)
             report["image_cards"][label] = {
                 "present": tiles is not None,
                 "filled": sum(bool(src) for src in tiles) if tiles is not None else None,

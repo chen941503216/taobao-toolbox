@@ -21,8 +21,7 @@ from .scan import read_organizer_state
 from toolbox.gui.data_layout import checked_path
 
 setup_legacy_paths()
-from task_runner.executors import taobao_list_real as legacy_images
-from task_runner.executors import taobao_video as legacy_video
+from . import media_meta
 from sizechart.image_crop import corrected_image, validate_processing
 from sizechart.parse_chart import Chart
 from sizechart.xls_surgery import validate_chart
@@ -108,7 +107,7 @@ def _check_image(path, settings):
             raise ValueError(f"{path.name} 在图片校验期间发生变化，请重新预检")
     if len(raw) > settings.max_image_bytes:
         raise ValueError(f"{path.name} 超过图片大小上限 {settings.max_image_bytes} 字节")
-    kind = legacy_images.sniff_image(raw[:12])
+    kind = media_meta.sniff_image(raw[:12])
     if kind not in ("jpeg", "png"):
         raise ValueError(f"{path.name} 的真实格式为 {kind or '未知'}，只接受 JPG/PNG")
     if path.suffix.lower() not in (".jpg", ".jpeg", ".png"):
@@ -120,7 +119,7 @@ def _check_image(path, settings):
         image.load()
     if FingerprintCache._signature(path) != before:
         raise ValueError(f"{path.name} 在图片校验期间发生变化，请重新预检")
-    return width, height, height / width > legacy_images.DETAIL_MAX_RATIO, hashlib.sha256(raw).hexdigest()
+    return width, height, height / width > media_meta.DETAIL_MAX_RATIO, hashlib.sha256(raw).hexdigest()
 
 
 def _image_check_info(path, settings, cache):
@@ -182,13 +181,13 @@ def _images(task, module, settings, cache=None):
 
 def _video(task, cache=None):
     result = Precheck("video", "no_material", reasons=["无素材，跳过"])
-    path = task.material_dir / "视频.mp4"
+    path = task.material_dir / media_meta.VIDEO_FILE
     if not path.exists():
         return result
     try:
         result.fingerprint = _files_fingerprint([path], cache)
-        meta = legacy_video.parse_mp4(path)
-        problems = legacy_video.video_problems(meta)
+        meta = media_meta.parse_mp4(path)
+        problems = media_meta.video_problems(meta)
         if problems:
             raise ValueError("；".join(problems))
         result.status, result.reasons, result.files = "ready", [], [path]

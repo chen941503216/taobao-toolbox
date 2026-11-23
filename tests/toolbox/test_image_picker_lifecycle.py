@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from task_runner.executor_base import AttentionRequired
-from task_runner.executors import taobao_list_real as listing
+from toolbox.drivers.page_ops import AttentionRequired
+from toolbox.drivers import page_ops as listing
 from toolbox.drivers.image_adapter import ImagePublisherAdapter, append_ledger, md5_of
 from .test_image_adapter import Page, Selector, material
 

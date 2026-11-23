@@ -620,7 +620,7 @@ def test_transaction_rollback_preserves_external_changes_and_continues(tmp_path,
 
 
 def test_revision_precheck_metadata_webp_sku_and_transparent_chart(tmp_path):
-    from toolbox.materials.precheck import legacy_images
+    from toolbox.materials import media_meta
     ws, item = workspace(tmp_path, ITEM)
     for idx in range(100):
         image(item / '详情图' / ('%03d.jpg' % idx))
@@ -633,7 +633,7 @@ def test_revision_precheck_metadata_webp_sku_and_transparent_chart(tmp_path):
     path = item / '详情图/000.jpg'
     Image.new('RGB', (1000, 400)).save(path, exif=exif)
     info = ws.inspect_item(ITEM)['modules']['detail']['files'][0]
-    assert info['too_tall'] is legacy_images.detail_too_tall(path)
+    assert info['too_tall'] is media_meta.detail_too_tall(path)
     image(item / '黑色.webp', mode='RGBA', color=(255, 0, 0, 0))
     routed = ws.route_loose_files(ITEM, [{'file': '黑色.webp', 'target_module': 'sku_images', 'color_name': '黑色'}])
     assert routed['revision'] != view['revision'] and (item / 'SKU图/黑色.jpg').exists()
@@ -992,11 +992,11 @@ def test_manifest_write_rollback_protects_new_external_generation(tmp_path, exis
 
 
 def test_only_detail_info_uses_authoritative_tall_rule_even_after_loose_inspection(tmp_path, monkeypatch):
-    from toolbox.materials.precheck import legacy_images
+    from toolbox.materials import media_meta
     ws, item = workspace(tmp_path, ITEM)
     source = image(item / '详情图/tall.jpg', (40, 100))
     calls = []
-    monkeypatch.setattr(legacy_images, 'detail_too_tall', lambda path: calls.append(path) or True)
+    monkeypatch.setattr(media_meta, 'detail_too_tall', lambda path: calls.append(path) or True)
     assert ws._info(item, source)['too_tall'] is False
     assert calls == []
     assert ws._info(item, source, 'detail')['too_tall'] is True

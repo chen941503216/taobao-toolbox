@@ -10,9 +10,7 @@ import json
 import argparse
 from tempfile import TemporaryDirectory
 from pathlib import Path
-from toolbox.compat import setup_legacy_paths
-setup_legacy_paths()
-from task_runner.executors import taobao_list_real as legacy
+from toolbox.drivers import page_ops as legacy
 from toolbox.drivers.image_adapter import ImagePublisherAdapter
 from playwright.async_api import async_playwright
 

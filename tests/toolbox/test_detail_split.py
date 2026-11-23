@@ -5,7 +5,7 @@ import pytest
 from PIL import Image
 
 from toolbox.materials.detail_split import analyze_detail_splits
-from toolbox.materials.precheck import legacy_images
+from toolbox.materials import media_meta
 from toolbox.organizer.workspace import MaterialWorkspace
 from .pack_d_http import memory_http
 from .test_pack_d_organizer_server import request, server
@@ -38,8 +38,8 @@ def test_white_band_uppercase_and_state_survives_other_writes(material):
     detail = result['modules']['detail']
     assert detail['accepted_files'] == ['tall_切01.jpg', 'tall_切02.jpg']
     for name in detail['accepted_files']:
-        assert legacy_images.image_size(folder / name) == (120, 190)
-        assert legacy_images.detail_too_tall(folder / name) is False
+        assert media_meta.image_size(folder / name) == (120, 190)
+        assert media_meta.detail_too_tall(folder / name) is False
     state_path = item / '.organizer_state.json'
     record = json.loads(state_path.read_text())['detail_splits']
     ws.bind_item_id(item.name, '1234567890123')

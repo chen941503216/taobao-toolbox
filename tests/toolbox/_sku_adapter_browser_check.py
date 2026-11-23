@@ -15,7 +15,7 @@ from toolbox.drivers import sku_adapter as sku
 from toolbox.materials.naming import fingerprint_files
 from toolbox.models import Precheck
 from toolbox.engine.driver import DriverError
-from task_runner.executors import taobao_list_real as listing
+from toolbox.drivers import page_ops as listing
 
 ITEM = '1101170932942'
 

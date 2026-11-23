@@ -17,7 +17,7 @@ from toolbox.engine import real_gate
 from toolbox.materials.naming import fingerprint_files
 from toolbox.models import MODULE_ORDER, Precheck, Task
 from toolbox.state import StateStore
-from task_runner.executors import taobao_list_real as legacy
+from toolbox.drivers import page_ops as legacy
 
 
 ITEM = '1234567890'

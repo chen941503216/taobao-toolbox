@@ -6,8 +6,8 @@ from toolbox.drivers.image_adapter import ImagePublisherAdapter
 from toolbox.engine import Engine
 from toolbox.models import MODULE_ORDER, Precheck, Task
 from toolbox.state import StateStore
-from task_runner.executor_base import AttentionRequired
-from task_runner.executors import taobao_list_real as legacy
+from toolbox.drivers.page_ops import AttentionRequired
+from toolbox.drivers import page_ops as legacy
 
 from .test_real_images import (ITEM, Page, Session, material, plan,
                                mark_prepared, prepared_materials)

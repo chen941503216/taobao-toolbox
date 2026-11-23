@@ -173,12 +173,12 @@ class StateStore:
                 [(task.item_id, module, now) for module in MODULE_ORDER])
             self.connection.execute("DELETE FROM archived_tasks WHERE item_id=?", (task.item_id,))
 
-    def list_tasks(self):
+    def list_tasks(self, *, include_archived=False):
         # 旧数据库也允许直接用只读 CLI 查看；只读连接不能执行迁移。
         archived = self.connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='archived_tasks'").fetchone()
         sql = ("SELECT * FROM tasks WHERE item_id NOT IN (SELECT item_id FROM archived_tasks) ORDER BY rowid"
-               if archived else "SELECT * FROM tasks ORDER BY rowid")
+               if archived and not include_archived else "SELECT * FROM tasks ORDER BY rowid")
         return [Task(row["item_id"], Path(row["material_dir"]), row["note"])
                 for row in self.connection.execute(sql)]
 
@@ -507,9 +507,12 @@ class StateStore:
         with self.connection:
             for module in modules:
                 self._module(module["module"])
+                fields = {"reason": reason, "action": action}
+                if source_run_id is not None:
+                    fields["source_run_id"] = source_run_id
                 self.connection.execute(
                     "UPDATE modules SET status=?,fingerprint=?,fields=?,updated_at=? WHERE item_id=? AND module=?",
-                    (status, module["fingerprint"], dump(safe_data({"reason": reason, "action": action})),
+                    (status, module["fingerprint"], dump(safe_data(fields)),
                      now, item_id, module["module"]))
             if action == "resolve" and source_run_id is not None:
                 self.connection.execute("INSERT INTO submission_resolutions VALUES(?,?,?,?,?)",

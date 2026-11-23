@@ -13,7 +13,7 @@ from toolbox.engine.driver import ATTENTION_KINDS, DriverError
 from .image_adapter import image_file_key, validate_image_names
 from .image_search import exact_image_card
 from .page_evidence import read_current_field, require_anchored_menu, validate_anchored_menu
-from task_runner.executors.taobao_list_real import (
+from toolbox.drivers.page_ops import (
     CARD_IMAGE_SOURCES_JS, guard_page, risk_widget_visible, selector_search,
     SELECTOR_IMAGE_SEARCH,
 )
@@ -426,7 +426,7 @@ class SkuImageAdapter:
                            'image_route': 'panel' if entries else 'direct'}
         return found
 
-    async def read(self):
+    async def read(self, *, readonly=False):
         try:
             await self._check()
             field = self.page.locator('#sell-field-sku')
@@ -451,6 +451,8 @@ class SkuImageAdapter:
                     common, image_props = _sale_properties(model)
                     if self._color_prop is not None or image_props or COLOR_PROP in common:
                         raise
+                    if readonly:
+                        fail('只读巡检无法打开规格抽屉识别带图属性', 'no_entry')
                     inputs = await self._inputs()
                     await self._open_drawer()
                     rows = await self._visible_rows(self.drawer)

@@ -99,7 +99,7 @@ def test_review10_module_precheck_does_not_touch_unrelated_video(tmp_path, monke
     (tmp_path / "视频.mp4").write_bytes(b"unrelated video")
     def forbidden(*args, **kwargs):
         raise AssertionError("不应复查视频")
-    monkeypatch.setattr(checks.legacy_video, "parse_mp4", forbidden)
+    monkeypatch.setattr(checks.media_meta, "parse_mp4", forbidden)
     result = Module("images_11").precheck(Task(ID, tmp_path))
     assert result.status == "ready"
 

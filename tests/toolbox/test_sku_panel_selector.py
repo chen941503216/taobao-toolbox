@@ -39,7 +39,7 @@ async def test_panel_selector_rejects_wrong_role_or_confirmation_semantics(name,
 @pytest.mark.asyncio
 async def test_panel_search_waits_for_exact_image_box_and_never_falls_back(monkeypatch):
     from .test_pack_e_sku_generalize import Node
-    from task_runner.executors.taobao_list_real import SELECTOR_IMAGE_SEARCH
+    from toolbox.drivers.page_ops import SELECTOR_IMAGE_SEARCH
     page=SimpleNamespace(ticks=0)
     async def wait(ms):page.ticks+=1
     page.wait_for_timeout=wait

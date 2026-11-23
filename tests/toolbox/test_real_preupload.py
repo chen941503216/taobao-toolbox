@@ -37,7 +37,7 @@ class Session:
 def virtual_sleep(monkeypatch):
     async def sleep(seconds):
         pass
-    from task_runner.executors import taobao_list_real as listing
+    from toolbox.drivers import page_ops as listing
     monkeypatch.setattr(listing, '_sleep', sleep)
 
 

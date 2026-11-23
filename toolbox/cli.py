@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from .compat import sanitize
-from .core.paths import data_dir
+from .core.paths import data_dir, guard_fake_store_path, is_real_workspace_db
 from .core.validation import DEFAULT_MIN_ITEM_ID_DIGITS, validate_min_item_id_digits
 from .engine.driver import DriverError
 from .models import MODULE_LABELS, MODULE_ORDER, STATUS_LABELS, Task
@@ -53,12 +53,25 @@ def parser():
     run.add_argument("--confirm-auto", action="store_true", help="再次确认自动模式；已接入模块按用户授权放行，仍须素材与页面核对")
     run.add_argument("--scenario", type=Path, help="假驱动故障配置 JSON：initial / faults")
     run.add_argument("--run-dir", type=Path, help="留底和报告目录；默认在状态库旁的 runs")
-    run.add_argument("--browser-connection", choices=("launch", "cdp"), default="launch",
-                     help="真实驱动：独立档案启动 / 接入已有调试浏览器")
-    run.add_argument("--cdp-url", help="cdp 连接地址，例如 http://127.0.0.1:19222")
-    run.add_argument("--browser-channel", choices=("msedge", "chrome"),
-                     help="启动的浏览器；默认 Windows Edge、macOS Chrome")
-    run.add_argument("--expected-shop-name", help="真实驱动：预期店铺名；不一致或读不到时停整批")
+    canary = sub.add_parser("canary", help="只读检查指定宝贝的页面契约")
+    canary.add_argument("item_id")
+    canary.add_argument("--skip-sucai", action="store_true")
+    cleanup = sub.add_parser("cleanup-images", help="盘点本店图片空间的旧预传图")
+    cleanup.add_argument("--run-dir", type=Path, help="本店台账所在目录，或 CLI run 的运行目录")
+    cleanup.add_argument("--keep-days", type=int, default=7)
+    cleanup.add_argument("--output", type=Path, help="另存 JSON 报告到新文件")
+    mode = cleanup.add_mutually_exclusive_group()
+    mode.add_argument("--verify-online", action="store_true", help="只读搜索当前可见副本")
+    mode.add_argument("--mark-purged", nargs="+", help="人工删除后核销指定完整文件名")
+    for command in (canary, cleanup):
+        command.add_argument("--json", action="store_true")
+    for command in (run, canary, cleanup):
+        command.add_argument("--browser-connection", choices=("launch", "cdp"), default="launch",
+                         help="真实驱动：独立档案启动 / 接入已有调试浏览器")
+        command.add_argument("--cdp-url", help="cdp 连接地址，例如 http://127.0.0.1:19222")
+        command.add_argument("--browser-channel", choices=("msedge", "chrome"),
+                         help="启动的浏览器；默认 Windows Edge、macOS Chrome")
+        command.add_argument("--expected-shop-name", help="真实驱动：预期店铺名；不一致或读不到时停整批")
     run.add_argument("--size-chart-template", type=Path,
                      help="真实驱动：尺寸表模板路径；默认使用包内 assets/尺码模板.xls")
     sub.add_parser("status", help="读取任务及七个模块状态")
@@ -113,6 +126,102 @@ def _confirm(evidence):
     return "submit" if answer in ("提交", "submit") else "skip"
 
 
+def _maintenance(args):
+    from .core.browser import BrowserSession, BrowserSettings
+    from .core.validation import validate_item_id
+    from .core.lock import SingleInstanceLock
+    from .core.paths import default_lock_path
+    from .drivers.page_ops import AttentionRequired
+    from .drivers.canary import run_readonly_canary, format_canary_report
+    from .drivers.image_adapter import own_data_path
+    from .drivers.sucai_cleanup import plan_sucai_cleanup, verify_cleanup_online, mark_candidates_purged
+    from .state import StateStore
+
+    async def online(action, *values, **options):
+        from playwright.async_api import Error as BrowserError
+        session = BrowserSession(BrowserSettings(connection=args.browser_connection, cdp_url=args.cdp_url,
+                                 channel=args.browser_channel, expected_shop_name=args.expected_shop_name),
+                                 data_root=args.db.parent)
+        with SingleInstanceLock(default_lock_path()):
+            try:
+                return await action(session, *values, expected_shop_name=args.expected_shop_name, **options)
+            except AttentionRequired as exc:
+                raise DriverError(exc.kind, exc.detail) from exc
+            except BrowserError as exc:
+                raise DriverError('read_failed', '页面读取超时或页面结构发生变化') from exc
+            finally:
+                await session.close()
+
+    if args.command == "canary":
+        validate_item_id(args.item_id, args.min_item_id_digits)
+        report = asyncio.run(online(run_readonly_canary, args.item_id, check_sucai=not args.skip_sucai))
+        print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else format_canary_report(report))
+        return 0 if report['ok'] else 1
+
+    from .gui.data_layout import checked_path
+    shop_dir = args.db.parent
+    roots = [shop_dir / 'uploads', shop_dir / 'runs/real']
+    custom_run_dir = None
+    if args.run_dir:
+        custom_run_dir = checked_path(shop_dir, args.run_dir.expanduser().absolute(), directory=True)
+        own_data_path(custom_run_dir)
+        roots = [custom_run_dir, custom_run_dir / 'real']
+    ledgers = []
+    for base in roots:
+        checked_path(shop_dir, base, directory=True)
+        candidate = checked_path(shop_dir, base / 'preupload_ledger.jsonl')
+        own_data_path(candidate)
+        ledgers.append(candidate)
+    found = [path for path in ledgers if path.is_file()]
+    if len(found) > 1:
+        raise ValueError('找到多个预传台账，请用 --run-dir 指定其中一个目录')
+    if not found:
+        raise ValueError('所选目录未找到预传台账 preupload_ledger.jsonl')
+    ledger = found[0]
+    options = dict(keep_days=args.keep_days, min_item_id_digits=args.min_item_id_digits, run_dir=custom_run_dir)
+    out_stream = None
+    out_abs = None
+    purged_done = False
+    if args.output:
+        out_abs = args.output.expanduser().absolute()
+        checked_path(out_abs.parent, out_abs)
+        own_data_path(out_abs)
+        out_abs.parent.mkdir(parents=True, exist_ok=True)
+        out_stream = out_abs.open('x', encoding='utf-8')
+    try:
+        with StateStore(args.db, readonly=True, min_item_id_digits=args.min_item_id_digits) as store:
+            report = plan_sucai_cleanup(store, ledger, **options)
+            if args.mark_purged:
+                report['marked_purged'] = mark_candidates_purged(store, ledger, args.mark_purged, **options)
+                purged_done = True
+            if args.verify_online:
+                report['online'] = asyncio.run(online(verify_cleanup_online, report['stale_candidates']))
+                report['online_note'] = '在线复核仅统计图片空间同名可见结果，不单独构成商品解除引用证明'
+        report['ledger'] = str(ledger)
+        output = json.dumps(report, ensure_ascii=False, indent=2)
+        if out_stream is not None:
+            try:
+                out_stream.write(output + '\n')
+                out_stream.close()
+                out_stream = None
+            except OSError as exc:
+                if purged_done:
+                    raise OSError('台账核销已完成，但写入报告文件失败：' + str(exc)) from exc
+                raise
+    except BaseException:
+        if out_stream is not None:
+            try:
+                out_stream.close()
+            finally:
+                if not purged_done and out_abs is not None:
+                    out_abs.unlink(missing_ok=True)
+        raise
+    if not args.json:
+        print('图片空间盘点  候选 {} 张'.format(len(report['stale_candidates'])))
+    print(output)
+    return 0
+
+
 def execute(args):
     if args.command == "env-check":
         from .core.env_check import main as env_main
@@ -122,6 +231,8 @@ def execute(args):
     from .materials import MaterialSettings, import_tasks, precheck_task, scan_root
     from .engine.tasks import register_tasks
 
+    if args.command in ("canary", "cleanup-images"):
+        return _maintenance(args)
     if args.command == "plan":
         from .engine.plan import preset_plan, save_plan
         save_plan(args.output, preset_plan(args.name))
@@ -194,6 +305,15 @@ def execute(args):
                                 template_path=args.size_chart_template,
                                 status_callback=lambda message: _events({"type": "browser_status", "message": message}))
         else:
+            if args.db is not None and args.db.is_file():
+                with StateStore(args.db, readonly=True, min_item_id_digits=args.min_item_id_digits) as check_store:
+                    has_runs = check_store.connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'"
+                    ).fetchone()
+                    if has_runs and check_store.connection.execute(
+                        "SELECT 1 FROM runs WHERE json_extract(fields, '$.driver') = 'real' LIMIT 1"
+                    ).fetchone() is not None:
+                        raise ValueError("该状态库包含真实店铺运行记录，禁止使用假驱动混写")
             driver = FakeDriver(**scenario)
         with StateStore(args.db, min_item_id_digits=args.min_item_id_digits) as store:
             engine = Engine(driver, store, event_callback=_events,
@@ -221,10 +341,16 @@ def execute(args):
         return 0 if outcome["status"] in ("done", "completed", "dry", "skipped") and not unsuccessful else 1
     with StateStore(args.db, readonly=True, min_item_id_digits=args.min_item_id_digits) as store:
         if args.command == "status":
+            from .engine.selection import fake_run_ids, project_modules_for_mode
+            ignored = fake_run_ids(store) if is_real_workspace_db(args.db) else frozenset()
             for task in store.list_tasks():
                 print(sanitize("{} {}".format(task.item_id, task.note)))
+                projected = {
+                    row["module"]: row
+                    for row in project_modules_for_mode(store.list_modules(task.item_id), ignored_run_ids=ignored)
+                }
                 for module in MODULE_ORDER:
-                    state = store.get_module(task.item_id, module)
+                    state = projected[module]
                     print("  {}：{} {}".format(MODULE_LABELS[module], STATUS_LABELS[state["status"]], sanitize(state.get("reason", ""))))
         elif args.command == "precheck":
             plan = _plan(args.plan)
@@ -260,15 +386,18 @@ def execute(args):
 
 
 def _validate_database(args):
-    if args.command != "run" or args.driver != "real":
-        if args.db is None:
+    if args.command not in ("canary", "cleanup-images") and (args.command != "run" or args.driver != "real"):
+        defaulted = args.db is None
+        if defaulted:
             args.db = data_dir() / "fake" / "state.sqlite3"
+        if defaulted or args.command == "run":
+            guard_fake_store_path(args.db)
         return
     if args.db is None:
         raise ValueError("真实运行必须显式提供 --db 店铺状态库")
     if not args.expected_shop_name or not args.expected_shop_name.strip():
         raise ValueError("真实运行必须提供非空白 --expected-shop-name")
-    from .gui.data_layout import checked_path
+    from .gui.data_layout import LEGACY_DIRECTORIES, REAL_LEGACY_ASSETS, checked_path
     from .gui.shop_profiles import ShopProfiles, checked_shop_id
     path = args.db.expanduser().absolute()
     if (".." in path.parts or len(path.parts) < 5 or path.name != "state.sqlite3"
@@ -276,8 +405,13 @@ def _validate_database(args):
         raise ValueError("真实 --db 必须为 <root>/real/shops/<shop_id>/state.sqlite3")
     shop_id = checked_shop_id(path.parent.name)
     root = path.parents[3]
+    shop_dir = path.parent
     checked_path(root, root, directory=True)
+    checked_path(root, shop_dir, directory=True)
     checked_path(root, path)
+    for name in REAL_LEGACY_ASSETS:
+        is_dir = name in LEGACY_DIRECTORIES
+        checked_path(root, shop_dir / name, directory=is_dir, recursive=is_dir and name != "browser_profile")
     args.expected_shop_name = args.expected_shop_name.strip()
     profiles = ShopProfiles(root)
     checked_path(root, profiles.path)
@@ -285,6 +419,11 @@ def _validate_database(args):
         shop = profiles.get(shop_id)
         if shop['bound_shop_name'] and args.expected_shop_name != shop['bound_shop_name']:
             raise ValueError("--expected-shop-name 与空间绑定店铺名不一致")
+    if getattr(args, "run_dir", None) is not None:
+        from .drivers.image_adapter import own_data_path
+        run_dir_abs = checked_path(shop_dir, args.run_dir.expanduser().absolute(), directory=True)
+        own_data_path(run_dir_abs)
+        args.run_dir = run_dir_abs
     args.db = path
 
 

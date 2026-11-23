@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_version_cli_and_diagnostic_manifest_agree(tmp_path, capsys):
     from toolbox.cli import main
-    assert VERSION == toolbox.__version__ == '0.7.6'
+    assert VERSION == toolbox.__version__ == '0.7.7'
     with pytest.raises(SystemExit) as done:
         main(['--version'])
     assert done.value.code == 0 and VERSION in capsys.readouterr().out
@@ -304,13 +304,28 @@ def test_batch_and_powershell_entrypoints_use_portable_runtime_and_checks():
 
 def test_all_live_document_relative_links_exist():
     from urllib.parse import unquote
-    for relative in ['README.md', 'CHANGELOG.md', 'AGENTS.md', 'docs/跑批说明.md'] + [str(p.relative_to(ROOT)) for p in (ROOT / 'docs/toolbox').glob('*.md')]:
+    for relative in ['README.md', 'CHANGELOG.md', 'AGENTS.md', 'docs/archive/autolist/跑批说明.md'] + [str(p.relative_to(ROOT)) for p in (ROOT / 'docs/toolbox').glob('*.md')]:
         path = ROOT / relative
         text = path.read_text()
         for link in re.findall(r'\]\(([^)]+)\)', text):
             if '://' in link or link.startswith('#'): continue
             target = unquote(link.split('#', 1)[0])
             assert (path.parent / target).exists(), (relative, link)
+
+
+def test_bundled_docs_avoid_non_bundled_and_autolist_archive_links():
+    from urllib.parse import unquote
+    bundled = {p.as_posix() for p in bundle.collect_bundle_files(ROOT)}
+    bundled_md = sorted(p for p in bundled if p.endswith('.md'))
+    assert set(bundled_md) == {'README.md', 'CHANGELOG.md', 'docs/toolbox/使用说明.md', 'docs/toolbox/规划书-v3.md'}
+    for relative in bundled_md:
+        path = ROOT / relative
+        for link in re.findall(r'\]\(([^)]+)\)', path.read_text(encoding='utf-8')):
+            if '://' in link or link.startswith('#'):
+                continue
+            target = (path.parent / unquote(link.split('#', 1)[0])).resolve().relative_to(ROOT.resolve()).as_posix()
+            assert target in bundled, (relative, link, target)
+    assert 'docs/archive/autolist/' not in '\n'.join(re.findall(r'\]\(([^)]+)\)', (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')))
 
 
 def test_runtime_output_cannot_recursively_include_itself(source_repo, runtime):

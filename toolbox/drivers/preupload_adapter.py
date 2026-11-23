@@ -25,19 +25,18 @@ from .image_adapter import (
     own_data_path,
     validate_image_names,
 )
-from task_runner.executors import taobao_list_real as listing
+from toolbox.drivers import page_ops as listing
+from toolbox.materials.media_meta import image_code
+from .page_ops import SUCAI_URL, FOLDER_NAME
 from .image_search import QueryEvidence
 
 
-SUCAI_URL = 'https://myseller.taobao.com/home.htm/sucai-tu/home'
-FOLDER_NAME = '自动上架'
 ROOT_FOLDER_NAME = '全部图片'
 MAX_RETRY_ROUNDS = 2
 MAX_FILE_PAYLOAD_BYTES = 50 * 1024 * 1024
 REJECT_CODE = 'PICTURE_NOT_SAFE'
 CAPTCHA_JS = "() => !!document.querySelector('.baxia-dialog, .baxia-dialog-mask, #baxia-dialog-content')"
 
-_sleep = asyncio.sleep
 
 # 探查第 20 条允许的只读读取：不用猜图片卡 class，不翻页或点击图片。
 # 首个有本模块文件名的祖先就是归属边界；边界不唯一时不能继续向上凑证据。
@@ -149,7 +148,7 @@ class _SucaiUploader:
 
     def __init__(self, page, staging_dir: Path, log, sleep=None):
         self.page = page
-        self.staging_dir = Path(staging_dir)
+        self.staging_dir = Path(staging_dir) if staging_dir is not None else None
         self.log = log
         self._sleep_fn = sleep
         self.events: List[Dict[str, Any]] = []
@@ -162,7 +161,7 @@ class _SucaiUploader:
         page.on('requestfailed', self._on_fail)
 
     async def _sleep(self, seconds: float):
-        sleeper = self._sleep_fn if self._sleep_fn is not None else _sleep
+        sleeper = self._sleep_fn if self._sleep_fn is not None else listing._sleep
         await sleeper(seconds)
 
     async def _nap(self, low: float, high: float):
@@ -212,6 +211,8 @@ class _SucaiUploader:
                 ev['done'] = True
 
     async def _safe_shot(self) -> None:
+        if self.staging_dir is None:
+            return
         try:
             self.staging_dir.mkdir(parents=True, exist_ok=True)
             shot_path = self.staging_dir / f'captcha_{int(time.time())}.png'
@@ -458,10 +459,11 @@ class _SucaiUploader:
         await self.close_dialogs()
         return result
 
-    async def search_names(self, word: str) -> str:
+    async def search_names(self, word: str, *, close_dialogs=True) -> str:
         """素材中心按名字只读查询，用于同名副本排查。"""
         page = self.page
-        await self.close_dialogs()
+        if close_dialogs:
+            await self.close_dialogs()
         box = page.locator('input[placeholder*="搜索图片和文件夹"]').first
         await self.click(box)
         await self._nap(0.3, 0.7)
@@ -587,7 +589,7 @@ class ImagePreuploader:
         return {
             'product': item_id,
             'module': module,
-            'code': listing.image_code(_image_info(item_id, material)),
+            'code': image_code(_image_info(item_id, material)),
             'items': items,
             'todo': todo,
             'have': have,

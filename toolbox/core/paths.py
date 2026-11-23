@@ -27,3 +27,27 @@ def default_lock_path():
     if os.name == "nt":
         return Path(os.environ.get("PUBLIC", "C:/Users/Public")) / "taobao-toolbox" / "run.lock"
     return Path("/tmp/taobao-toolbox-run.lock")
+
+
+def is_real_workspace_db(path):
+    """大小写不敏感识别 real/ 与 real/shops/ 状态库路径（防御 macOS/Windows 大小写别名）。"""
+    target = Path(path).expanduser()
+    for candidate in (target.absolute(), target.resolve(strict=False)):
+        parts = [part.lower() for part in candidate.parts]
+        for idx, part in enumerate(parts[:-1]):
+            if part == "real" and (idx == len(parts) - 2 or parts[idx + 1] == "shops"):
+                return True
+    return False
+
+
+def guard_fake_store_path(path):
+    """禁止假驱动读写符号链接、硬链接（含伴生 WAL/SHM）或指向 real/ 的状态库路径。"""
+    db_abs = Path(path).expanduser().absolute()
+    if db_abs.is_symlink() or (db_abs.exists() and db_abs.stat().st_nlink > 1):
+        raise ValueError("状态库文件禁止使用符号链接或硬链接")
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(str(db_abs) + suffix)
+        if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_nlink > 1):
+            raise ValueError("状态库伴生文件禁止使用符号链接或硬链接")
+    if is_real_workspace_db(db_abs):
+        raise ValueError("真实店铺状态库禁止使用假驱动运行；请添加 --driver real 或改用模拟状态库")

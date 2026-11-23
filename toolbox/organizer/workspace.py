@@ -32,8 +32,9 @@ from toolbox.materials.naming import FingerprintCache, _IMAGE_CODES, content_fin
 from toolbox.materials.order_manifest import (ORDERED_MODULES, inspect_module_order, natural_key,
     renumber_ordered_files, system_file, validate_filename, _schema, _disk,
     OrganizerRollbackError, file_signature)
+from toolbox.materials import media_meta
 from toolbox.materials.precheck import (MaterialPrechecker, MaterialSettings, _FOLDERS, _RATIOS,
-    _choose, _image_check_info, _review_data, find_root_entries, legacy_images, legacy_video)
+    _choose, _image_check_info, _review_data, find_root_entries)
 from toolbox.materials.scan import ORGANIZER_STATE_FILE, read_organizer_state
 from toolbox.models import MODULE_ORDER, Precheck, Task, ScanResult
 from .catalog import search_catalog
@@ -531,7 +532,7 @@ class MaterialWorkspace:
                             width, height = height, width
                     except Exception:
                         pass  # 损坏/不支持的 EXIF 只回退到文件头尺寸。
-                info = (width, height, kind, legacy_images.detail_too_tall(path) if module == 'detail' else False)
+                info = (width, height, kind, media_meta.detail_too_tall(path) if module == 'detail' else False)
                 after = path.stat()
                 if ((after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_dev, after.st_ino) == key[1:6]
                         and (not chart_digest or content_fingerprint(path) == chart_digest)):
@@ -697,18 +698,18 @@ class MaterialWorkspace:
         if cached is not None:
             return cached
         with path.open('rb') as stream:
-            kind = legacy_images.sniff_image(stream.read(12))
-        disguised = legacy_images.disguised_image(path)
+            kind = media_meta.sniff_image(stream.read(12))
+        disguised = media_meta.disguised_image(path)
         if disguised or kind not in ('jpeg', 'png'):
             raise ValueError('{} 的真实格式为 {}，只接受 JPG/PNG'.format(path.name, disguised or kind or '未知'))
         if path.suffix.lower() not in ('.jpg', '.jpeg', '.png'):
             raise ValueError('{} 扩展名不是 .jpg/.jpeg/.png'.format(path.name))
         if before.st_size > self.settings.max_image_bytes:
             raise ValueError('{} 超过图片大小上限 {} 字节'.format(path.name, self.settings.max_image_bytes))
-        size = legacy_images.image_size(path)
+        size = media_meta.image_size(path)
         if not size or min(size) <= 0:
             raise ValueError('{} 读不出有效图片尺寸'.format(path.name))
-        value = (size[0], size[1], legacy_images.detail_too_tall(path))
+        value = (size[0], size[1], media_meta.detail_too_tall(path))
         after = path.stat()
         if (after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_dev, after.st_ino) == key[1:6]:
             with self._cache_lock:
@@ -730,8 +731,8 @@ class MaterialWorkspace:
             if not path.exists():
                 return result
             try:
-                meta = legacy_video.parse_mp4(path)
-                problems = legacy_video.video_problems(meta)
+                meta = media_meta.parse_mp4(path)
+                problems = media_meta.video_problems(meta)
                 if problems:
                     raise ValueError('；'.join(problems))
                 result.status, result.reasons, result.files = 'ready', [], [path]
@@ -1932,7 +1933,7 @@ class MaterialWorkspace:
         accepted = 0
         for name in ordered:
             source = self._path(folder / name)
-            tall = legacy_images.detail_too_tall(source)
+            tall = media_meta.detail_too_tall(source)
             new_ordered.append(name)
             if not tall:
                 accepted += 1

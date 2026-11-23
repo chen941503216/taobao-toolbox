@@ -3,17 +3,17 @@
 依据 docs/toolbox/探查-Mac-SKU与视频-2026-11-14.md。只支持空槽或一个
 「宝贝讲解」视频，不以封面、同名标题、旧 React 指针证明视频身份。
 """
-import asyncio
 import json
 import os
 import re
 import shutil
 from pathlib import Path
-from types import FunctionType
+import random
+import time
+from toolbox.materials.media_meta import library_title_matches, md5_of
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from toolbox.compat import setup_legacy_paths
 from toolbox.core.paths import data_dir
 from toolbox.core.validation import validate_item_id
 from toolbox.engine.driver import DriverError
@@ -23,9 +23,8 @@ from .image_adapter import own_data_path
 from .page_evidence import read_current_field, require_anchored_menu, validate_anchored_menu
 from .video_material import prepare_video_material, video_upload_record
 
-setup_legacy_paths()
-from task_runner.executors import taobao_video as legacy
-from task_runner.executors.taobao_list_real import guard_page, risk_widget_visible
+from toolbox.drivers import page_ops
+from toolbox.drivers.page_ops import guard_page, risk_widget_visible
 
 
 VIDEO_MENU = 'ul.sell-component-single-video-media-operator'
@@ -118,7 +117,7 @@ def pick_identity_card(cards, name, expected_id):
         raise DriverError('deterministic', '视频已预传但选择器搜索无结果，不重复上传', module='video')
     for row in cards:
         if (not row.get('currentTreeResolved')
-                or not legacy.library_title_matches(row.get('title', ''), name)
+                or not library_title_matches(row.get('title', ''), name)
                 or video_id(row.get('contentId')) != expected_id):
             raise DriverError('mismatch', '视频搜索标题或当前卡片 contentId 与上传凭据不符', module='video')
     return cards[0]
@@ -239,12 +238,12 @@ class VideoAdapter:
 
     async def read(self):
         await self._guard()
-        roots = self.page.locator(legacy.VIDEO_BLOCK)
+        roots = self.page.locator(page_ops.VIDEO_BLOCK)
         if await roots.count() != 1:
             raise DriverError('no_entry', '商品视频字段缺失或不唯一', module='video')
         value = await read_current_field(self.page, 'auctionVideos')
         ids, kinds = video_model(value)
-        state = await legacy.block_state(self.page)
+        state = await page_ops.block_state(self.page)
         if not state or state.get('filled') != len(ids):
             raise DriverError('mismatch', '视频 DOM 槽位与当前字段身份数量不符', module='video')
         return {'videos': ids, 'types': kinds, 'model': value,
@@ -276,7 +275,7 @@ class VideoAdapter:
         self.other_sku_baseline = await self._read_other_sku()
         if not before['videos']:
             return
-        target = self.page.locator(legacy.VIDEO_BLOCK + ' .material-video-item[draggable="true"] .video-play:visible')
+        target = self.page.locator(page_ops.VIDEO_BLOCK + ' .material-video-item[draggable="true"] .video-play:visible')
         if await target.count() != 1:
             raise DriverError('mismatch', '视频删除触发区不唯一', module='video')
         menu = await require_anchored_menu(self.page, target, VIDEO_MENU)
@@ -291,7 +290,8 @@ class VideoAdapter:
         if await action.count() != 1:
             raise DriverError('mismatch', '视频专用菜单没有唯一删除项', module='video')
         await action.click()
-        await legacy._nap(1.5, 1.5)
+        await self._guard()
+        await page_ops._nap(1.5, 1.5)
         await self._guard()
         after = await self.read()
         if after['videos']:
@@ -304,7 +304,7 @@ class VideoAdapter:
             raise DriverError('mismatch', '视频选择器身份已变化', module='video')
         found = []
         for frame in self.page.frames:
-            if legacy.SELECTOR_FRAME in frame.url and not frame.is_detached():
+            if page_ops.SELECTOR_FRAME in frame.url and not frame.is_detached():
                 if await (await frame.frame_element()).is_visible():
                     found.append(frame)
         if len(found) != 1 or found[0] is not selector:
@@ -314,21 +314,28 @@ class VideoAdapter:
         await self._guard()
         old = tuple(self.page.frames)
         # 旧函数会返回第一个视频 frame；有旧实例时提前拒绝，避免落到过期选择器。
-        if any(legacy.SELECTOR_FRAME in frame.url for frame in old):
+        if any(page_ops.SELECTOR_FRAME in frame.url for frame in old):
             raise DriverError('mismatch', '页面留有旧视频选择器，停止本次操作', module='video')
-        # 原函数等待/动作保留，在其悬停停顿前后复查目标及店铺。
-        namespace = dict(legacy.open_selector.__globals__)
-        original_nap = namespace['_nap']
-
-        async def guarded_nap(a, b):
+        selector = None
+        xy = await self.page.evaluate(page_ops.EMPTY_SLOT_XY_JS)
+        if xy:
+            await page_ops._sleep(0.8)
             await self._guard()
-            await original_nap(a, b)
+            xy = await self.page.evaluate(page_ops.EMPTY_SLOT_XY_JS)
+        if xy:
+            await self.page.mouse.move(xy['x'], xy['y'], steps=8)
             await self._guard()
-
-        namespace['_nap'] = guarded_nap
-        opener = FunctionType(legacy.open_selector.__code__, namespace, legacy.open_selector.__name__,
-                              legacy.open_selector.__defaults__, legacy.open_selector.__closure__)
-        selector = await opener(self.page)
+            await page_ops._nap(0.8, 1.5)
+            await self._guard()
+            await self.page.mouse.click(xy['x'], xy['y'])
+            for _ in range(15):
+                await page_ops._sleep(1)
+                await self._guard()
+                selector = next((f for f in self.page.frames if page_ops.SELECTOR_FRAME in f.url), None)
+                if selector:
+                    await self._selector_nap(selector, selector.url, 3, 4.5)
+                    await page_ops._risk_stop(self.page, '打开视频选择器')
+                    break
         if selector is None or any(selector is frame for frame in old):
             raise DriverError('mismatch', '未打开新的视频选择器', module='video')
         parsed = urlsplit(selector.url)
@@ -337,70 +344,89 @@ class VideoAdapter:
         await self._assert_selector(selector, selector.url)
         return selector
 
-    def _guarded_legacy(self, function, selector, url):
-        """沿用原上传/搜索代码与等待，在其风险检查和拟人等待处补目标检查。"""
-        namespace = dict(function.__globals__)
-        old_risk, old_nap = namespace['_risk_stop'], namespace['_nap']
+    async def _selector_nap(self, sel, url, lo, hi):
+        await self._assert_selector(sel, url)
+        await page_ops._nap(lo, hi)
+        await self._assert_selector(sel, url)
 
-        async def risk(page, where):
-            await self._assert_selector(selector, url)
-            await old_risk(page, where)
+    async def _selector_risk(self, sel, url, where):
+        await self._assert_selector(sel, url)
+        await page_ops._risk_stop(self.page, where)
 
-        async def nap(a, b):
-            await self._assert_selector(selector, url)
-            await old_nap(a, b)
-            await self._assert_selector(selector, url)
+    async def _search_selector(self, sel, url, word):
+        """按名称搜索并读取可见卡片。"""
+        page = self.page
+        await self._selector_risk(sel, url, '搜索视频')
+        box = sel.locator(page_ops.VIDEO_SEARCH).first
+        await self._selector_nap(sel, url, 1.0, 2.5)
+        await box.click()
+        await page.keyboard.press('ControlOrMeta+a')
+        await page.keyboard.press('Backspace')
+        await page.keyboard.type(word, delay=random.randint(70, 130))
+        await self._selector_nap(sel, url, 0.3, 0.8)
+        await page.keyboard.press('Enter')
+        await self._selector_nap(sel, url, 3.5, 5)
+        await self._selector_risk(sel, url, '搜索视频')
+        return await sel.evaluate(page_ops.CARDS_JS)
 
-        namespace.update(_risk_stop=risk, _nap=nap)
-        cloned = FunctionType(function.__code__, namespace, function.__name__, function.__defaults__, function.__closure__)
-        cloned.__kwdefaults__ = function.__kwdefaults__
-        return cloned
+    async def _upload_to_selector(self, sel, url, path, timeout=300):
+        """等待当前选择器的上传响应，再关闭上传结果面板。"""
+        page = self.page
+        responses = []
+
+        def capture(response):
+            if page_ops.PUBLISH_API in response.url:
+                responses.append(response)
+
+        page.on('response', capture)
+        try:
+            await self._assert_selector(sel, url)
+            await sel.locator('input[type=file]').first.set_input_files(str(path))
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                await page_ops._sleep(2)
+                await self._selector_risk(sel, url, '上传视频')
+                if responses:
+                    break
+                text = await sel.evaluate("() => (document.body.innerText || '')")
+                if '上传失败' in text or '发布失败' in text:
+                    raise DriverError('add_failed', '选择器显示上传失败', module='video')
+            if len(responses) != 1 or responses[0].request.frame is not sel:
+                raise DriverError('attention', '视频上传响应归属不唯一或缺失', module='video')
+            content_id = publish_identity(await responses[0].json())
+            await self._finish_upload(sel, url)
+            if len(responses) != 1:
+                raise DriverError('attention', '出现多份视频上传响应', module='video')
+            return content_id
+        finally:
+            page.remove_listener('response', capture)
+
+    async def _finish_upload(self, sel, url):
+        await self._selector_nap(sel, url, 1.5, 3)
+        done = sel.get_by_role('button', name='完成')
+        if await done.count():
+            await done.first.hover()
+            await self._selector_nap(sel, url, 0.5, 1.0)
+            await done.first.click()
+            await self._selector_nap(sel, url, 2.5, 4)
 
     async def _upload(self, selector, url):
         prepared = self._require_prepared()
         stage = self.output_dir / self.item_id / uuid4().hex / prepared['name']
         stage.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(prepared['source'], stage)
-        if stage.stat().st_size != prepared['size'] or legacy.md5_of(stage) != prepared['md5']:
+        if stage.stat().st_size != prepared['size'] or md5_of(stage) != prepared['md5']:
             raise DriverError('invalid_material', '视频上传副本与源文件不一致', module='video')
         pending = {key: prepared[key] for key in ('item_id', 'name', 'fingerprint', 'md5', 'size')}
         pending.update(type='video', status='uploading')
         self._append_record(pending)
-        responses, jobs = [], []
-
-        async def capture(response):
-            if legacy.PUBLISH_API not in response.url:
-                return
-            try:
-                if response.request.frame is not selector:
-                    return
-                responses.append(await response.json())
-            except Exception:
-                responses.append(None)
-
-        def listener(response):
-            if legacy.PUBLISH_API in response.url:
-                jobs.append(asyncio.create_task(capture(response)))
-
-        self.page.on('response', listener)
-        try:
-            await self._assert_selector(selector, url)
-            response = await self._guarded_legacy(legacy.upload, selector, url)(self.page, selector, stage)
-        finally:
-            self.page.remove_listener('response', listener)
-            if jobs:
-                await asyncio.gather(*jobs)
-        if len(responses) != 1:
-            raise DriverError('attention', '视频上传响应归属不唯一或缺失，停止自动重传', module='video')
-        content_id = publish_identity(responses[0])
-        if not response.get('ok') or video_id(response.get('contentId')) != content_id:
-            raise DriverError('attention', '视频上传函数与 API 响应身份不一致', module='video')
+        content_id = await self._upload_to_selector(selector, url, stage)
         receipt = video_upload_record(prepared, {'ok': True, 'contentId': content_id,
                                                  'name': prepared['name'], 'via': 'upload_response'})
         self._append_record(receipt)
         self.receipt = receipt
         self.log('视频已预传，contentId=' + content_id)
-        await legacy._nap(2, 4)
+        await self._selector_nap(selector, url, 2, 4)
         return receipt
 
     async def _wait_confirm_ready(self, selector, url, expected_id):
@@ -431,7 +457,7 @@ class VideoAdapter:
             raise DriverError('mismatch', '视频选择器已有未预期的选中项', module='video')
         target = selector.locator(VIDEO_CARD).nth(card['index'])
         await target.hover()
-        await legacy._nap(0.8, 1.4)
+        await self._selector_nap(selector, url, 0.8, 1.4)
         await self._assert_selector(selector, url)
         if await selector.evaluate(CURRENT_CARDS_JS) != cards:
             raise DriverError('mismatch', '视频卡片在点击前发生变化', module='video')
@@ -439,10 +465,10 @@ class VideoAdapter:
         if not box:
             raise DriverError('mismatch', '视频卡片不可见', module='video')
         await target.click(position={'x': box['width'] / 2, 'y': box['height'] * 0.35})
-        await legacy._nap(1.0, 1.8)
+        await self._selector_nap(selector, url, 1.0, 1.8)
         button = await self._wait_confirm_ready(selector, url, expected_id)
         await button.hover()
-        await legacy._nap(0.5, 1.0)
+        await self._selector_nap(selector, url, 0.5, 1.0)
         await self._assert_selector(selector, url)
         pick_identity_card(await selector.evaluate(CURRENT_CARDS_JS), self.prepared['name'], expected_id)
         state = confirmation_state(await selector.evaluate(CONFIRM_BUTTONS_JS))
@@ -471,8 +497,8 @@ class VideoAdapter:
         url = selector.url
         receipt = self.receipt or await self._upload(selector, url)
         await self._assert_selector(selector, url)
-        await self._guarded_legacy(legacy.search, selector, url)(
-            self.page, selector, self.prepared['name'].rsplit('.', 1)[0])
+        await self._search_selector(
+            selector, url, self.prepared['name'].rsplit('.', 1)[0])
         await self._assert_selector(selector, url)
         await self._choose(selector, url, receipt['contentId'])
         await self._check_others()

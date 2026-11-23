@@ -4,8 +4,8 @@ from types import SimpleNamespace
 import pytest
 
 from toolbox.drivers.image_adapter import ImagePublisherAdapter
-from task_runner.executors import taobao_list_real as legacy
-from task_runner.executor_base import AttentionRequired
+from toolbox.drivers import page_ops as legacy
+from toolbox.drivers.page_ops import AttentionRequired
 
 
 LABELS = ('1:1主图', '3:4主图', '宝贝长图')

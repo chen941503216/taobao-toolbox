@@ -208,16 +208,64 @@ async function syncTasks() {
     control.disabled = false;
   }
 }
+function parseHashParams(raw) {
+  const text = typeof raw === 'string' ? raw.replace(/^#/, '') : '';
+  if (!text) return null;
+  const params = {};
+  for (const part of text.split('&')) {
+    if (!part) continue;
+    const eq = part.indexOf('=');
+    const rawKey = eq >= 0 ? part.slice(0, eq) : part;
+    const rawVal = eq >= 0 ? part.slice(eq + 1) : '';
+    try {
+      const keyName = decodeURIComponent(rawKey.replace(/\+/g, ' '));
+      const val = decodeURIComponent(rawVal.replace(/\+/g, ' '));
+      if (keyName && val) params[keyName] = val;
+    } catch (_) {
+      // 忽略格式异常的锚点参数。
+    }
+  }
+  return (params.folder || params.item_id || params.module) ? params : null;
+}
+function consumeUrlFocus() {
+  const loc = window && window.location;
+  if (!loc || !loc.hash) return null;
+  const parsed = parseHashParams(loc.hash);
+  if (!parsed) return null;
+  const nextUrl = (loc.pathname || '/') + (loc.search || '');
+  if (window.history && typeof window.history.replaceState === 'function') {
+    try { window.history.replaceState(null, '', nextUrl); } catch (_) { loc.hash = ''; }
+  } else {
+    loc.hash = '';
+  }
+  return parsed;
+}
+function resolveFocusTarget(result, focus) {
+  if (!focus || !result || !Array.isArray(result.items)) return null;
+  const items = result.items.filter(r => !r.error);
+  const row = (focus.folder && items.find(r => r.folder_name === focus.folder))
+    || (focus.item_id && items.find(r => r.item_id === focus.item_id))
+    || (focus.folder ? items.find(r => r.folder_name.endsWith('_' + focus.folder) || r.folder_name === focus.item_id) : null)
+    || null;
+  const mod = focus.module && MODULES.includes(focus.module) ? focus.module : '';
+  return (row || mod) ? {row, module: mod} : null;
+}
 function applyState(result, selectName = current && current.folder_name) {
   drafts.clear(); histories.clear(); selections.clear(); if (!state || state.scope !== result.scope) views.clear();
   state = result; csrf = result.csrf_token;
+  const focus = consumeUrlFocus() || result.initial_focus || null;
+  const focused = resolveFocusTarget(result, focus);
   displayOrder = result.items.map(row => {
     const priority = !row.bound ? 0 : needsAttention(row) ? 1 :
       MODULES.some(module => moduleVisualState(row, module) === 'warn') ? 2 : isItemReady(row) ? 3 : 4;
     return {folder: row.folder_name, priority};
   }).sort((a, b) => a.priority - b.priority).map(entry => entry.folder);
-  current = (selectName && result.items.find(r => r.folder_name === selectName && !r.error)) || result.items.find(r => !r.error) || null;
+  current = (focused && focused.row) || (selectName && result.items.find(r => r.folder_name === selectName && !r.error)) || result.items.find(r => !r.error) || null;
   renderHeader(); renderItems(); if (current) renderItem(true); else $('workspace').replaceChildren(el('div','从左侧选择一款，开始整理。','empty'));
+  if (focused && focused.module && current) {
+    const box = jumpToModule(focused.module, true);
+    highlightSkippedDetail(box, focused.module);
+  }
 }
 async function refresh() {
   if (queue.length) throw new Error('请等待自动保存与导入完成后刷新。');
@@ -1910,4 +1958,17 @@ window.addEventListener('beforeunload',event => { if (queue.length) { event.prev
 window.addEventListener('dragend', () => { draggingModule = ''; });
 window.addEventListener('dragover',event => { if (isExternal(event)) { event.preventDefault(); event.dataTransfer.dropEffect = 'none'; } });
 window.addEventListener('drop',event => { draggingModule = ''; if (isExternal(event)) { event.preventDefault(); message('请将图片拖入具体模块槽位、卡片或追加区（主图视频与只读色槽不支持拖入）。',true); } });
+window.addEventListener('hashchange', () => {
+  if (!state) return;
+  const focus = consumeUrlFocus();
+  const focused = resolveFocusTarget(state, focus);
+  if (!focused) return;
+  if (focused.row && (!current || current.folder_name !== focused.row.folder_name)) {
+    selectItem(focused.row);
+  }
+  if (focused.module && current) {
+    const box = jumpToModule(focused.module, true);
+    highlightSkippedDetail(box, focused.module);
+  }
+});
 run(refresh);

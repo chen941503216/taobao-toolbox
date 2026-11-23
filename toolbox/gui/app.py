@@ -349,15 +349,78 @@ class ToolboxApp:
             if path:
                 self._send("import", self._imported, path=path)
 
-    def open_organizer(self, reselect=False):
+    def open_organizer(self, reselect=False, *, root_override=None, folder=None, item_id=None, module=None):
         if not self._idle():
             return
-        path = self.last_root or self.settings.get("material_root", "")
+        path = root_override or self.last_root or self.settings.get("material_root", "")
         if reselect or not path or not Path(path).is_dir():
             path = filedialog.askdirectory(parent=self.root, title="选择素材整理根目录", initialdir=path or None)
         if path:
             self.last_root = path
-            self._send("open_organizer", lambda result: self.status.set("素材整理台已打开；点「完成整理，同步到桌面」后会自动刷新任务列表"), root=path)
+            kwargs = {"root": path}
+            if folder:
+                kwargs["folder"] = folder
+            if item_id:
+                kwargs["item_id"] = item_id
+            if module:
+                kwargs["module"] = module
+            self._send("open_organizer", lambda result: self.status.set("素材整理台已打开；点「完成整理，同步到桌面」后会自动刷新任务列表"), **kwargs)
+
+    def _organizer_root_for_task(self, task):
+        configured = getattr(self, "last_root", "") or getattr(self, "settings", {}).get("material_root", "")
+        mat_dir = Path(task.material_dir)
+        if configured:
+            cfg_path = Path(configured)
+            if cfg_path == mat_dir or cfg_path == mat_dir.parent:
+                return configured
+            try:
+                mat_dir.relative_to(cfg_path)
+                return configured
+            except ValueError:
+                pass
+        if mat_dir.parent.is_dir():
+            return str(mat_dir.parent)
+        return configured
+
+    def open_organizer_for_task(self, task_or_id, module=None):
+        if isinstance(task_or_id, str):
+            tasks = getattr(self, "snapshot", {}).get("tasks", [])
+            task = next((t for t in tasks if t.item_id == task_or_id), None)
+        else:
+            task = task_or_id
+        if task is None:
+            return self.open_organizer()
+        root_path = self._organizer_root_for_task(task)
+        selected_module = module if module in MODULE_ORDER else None
+        return self.open_organizer(
+            root_override=root_path,
+            folder=Path(task.material_dir).name,
+            item_id=str(task.item_id),
+            module=selected_module,
+        )
+
+    def open_organizer_from_precheck(self):
+        node_targets = getattr(self, "precheck_node_targets", {})
+        tree = getattr(self, "precheck_tree", None)
+        selected = list(tree.selection()) if tree is not None else []
+        result = getattr(self, "precheck_result", None) or {}
+        rows = result.get("rows", [])
+        if len(selected) == 1 and selected[0] in node_targets:
+            target_id, target_mod = node_targets[selected[0]]
+            if not target_mod:
+                first_bad = next((r for r in rows if r.get("item_id") == target_id and r.get("status") == "invalid"), None)
+                target_mod = first_bad.get("module") if first_bad else None
+            return self.open_organizer_for_task(target_id, target_mod)
+        non_chart_bad = next(
+            (r for r in rows if r.get("status") == "invalid"
+             and not (r.get("module") == "size_chart"
+                      and any(w in "；".join(str(x) for x in r.get("reasons", [])) for w in ("没有审核结果", "尚未审核", "未审核", "重新审核")))),
+            None,
+        )
+        first_bad = non_chart_bad or next((r for r in rows if r.get("status") == "invalid"), None)
+        if first_bad:
+            return self.open_organizer_for_task(first_bad["item_id"], first_bad.get("module"))
+        return self.open_organizer()
 
     def import_catalog(self):
         if not self._idle():
@@ -566,7 +629,10 @@ class ToolboxApp:
         tree = table(frame, [("module", "模块", 140), ("status", "状态", 90), ("reason", "原因", 500)], 7)
         for row in data["modules"]:
             tree.insert("", "end", iid=row["module"], values=(MODULE_LABELS[row["module"]], STATUS_LABELS[row["status"]], row.get("reason", "")), tags=(row["status"],))
-        ttk.Button(frame, text="将选中模块重置为待办（也用于强制重跑已完成模块）", command=lambda: self.manual_dialog(item_id, "reset", list(tree.selection()))).pack(anchor="w")
+        action_bar = ttk.Frame(frame)
+        action_bar.pack(fill="x", pady=(4, 2))
+        ttk.Button(action_bar, text="将选中模块重置为待办（也用于强制重跑已完成模块）", command=lambda: self.manual_dialog(item_id, "reset", list(tree.selection()))).pack(side="left")
+        ttk.Button(action_bar, text="在素材整理台打开此链接 / 选中模块", command=lambda: self.open_organizer_for_task(task, (tree.selection() or (None,))[0])).pack(side="left", padx=(8, 0))
         note = tk.StringVar()
         bar = ttk.Frame(frame)
         bar.pack(fill="x", pady=8)
@@ -802,6 +868,7 @@ class ToolboxApp:
         self.precheck_tree.column("#0", width=210, minwidth=150)
         self.precheck_tree.bind("<<TreeviewSelect>>", self._show_precheck_detail)
         self.precheck_detail_rows = {}
+        self.precheck_node_targets = {}
         ttk.Label(tab, text="完整原因（点击链接或模块查看）").pack(anchor="w")
         self.precheck_details = text_box(tab, 3)
         self._show_precheck_detail()
@@ -932,7 +999,7 @@ class ToolboxApp:
             ttk.Button(self.precheck_fix_bar, text="一键审核这 {} 个未审尺码表".format(len(chart_fix_ids)),
                        command=lambda ids=list(chart_fix_ids): self._open_review_for(ids, False)).pack(side="left", padx=(0, 6))
         if other_invalid:
-            ttk.Button(self.precheck_fix_bar, text="去素材整理台修复素材", command=self.open_organizer).pack(side="left")
+            ttk.Button(self.precheck_fix_bar, text="去素材整理台修复素材", command=self.open_organizer_from_precheck).pack(side="left")
         self.precheck_fix_bar.pack(fill="x")
 
     def _context(self, plan):
@@ -969,6 +1036,7 @@ class ToolboxApp:
     def _render_precheck(self):
         self.precheck_tree.delete(*self.precheck_tree.get_children())
         self.precheck_detail_rows = {}
+        self.precheck_node_targets = {}
         if not self.precheck_result:
             self._show_precheck_detail()
             return
@@ -977,10 +1045,12 @@ class ToolboxApp:
         for group in precheck_groups(self.precheck_result, mode):
             parent = self.precheck_tree.insert("", "end", iid=group["item_id"], text=group["text"],
                                               values=group["values"], open=group["open"], tags=(group["tag"],))
+            self.precheck_node_targets[parent] = (group["item_id"], None)
             note, conclusion, reason = group["values"]
             self.precheck_detail_rows[parent] = "宝贝ID：{}  备注：{}\n结论：{}\n{}".format(group["item_id"], note, conclusion, reason)
             for child in group["children"]:
                 node = self.precheck_tree.insert(parent, "end", text=child["text"], values=child["values"], tags=(child["tag"],))
+                self.precheck_node_targets[node] = (group["item_id"], child["module"])
                 self.precheck_detail_rows[node] = "宝贝ID：{}\n{}：{}\n{}".format(
                     group["item_id"], child["text"], child["values"][1], child["values"][2])
         self._show_precheck_detail()

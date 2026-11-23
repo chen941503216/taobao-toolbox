@@ -810,6 +810,22 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.equal(ids.items.children[0].dataset.folder, '款B', 'refresh recalculates urgency');
   assert.equal(evaluate('current.folder_name'), newFolder);
 
+  // Desktop-to-organizer deep links (hashchange + one-shot initial_focus on state reload).
+  windows.location = {hash: '#folder=' + encodeURIComponent(newFolder) + '&module=sku_images', pathname: '/', search: ''};
+  let replacedUrl = null;
+  windows.history = {replaceState(_s, _t, url) { replacedUrl = url; windows.location.hash = ''; }};
+  await windows.fire('hashchange');
+  assert.equal(evaluate('current.folder_name'), newFolder);
+  assert.ok(moduleBox('sku_images').scrolled);
+  assert.equal(replacedUrl, '/');
+  assert.equal(windows.location.hash, '');
+  backend.initial_focus = {item_id: '款A', module: 'detail'};
+  await ids.refresh.click();
+  delete backend.initial_focus;
+  assert.equal(evaluate('current.folder_name'), newFolder);
+  assert.ok(moduleBox('detail').scrolled);
+  assert.ok(card('tall.jpg').classList.contains('skip-highlight'));
+
   const openingTag = id => html.match(new RegExp(`<[^>]+\\sid="${id}"[^>]*>`))[0];
   assert.match(openingTag('lightbox-dialog'),/\sclosedby="any"(?:\s|>)/);
   assert.doesNotMatch(openingTag('crop-dialog'),/\sclosedby(?:\s|=|>)/);

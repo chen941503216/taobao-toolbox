@@ -474,3 +474,66 @@ def test_web_chart_ocr_exception_releases_review_jobs_and_allows_retry(service_f
               data={'folder_name': '1234567890123', 'scope': server.scope}, readonly=False)
     assert res['rows'] == [['S', '96']]
     assert not service._review_jobs
+
+
+def test_open_organizer_deep_link_sets_fragment_and_one_shot_initial_focus(service_factory, tmp_path):
+    opener = Mock()
+    service = service_factory(browser_opener=opener)
+    material = root(tmp_path)
+    with pytest.raises(ValueError, match='未知素材模块'):
+        cmd(service, 'open_organizer', root=str(material), folder='1234567890123', module='bad_mod')
+    cmd(service, 'open_organizer', root=str(material), folder='1234567890123', item_id='1234567890123', module='detail')
+    server = service._organizer
+    called_url = opener.call_args.args[0]
+    assert called_url.startswith(server.bootstrap_url + '#')
+    assert 'folder=1234567890123' in called_url and 'item_id=1234567890123' in called_url and 'module=detail' in called_url
+    state1 = json.loads(request(server)[2])
+    assert state1['initial_focus'] == {'folder': '1234567890123', 'item_id': '1234567890123', 'module': 'detail'}
+    state2 = json.loads(request(server)[2])
+    assert 'initial_focus' not in state2
+
+
+def test_gui_deep_link_helpers_forward_focus_and_preserve_default_open(tmp_path):
+    from toolbox.models import Task
+
+    app = ToolboxApp.__new__(ToolboxApp)
+    app.root = object()
+    app._send = Mock()
+    app._idle = Mock(return_value=True)
+    app.settings = {}
+    app.status = Var('')
+    batch_root = root(tmp_path)
+    app.last_root = str(batch_root)
+    item_dir = batch_root / '1234567890123'
+    app.snapshot = {'tasks': [Task('1234567890123', item_dir, '测试')]}
+    app.precheck_result = {
+        'rows': [
+            {'item_id': '1234567890123', 'module': 'size_chart', 'status': 'invalid', 'reasons': ['没有审核结果']},
+            {'item_id': '1234567890123', 'module': 'detail', 'status': 'invalid', 'reasons': ['含损坏图']},
+        ]
+    }
+    app.precheck_node_targets = {'node-detail': ('1234567890123', 'detail')}
+
+    class Tree:
+        def __init__(self, sel=()):
+            self._sel = sel
+
+        def selection(self):
+            return self._sel
+
+    app.precheck_tree = Tree()
+    app.open_organizer_from_precheck()
+    assert app._send.call_args.kwargs == {
+        'root': str(batch_root), 'folder': '1234567890123', 'item_id': '1234567890123', 'module': 'detail'
+    }
+
+    app._send.reset_mock()
+    app.precheck_tree = Tree(('node-detail',))
+    app.open_organizer_for_task('1234567890123', 'sku_images')
+    assert app._send.call_args.kwargs == {
+        'root': str(batch_root), 'folder': '1234567890123', 'item_id': '1234567890123', 'module': 'sku_images'
+    }
+
+    app._send.reset_mock()
+    app.open_organizer()
+    assert app._send.call_args.kwargs == {'root': str(batch_root)}

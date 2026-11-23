@@ -14,12 +14,13 @@ import threading
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from PIL import Image, ImageOps
 
 from toolbox.compat import sanitize
 from toolbox.gui.data_layout import checked_path
+from toolbox.models import MODULE_ORDER
 from .catalog import (import_catalog_bytes, load_catalog, search_catalog, sync_catalog_from_space,
                       update_catalog)
 from .workspace import MaterialWorkspace, IMAGE_EXTENSIONS, UploadAnchorConflict, _header_orientation
@@ -267,6 +268,28 @@ class OrganizerServer:
     def bootstrap_url(self):
         return self.base_url + '/?token=' + self.token
 
+    @staticmethod
+    def _normalize_focus(*, folder=None, item_id=None, module=None):
+        folder_val = str(folder).strip() if folder else ''
+        item_val = str(item_id).strip() if item_id else ''
+        mod_val = str(module).strip() if module else ''
+        if mod_val and mod_val not in MODULE_ORDER:
+            raise ValueError('未知素材模块：' + mod_val)
+        if not (folder_val or item_val or mod_val):
+            return None
+        return {'folder': folder_val, 'item_id': item_val, 'module': mod_val}
+
+    def set_initial_focus(self, *, folder=None, item_id=None, module=None):
+        with self._lock:
+            self._initial_focus = self._normalize_focus(folder=folder, item_id=item_id, module=module)
+
+    def bootstrap_url_for(self, *, folder=None, item_id=None, module=None):
+        focus = self._normalize_focus(folder=folder, item_id=item_id, module=module)
+        if not focus:
+            return self.bootstrap_url
+        params = [(k, v) for k, v in (('folder', focus['folder']), ('item_id', focus['item_id']), ('module', focus['module'])) if v]
+        return self.bootstrap_url + '#' + urlencode(params)
+
     def configure(self, material_root, space_path, space_name, *, workspace=None):
         with self._lock:
             if getattr(self, '_rollback_conflicts', {}):
@@ -303,6 +326,7 @@ class OrganizerServer:
             self._idempotency = OrderedDict()
             self._upload_sessions = {}
             self._rollback_conflicts = {}
+            self._initial_focus = None
 
     def _expire_uploads(self):
         for batch_id, session in list(self._upload_sessions.items()):
@@ -444,11 +468,15 @@ class OrganizerServer:
                 entries = load_catalog(self.space_path)
                 if action == 'state':
                     reason = self._write_reason()
+                    initial_focus = getattr(self, '_initial_focus', None)
+                    self._initial_focus = None
                     payload = {'space_name': self.space_name, 'root': str(ws.root), 'scope': self.scope,
                                'csrf_token': self.token, 'min_item_id_digits': ws.settings.min_item_id_digits,
                                'write_locked': bool(reason is False or isinstance(reason, str) and reason),
                                'catalog_count': len(entries), 'active_uploads': [dict(s, received=sorted(s['received'])) for s in self._upload_sessions.values()],
                                'rollback_conflicts': list(self._rollback_conflicts.values()), 'items': ws.list_items(entries)}
+                    if initial_focus is not None:
+                        payload['initial_focus'] = initial_focus
                     if fast:
                         self._schedule_prewarm(ws, payload['items'], self.scope)
                     return payload

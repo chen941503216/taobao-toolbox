@@ -1,6 +1,7 @@
 import pytest
 
 from toolbox.gui.presentation import estimate_run_seconds
+from tests.toolbox.test_web_console import factory, service_factory, web
 
 
 @pytest.mark.parametrize("n,driver,quota,effective,item,batch,seconds", [
@@ -19,6 +20,28 @@ def test_estimate_run_seconds(n, driver, quota, effective, item, batch, seconds)
     assert result["seconds"] == seconds
     assert (result["effective_count"], result["item_waits"], result["batch_waits"]) == (effective, item, batch)
     assert result["truncated"] is (n > effective)
+
+
+def test_wait_estimate_keeps_future_batch_boundaries_and_daily_quota(web, monkeypatch):
+    from toolbox.engine.plan import default_plan
+
+    _, client = web
+    studio = client.studio
+    monkeypatch.setattr("toolbox.gui.web_console.time", lambda: 1_800_000_000)
+    plan = default_plan()
+    plan["pacing"].update(items_per_batch=2, daily_limit=5, gap_seconds=[90, 100], batch_gap_seconds=[120, 140])
+    ids = ["12345678900" + str(i) for i in range(5)]
+    studio._record(dict(type="run_accepted", driver="fake", total=5, plan=plan, runnable_ids=ids,
+                        timing=dict(per_item=[10, 20], samples=4, daily_count=1)))
+    studio._record(dict(type="run_started", total=5, item_ids=ids))
+    # At item 2 there are three quota-eligible items and two future waits (batch, item).
+    studio._record(dict(type="item_start", item_id=ids[1]))
+    studio._record(dict(type="wait_start", action="item_gap", total_seconds=5))
+    assert studio.runtime()["progress"]["remaining_seconds"] == [245, 305]
+    studio._record(dict(type="wait_end", action="item_gap"))
+    studio._record(dict(type="item_start", item_id=ids[2]))
+    studio._record(dict(type="wait_start", action="batch_gap", total_seconds=7))
+    assert studio.runtime()["progress"]["remaining_seconds"] == [117, 147]
 
 
 def test_history_uses_real_single_attempts_without_pauses_or_confirmations(tmp_path):

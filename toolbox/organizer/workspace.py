@@ -36,7 +36,7 @@ from toolbox.materials import media_meta
 from toolbox.materials.precheck import (MaterialPrechecker, MaterialSettings, _FOLDERS, _RATIOS,
     _choose, _image_check_info, _review_data, find_root_entries)
 from toolbox.materials.scan import ORGANIZER_STATE_FILE, read_organizer_state
-from toolbox.models import MODULE_ORDER, Precheck, Task, ScanResult
+from toolbox.models import MODULE_LABELS, MODULE_ORDER, Precheck, Task, ScanResult
 from .catalog import search_catalog
 
 
@@ -272,6 +272,7 @@ class MaterialWorkspace:
         self._image_info_cache = {}
         self._fast_image_cache = {}
         self._item_view_cache = OrderedDict()
+        self._decode_failures = {}  # Folder -> revision that a header-only check missed.
         self._fast_local = threading.local()
         self._lock = threading.RLock()
         self.mutation_serial = 0
@@ -894,14 +895,15 @@ class MaterialWorkspace:
         view = None
         for _ in range(3):
             revision = self._revision(item)
-            cache_key = (item.name, revision, use_fast)
             with self._cache_lock:
+                check_headers = use_fast and self._decode_failures.get(item.name) != revision
+                cache_key = (item.name, revision, check_headers)
                 cached = self._item_view_cache.get(cache_key)
                 if cached is not None:
                     self._item_view_cache.move_to_end(cache_key)
                     view = copy.deepcopy(cached)
                     break
-            candidate = self._inspect_disk(item, item_id, note, revision, fast=use_fast)
+            candidate = self._inspect_disk(item, item_id, note, revision, fast=check_headers)
             if self._revision(item) == revision:
                 view = candidate
                 with self._cache_lock:
@@ -1020,11 +1022,25 @@ class MaterialWorkspace:
                 scan.errors.append('重复宝贝ID {}，相关目录均未导入'.format(item_id))
             elif only_ready:
                 task = tasks[0]
+                folder = task.material_dir.name
                 try:
-                    if self.inspect_item(task.material_dir.name, fast=False)["is_ready"]:
+                    full = self.inspect_item(folder, fast=False)
+                    if full["is_ready"]:
                         scan.tasks.append(task)
+                        continue
+                    # A prior disagreement for these exact files still explains
+                    # the rejection even though the refreshed list now shows red.
+                    with self._cache_lock:
+                        known_failure = self._decode_failures.get(folder) == full["revision"]
+                    if known_failure or self.inspect_item(folder, fast=True)["is_ready"]:
+                        reasons = ["{}：{}".format(MODULE_LABELS[key], "；".join(module["reasons"]))
+                                   for key, module in full["modules"].items() if module["status"] == "invalid"]
+                        scan.errors.append("{}：完整检查未通过，未同步（{}）".format(
+                            folder, "；".join(reasons) or "没有通过检查的素材模块"))
+                        with self._cache_lock:
+                            self._decode_failures[folder] = full["revision"]
                 except (ValueError, OSError) as exc:
-                    scan.errors.append(str(exc))
+                    scan.errors.append("{}：{}".format(folder, exc))
             else:
                 scan.tasks.extend(tasks)
         return scan

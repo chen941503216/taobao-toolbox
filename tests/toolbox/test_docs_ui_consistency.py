@@ -17,3 +17,11 @@ def test_daily_workflow_uses_web_button_labels():
             assert "'只同步就绪款（' + readyCount + '）'" in assets
         else:
             assert label in assets, label
+
+
+def test_failure_threshold_label_matches_guides_and_advanced_settings():
+    label = "连续失败多少次后停止本批（需重新检查再开跑）"
+    for relative in ("docs/toolbox/使用说明.md", "docs/toolbox/图文操作指南.md", "toolbox/gui/static/console.js"):
+        assert label in (ROOT / relative).read_text(encoding="utf-8")
+    html = (ROOT / "toolbox/gui/static/console.html").read_text(encoding="utf-8")
+    assert "节奏、重试与停止本批条件" in html

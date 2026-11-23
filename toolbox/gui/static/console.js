@@ -11,7 +11,7 @@ const ADVANCED = {
   gap_min: '链接最小间隔（秒）', gap_max: '链接最大间隔（秒）',
   batch_gap_min: '批次最小间隔（秒）', batch_gap_max: '批次最大间隔（秒）',
   items_per_batch: '每批数量', daily_limit: '每日上限',
-  stop_after_consecutive_failures: '连续失败多少次后整批暂停', max_attempts: '最多尝试次数',
+  stop_after_consecutive_failures: '连续失败多少次后停止本批（需重新检查再开跑）', max_attempts: '最多尝试次数',
   backoff_seconds: '重试等待（秒，逗号分隔）',
 };
 let state, receipt, cursor = 0, taskFilter = 'all', rootDirty = false;
@@ -42,7 +42,7 @@ function disabled(id, off) { $(id).disabled = Boolean(off); }
 function webMessage(text) {
   return String(text ?? '').replaceAll('重新预检', '重新检查素材').replaceAll('预检页', '第②步')
     .replaceAll('预检结果', '素材检查结果').replaceAll('预检', '检查素材')
-    .replaceAll('回读', '保存后复查').replaceAll('熔断', '整批暂停').replaceAll('停批', '整批暂停')
+    .replaceAll('回读', '保存后复查').replaceAll('熔断', '停止本批').replaceAll('停批', '停止本批')
     .replaceAll('缺入口策略', '页面上找不到这个功能时').replaceAll('review_identity', '审核稿版本')
     .replaceAll('source_run_id', '来源批次');
 }
@@ -232,7 +232,7 @@ function renderTasks() {
   visible('task-empty', !rows.length);
   const found = !rootDirty && !state.tasks.length && state.ready_folder_count > 0;
   visible('empty-actions', found);
-  put('empty-text', found ? '发现 ' + state.ready_folder_count + ' 个已整理好的款' :
+  put('empty-text', found ? '发现 ' + state.ready_folder_count + ' 个符合「宝贝ID」或「宝贝ID_备注」命名规则的目录' :
     state.tasks.length ? '没有符合当前筛选条件的任务。' : '暂无任务。选择素材根目录后，可打开整理台整理或读取已有款。');
   $('tasks').replaceChildren(...rows.map(row => {
     const mark = control('select-' + row.item_id, '', 'checkbox');
@@ -369,7 +369,7 @@ function renderStartCard() {
   const basis = e.estimated ? '按启用模块数估算' : '按同类历史 ' + e.sample_count + ' 项的处理时长中位数';
   put('estimate-text', (isReal() ? '' : '模拟模式极速运行，以下为按当前节奏换算的真实参考耗时。') +
     '预计耗时 ' + e.seconds.map(duration).join(' 至 ') + '（' + basis + '，每品 ' + e.per_item_range.join('–') + ' 秒）。' +
-    (e.truncated ? '将在达到每日上限（' + e.daily_limit + '）后暂停。' : ''));
+    (e.truncated ? '达到每日上限（' + e.daily_limit + '）后停止本批。' : ''));
 }
 
 function renderPrecheck() {
@@ -430,7 +430,6 @@ async function refreshPending() {
   renderPending();
 }
 
-let etaKey = '', etaStart = 0;
 function applyRuntime(runtime) {
   if (runtime.cursor < appliedSeq ||
       (runtime.runtime_space_key && runtime.runtime_space_key.join('|') !== state.space_key.join('|'))) return;
@@ -451,12 +450,16 @@ function applyRuntime(runtime) {
   put('progress-count', progress.total ? progress.processed + ' / ' + progress.total : '');
   put('progress-label', [progress.item_id, progress.module].filter(Boolean).join(' · ') || webMessage(runtime.status_text));
   const remaining = progress.remaining_seconds;
-  if (remaining) {
-    const key = [progress.run_id, progress.processed, remaining.join(), runtime.paused, runtime.running].join('|');
-    if (key !== etaKey) { etaKey = key; etaStart = Date.now(); }
-    const local = seconds => new Date(etaStart + seconds * 1000).toLocaleTimeString();
-    put('run-eta', (isReal() ? '' : '按真实节奏换算 · ') + '预计剩余 ' + remaining.map(duration).join(' 至 ') +
-      (runtime.paused ? ' · 继续后更新预计完成时间（本机时间）' : runtime.running ? ' · 预计完成时间（本机时间）' + remaining.map(local).join(' 至 ') : ' · 本批已结束'));
+  if (runtime.paused) {
+    put('run-eta', '已暂停，继续后重新计算预计完成时间');
+  } else if (remaining) {
+    let completion = '本批已结束';
+    if (runtime.running) {
+      completion = progress.eta_range_ms
+        ? '预计完成时间（本机时间）' + progress.eta_range_ms.map(ms => new Date(ms).toLocaleTimeString()).join(' 至 ')
+        : '开始处理链接后显示预计完成时间（本机时间）';
+    }
+    put('run-eta', (isReal() ? '' : '按真实节奏换算 · ') + '预计剩余 ' + remaining.map(duration).join(' 至 ') + ' · ' + completion);
   } else put('run-eta', '预计剩余 / 预计完成时间（本机时间）将在开始后显示');
   const wait = runtime.wait_state;
   visible('wait-area', wait.active);

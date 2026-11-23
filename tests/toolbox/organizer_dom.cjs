@@ -924,6 +924,18 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.match(syncDestination, /^\/console#synced=\d+&pending=1$/);
   const originalFetch = context.fetch;
   syncDestination = '';
+  for (const errors of [[], ['示例款：完整检查未通过，未同步（主图损坏）']]) {
+    let refreshed = false;
+    context.fetch = (url, opts) => {
+      if (url === '/api/sync_tasks') return response({imported:0, errors});
+      if (url === '/api/state?fast=1') refreshed = true;
+      return originalFetch(url, opts);
+    };
+    await ids['sync-ready'].click();
+    assert.equal(syncDestination, '');
+    assert.ok(refreshed && ids.message.classList.contains('error'));
+    assert.ok(ids.message.textContent.includes(errors[0] || '当前没有通过完整检查的就绪款可同步'));
+  }
   context.fetch = (url, opts) => url === '/api/sync_tasks' ? response({imported:0,errors:['重复宝贝ID']}) : originalFetch(url, opts);
   await ids['sync-tasks'].click();
   assert.equal(syncDestination, '');

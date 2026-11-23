@@ -240,6 +240,11 @@ async function syncTasks(onlyReady = false) {
       message(lastSyncError, true);
       return;
     }
+    if (onlyReady && result.imported === 0) {
+      lastSyncError = '当前没有通过完整检查的就绪款可同步，请刷新并核对红点款项。';
+      message(lastSyncError, true);
+      return;
+    }
     if (state.console_url === '/console') {
       if (state.scope !== scope || csrf !== token) throw new Error('工作区已切换，请刷新任务。');
       destination = '/console#synced=' + result.imported + '&pending=' + result.unreviewed_chart_ids.length;

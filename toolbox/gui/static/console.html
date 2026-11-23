@@ -74,7 +74,7 @@
         <div class="sub-box"><h3>页面上找不到这个功能时</h3><select id="no-entry" aria-label="页面上找不到这个功能时"><option value="skip_note">跳过并备注</option><option value="abort_item">中止这个链接</option></select></div>
         <div class="sub-box"><h3>店铺智能优惠</h3><select id="smart-discount" aria-label="店铺智能优惠"><option value="decline">放弃机会（默认）</option><option value="enable">开启智能优惠</option></select><p id="discount-warning" class="warning-text" hidden>开启涉及平台协议。请先在千牛阅读并由本人同意相关协议。工具箱遇到需要本人确认的协议将停止本链接提交。</p></div>
       </div>
-      <details class="advanced-fold"><summary>高级设置 · 节奏、重试与整批暂停</summary><div class="advanced-body" id="advanced-fields"></div></details>
+      <details class="advanced-fold"><summary>高级设置 · 节奏、重试与停止本批条件</summary><div class="advanced-body" id="advanced-fields"></div></details>
       <p id="plan-errors" class="warning-text" role="status"></p>
       <div class="precheck-card">
         <div class="actions spread"><h3>本次素材检查</h3><select id="precheck-filter" aria-label="检查结果筛选"><option value="all">全部</option><option value="runnable">可以跑</option><option value="skipped">会跳过</option><option value="invalid">不合格</option></select><button id="precheck" class="primary" type="button">检查素材</button></div>
@@ -97,7 +97,7 @@
       <div id="batch-alert" class="callout warning" hidden><span id="batch-alert-text"></span><button id="batch-attention" type="button">查看待人工</button></div>
       <p class="run-hint">关闭或刷新此页面不会停止运行，等待中的确认刷新后可继续；要停止请点「安全停止」，要退出请用守护小窗的「安全退出」。</p>
       <div class="progress-wrap"><div class="progress-head"><span id="progress-label">尚未开始</span><span id="progress-count"></span></div><progress id="run-progress" value="0" max="1" aria-label="批次进度"></progress><div id="wait-area" hidden><label id="wait-label" for="wait-progress"></label><progress id="wait-progress" max="1" aria-label="等待倒计时"></progress></div></div>
-      <div class="eta-box"><strong id="run-eta">预计剩余 / 预计完成时间（本机时间）将在开始后显示</strong><p>遇到验证码或人工介入会暂停，实际时间可能更长</p></div>
+      <div class="eta-box"><strong id="run-eta">预计剩余 / 预计完成时间（本机时间）将在开始后显示</strong><p>逐品确认和手动暂停会延长耗时。遇到验证码会停止本批。</p></div>
       <div id="result-banner" class="callout" hidden><span id="result-text"></span><div class="actions" id="result-actions"></div></div>
       <p id="report-warning" class="callout warning" role="status" hidden></p>
       <h3 class="log-heading">实时日志</h3><div id="log-list" class="log-list" role="log" aria-label="运行日志"></div>

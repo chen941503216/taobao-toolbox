@@ -14,12 +14,13 @@ import threading
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from PIL import Image, ImageOps
 
 from toolbox.compat import sanitize
 from toolbox.gui.data_layout import checked_path
+from toolbox.models import MODULE_ORDER
 from .catalog import (import_catalog_bytes, load_catalog, search_catalog, sync_catalog_from_space,
                       update_catalog)
 from .workspace import MaterialWorkspace, IMAGE_EXTENSIONS, UploadAnchorConflict, _header_orientation
@@ -30,12 +31,15 @@ ASSETS = Path(__file__).parent / 'static'
 CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'"
 MAX_BODY = 24 * 1024 * 1024
 ACTION_ALIASES = {
+    'detail/split-preview': 'detail_split_preview',
+    'detail/split-tall': 'detail_split_tall',
+    'detail/undo-split': 'detail_undo_split',
     'size-chart/candidates': 'candidates',
     'size-chart/extract': 'extract',
     'size-chart/ocr': 'chart_ocr',
     'size-chart/approve': 'chart_approve',
 }
-SINGLE_ITEM_WRITE_ACTIONS = {'bind', 'convert', 'route', 'order', 'renumber', 'sku', 'sku_targets', 'place', 'auto_organize', 'extract', 'chart_approve', 'clear', 'upload'}
+SINGLE_ITEM_WRITE_ACTIONS = {'detail_split_tall', 'detail_undo_split', 'bind', 'convert', 'route', 'order', 'renumber', 'sku', 'sku_targets', 'place', 'auto_organize', 'extract', 'chart_approve', 'clear', 'upload'}
 WRITE_ACTIONS = SINGLE_ITEM_WRITE_ACTIONS | {'batch_auto_organize', 'batch_bind', 'batch_convert_pngs', 'upload_abort', 'clear_conflict', 'catalog_import', 'catalog_sync', 'sync_tasks', 'sync_live_skus'}
 
 
@@ -264,6 +268,28 @@ class OrganizerServer:
     def bootstrap_url(self):
         return self.base_url + '/?token=' + self.token
 
+    @staticmethod
+    def _normalize_focus(*, folder=None, item_id=None, module=None):
+        folder_val = str(folder).strip() if folder else ''
+        item_val = str(item_id).strip() if item_id else ''
+        mod_val = str(module).strip() if module else ''
+        if mod_val and mod_val not in MODULE_ORDER:
+            raise ValueError('未知素材模块：' + mod_val)
+        if not (folder_val or item_val or mod_val):
+            return None
+        return {'folder': folder_val, 'item_id': item_val, 'module': mod_val}
+
+    def set_initial_focus(self, *, folder=None, item_id=None, module=None):
+        with self._lock:
+            self._initial_focus = self._normalize_focus(folder=folder, item_id=item_id, module=module)
+
+    def bootstrap_url_for(self, *, folder=None, item_id=None, module=None):
+        focus = self._normalize_focus(folder=folder, item_id=item_id, module=module)
+        if not focus:
+            return self.bootstrap_url
+        params = [(k, v) for k, v in (('folder', focus['folder']), ('item_id', focus['item_id']), ('module', focus['module'])) if v]
+        return self.bootstrap_url + '#' + urlencode(params)
+
     def configure(self, material_root, space_path, space_name, *, workspace=None):
         with self._lock:
             if getattr(self, '_rollback_conflicts', {}):
@@ -300,6 +326,7 @@ class OrganizerServer:
             self._idempotency = OrderedDict()
             self._upload_sessions = {}
             self._rollback_conflicts = {}
+            self._initial_focus = None
 
     def _expire_uploads(self):
         for batch_id, session in list(self._upload_sessions.items()):
@@ -380,7 +407,7 @@ class OrganizerServer:
 
     def request(self, action, data, readonly=False):
         action = ACTION_ALIASES.get(action, action)
-        if readonly and (action in WRITE_ACTIONS or action == 'chart_ocr'):
+        if readonly and (action in WRITE_ACTIONS or action in {'chart_ocr', 'detail_split_preview'}):
             raise ValueError('该操作必须使用 POST')
         if self.request_handler is not None:
             return self.request_handler(action, data, readonly)
@@ -393,7 +420,7 @@ class OrganizerServer:
         with self._lock:
             if self._closed:
                 raise OrganizerConflict('整理台已关闭')
-            if readonly and (action in WRITE_ACTIONS or action == 'chart_ocr'):
+            if readonly and (action in WRITE_ACTIONS or action in {'chart_ocr', 'detail_split_preview'}):
                 raise ValueError('该操作必须使用 POST')
             if data.get('scope') is not None and data['scope'] != self.scope:
                 raise OrganizerConflict('店铺空间或素材目录已切换，请刷新后操作')
@@ -441,11 +468,15 @@ class OrganizerServer:
                 entries = load_catalog(self.space_path)
                 if action == 'state':
                     reason = self._write_reason()
+                    initial_focus = getattr(self, '_initial_focus', None)
+                    self._initial_focus = None
                     payload = {'space_name': self.space_name, 'root': str(ws.root), 'scope': self.scope,
                                'csrf_token': self.token, 'min_item_id_digits': ws.settings.min_item_id_digits,
                                'write_locked': bool(reason is False or isinstance(reason, str) and reason),
                                'catalog_count': len(entries), 'active_uploads': [dict(s, received=sorted(s['received'])) for s in self._upload_sessions.values()],
                                'rollback_conflicts': list(self._rollback_conflicts.values()), 'items': ws.list_items(entries)}
+                    if initial_focus is not None:
+                        payload['initial_focus'] = initial_focus
                     if fast:
                         self._schedule_prewarm(ws, payload['items'], self.scope)
                     return payload
@@ -455,6 +486,8 @@ class OrganizerServer:
                     return search_catalog(entries, data.get('query', ''), 20)
                 if action == 'candidates':
                     return ws.scan_size_chart_candidates(folder)
+                if action == 'detail_split_preview':
+                    return ws.preview_detail_split(folder, data['target_file'])
                 if action == 'chart_ocr':
                     return ws.recognize_size_chart(
                         folder,
@@ -557,17 +590,27 @@ class OrganizerServer:
                             processing=data.get('processing'),
                             expected_review_identity=expected_review_identity,
                         )
+                    elif action == 'detail_split_tall':
+                        result = ws.split_tall_details(folder, files=data.get('files'),
+                                                       allow_fallback=data.get('allow_fallback') is True,
+                                                       custom_cuts=data.get('custom_cuts'))
+                    elif action == 'detail_undo_split':
+                        result = ws.undo_detail_split(folder, split_id=data.get('split_id'))
                     elif action == 'clear':
                         result = ws.clear_module(folder, data['module'])
                     elif action == 'upload':
                         result = self._upload(data)
                     else:
                         raise ValueError('未知整理台操作')
-                    if action in WRITE_ACTIONS and not (isinstance(result, dict) and result.get('staged')):
+                    if (action in WRITE_ACTIONS and not (isinstance(result, dict) and result.get('staged'))
+                            and (action != 'detail_split_tall' or ws.mutation_serial != serial)):
                         committed = True
                         self.on_mutated()
                     if folder and isinstance(result, dict) and 'folder_name' in result:
+                        summary = result.get('split_summary')
                         result = ws.inspect_item(folder, load_catalog(self.space_path))
+                        if summary is not None:
+                            result['split_summary'] = summary
                     self._remember(key, action, digest, result)
                     return result
                 except OrganizerRollbackError as exc:

@@ -631,6 +631,9 @@ class ToolboxService:
             root = args.get("root") or self._read_settings()["material_root"]
             if not root:
                 raise ValueError("请先选择素材根目录")
+            focus = OrganizerServer._normalize_focus(
+                folder=args.get("folder"), item_id=args.get("item_id"), module=args.get("module")
+            )
             target_root = Path(root).expanduser().absolute()
             if (self._organizer is not None and ".." not in target_root.parts
                     and self._organizer.workspace.root == target_root):
@@ -654,11 +657,14 @@ class ToolboxService:
                         and not self._organizer.has_rollback_conflicts()):
                     with workspace.fast_mode(True):
                         workspace.batch_auto_organize()
+                focus_args = focus or {}
+                self._organizer.set_initial_focus(**focus_args)
+                open_url = self._organizer.bootstrap_url_for(**focus_args)
                 self._save_settings({"material_root": str(workspace.root)})
                 self._precheck = None
             self._organizer_jobs += 1
             try:
-                await asyncio.to_thread(self._browser_opener, self._organizer.bootstrap_url)
+                await asyncio.to_thread(self._browser_opener, open_url)
             except Exception as exc:
                 raise RuntimeError(sanitize(str(exc)).replace(self._organizer.token, "***")) from None
             finally:

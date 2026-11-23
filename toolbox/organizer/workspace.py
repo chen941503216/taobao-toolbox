@@ -26,6 +26,7 @@ from PIL import Image, ImageOps
 from toolbox.compat import setup_legacy_paths
 from toolbox.core.validation import validate_item_id
 from toolbox.gui.data_layout import checked_path, atomic_json
+from toolbox.materials.detail_split import analyze_detail_splits, encode_detail_segments, load_detail_rgb, segment_heights
 from toolbox.materials import naming as _naming
 from toolbox.materials.naming import FingerprintCache, _IMAGE_CODES, content_fingerprint
 from toolbox.materials.order_manifest import (ORDERED_MODULES, inspect_module_order, natural_key,
@@ -389,6 +390,46 @@ class MaterialWorkspace:
         path.rename(target)
         return target
 
+    @staticmethod
+    def _validate_detail_splits(records):
+        def identity(signature, digest):
+            return (isinstance(signature, list) and len(signature) == 3
+                    and all(type(value) is int for value in signature)
+                    and isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest))
+
+        def text(value):
+            return isinstance(value, str) and bool(value.strip())
+
+        try:
+            if not isinstance(records, list):
+                raise ValueError
+            ids = set()
+            for record in records:
+                split_id = record['split_id']
+                if not text(split_id) or split_id in ids or not text(record['created_at']):
+                    raise ValueError
+                ids.add(split_id)
+                validate_filename(record['original_name'])
+                backup = record['backup_relpath'].split('/')
+                if len(backup) != 2 or backup[0] != '.originals':
+                    raise ValueError
+                validate_filename(backup[1])
+                if ('backup_ctime_ns' in record and type(record['backup_ctime_ns']) is not int
+                        or not identity(record['backup_signature'], record['backup_sha256'])):
+                    raise ValueError
+                segments = record['segments']
+                if not isinstance(segments, list) or len(segments) < 2:
+                    raise ValueError
+                names = set()
+                for segment in segments:
+                    name = validate_filename(segment['name']).casefold()
+                    if (name in names or 'ctime_ns' in segment and type(segment['ctime_ns']) is not int
+                            or not identity(segment['signature'], segment['sha256'])):
+                        raise ValueError
+                    names.add(name)
+        except (KeyError, TypeError, AttributeError, ValueError) as exc:
+            raise ValueError('整理状态详情切段记录格式不合格') from exc
+
     def _read_organizer_state(self, item):
         data = read_organizer_state(item, min_item_id_digits=self.settings.min_item_id_digits)
         raw_cleared = data.get('cleared_modules', [])
@@ -397,17 +438,20 @@ class MaterialWorkspace:
         png_copies = data.get('png_copies', {})
         if not isinstance(png_copies, dict):
             raise ValueError('整理状态 PNG 副本格式不合格')
-        return {'item_id': data.get('item_id', ''), 'note': data.get('note', ''),
+        splits = data.get('detail_splits', [])
+        self._validate_detail_splits(splits)
+        return {'detail_splits': splits, 'item_id': data.get('item_id', ''), 'note': data.get('note', ''),
                 'cleared_modules': set(raw_cleared), 'png_copies': png_copies}
 
-    def _update_organizer_state(self, tx, item, *, item_id=None, note=None, add_cleared=(), remove_cleared=(), png_copies=None):
+    def _update_organizer_state(self, tx, item, *, item_id=None, note=None, add_cleared=(), remove_cleared=(), png_copies=None, detail_splits=None):
         path = self._path(item / ORGANIZER_STATE_FILE)
         existing = self._read_organizer_state(item)
         new_item_id = existing['item_id'] if item_id is None else item_id
         new_note = existing['note'] if note is None else note
         new_cleared = (existing['cleared_modules'] | set(add_cleared)) - set(remove_cleared)
         copies = existing['png_copies'] if png_copies is None else png_copies
-        if path.exists() or new_item_id or new_cleared or copies:
+        splits = existing['detail_splits'] if detail_splits is None else detail_splits
+        if path.exists() or new_item_id or new_cleared or copies or splits:
             state = {
                 'schema_version': 1,
                 'item_id': new_item_id,
@@ -416,6 +460,8 @@ class MaterialWorkspace:
             }
             if copies:
                 state['png_copies'] = copies
+            if splits:
+                state['detail_splits'] = splits
             tx.write_json(path, state)
 
     def _current_png_copies(self, item, state):
@@ -824,6 +870,8 @@ class MaterialWorkspace:
                  if p.is_file() and not system_file(p) and p.suffix.lower() in IMAGE_EXTENSIONS
                  and not _is_root_managed(item, p)]
         state = self._read_organizer_state(item)
+        modules['detail'].update(self._inspect_detail_splits(
+            item, item / modules['detail'].get('folder', _FOLDERS['detail'][0]), modules['detail'], state))
         converted_pngs = self._current_png_copies(item, state)
         pngs = [p for p in self._images(item) if p.suffix.lower() == '.png' and not _is_root_chart(item, p)
                 and p.relative_to(item).as_posix() not in converted_pngs]
@@ -1820,6 +1868,145 @@ class MaterialWorkspace:
                 self._update_organizer_state(tx, item, remove_cleared=('size_chart',))
         return self.inspect_item(item.name)
 
+    def _inspect_detail_splits(self, item, folder, detail_value, state):
+        ordered = detail_value['ordered_files']
+        matching = []
+        clean = folder.is_dir() and not (detail_value['warnings'] or detail_value['untracked_files'])
+
+        def matches(path, signature, sha256, ctime):
+            return (self._path(path).is_file() and list(file_signature(path)) == signature
+                    and ((_reliable_ctime() and path.stat().st_ctime_ns == ctime)
+                         or hashlib.sha256(path.read_bytes()).hexdigest() == sha256))
+
+        for record in state['detail_splits']:
+            names = [segment['name'] for segment in record['segments']]
+            try:
+                if not folder.is_dir() or names[0] not in ordered:
+                    continue
+                start = ordered.index(names[0])
+                if ordered[start:start + len(names)] != names:
+                    continue
+                original = record['original_name']
+                if any(p.name.casefold() == original.casefold() and p.name not in names
+                       for p in folder.iterdir() if not system_file(p)):
+                    continue
+                if not matches(item / record['backup_relpath'], record['backup_signature'], record['backup_sha256'],
+                               record.get('backup_ctime_ns')):
+                    continue
+                if not all(matches(folder / s['name'], s['signature'], s['sha256'], s.get('ctime_ns'))
+                           for s in record['segments']):
+                    continue
+            except (OSError, ValueError, TypeError):
+                continue
+            matching.append(dict(split_id=record['split_id'], original_name=original,
+                                 segment_names=names, segment_count=len(names), created_at=record['created_at']))
+        return dict(undoable_splits=matching if clean else [],
+                    stale_split_count=len(state['detail_splits']) - len(matching))
+
+    def preview_detail_split(self, folder_name, target_file):
+        item = self._item(folder_name)
+        folder = self._module_folder(item, 'detail')
+        path = self._path(folder / validate_filename(target_file))
+        info = self._info(item, path, 'detail')
+        with load_detail_rgb(path) as rgb:
+            return dict(filename=path.name, url=info['url'], **analyze_detail_splits(rgb))
+
+    @_revision_guard
+    def split_tall_details(self, folder_name, *, files=None, allow_fallback=False,
+                           custom_cuts=None, expected_revision=None):
+        if (allow_fallback or custom_cuts is not None) and not (isinstance(files, list) and len(files) == 1):
+            raise ValueError('人工确认切段每次只允许处理一张图片')
+        item = self._item(folder_name)
+        folder = self._module_folder(item, 'detail')
+        order = inspect_module_order(folder)
+        if order['warnings'] or order['untracked_files']:
+            raise ValueError('请先修复详情图顺序并确认新增图片')
+        ordered, disabled = order['ordered_files'], order['disabled_files']
+        if files is not None and (not isinstance(files, list) or not files
+                                  or len(set(files)) != len(files) or any(n not in ordered for n in files)):
+            raise ValueError('请选择不重复的已启用详情图')
+        state = self._read_organizer_state(item)
+        used = {p.name.casefold() for p in folder.iterdir()}
+        plans, new_ordered, unsplit = [], [], []
+        initial_revision = self._revision(item)
+        accepted = 0
+        for name in ordered:
+            source = self._path(folder / name)
+            tall = legacy_images.detail_too_tall(source)
+            new_ordered.append(name)
+            if not tall:
+                accepted += 1
+            if (files is not None and name not in files) or (not tall and custom_cuts is None and not allow_fallback):
+                continue
+            with load_detail_rgb(source) as rgb:
+                analysis = analyze_detail_splits(rgb)
+                if not analysis['too_tall']:
+                    continue
+                if custom_cuts is None and not allow_fallback and not analysis['can_auto_split']:
+                    unsplit.append(dict(name=name, width=rgb.width, height=rgb.height,
+                                        suggested_cuts=analysis['cuts'], reason='未检出可用通栏白边'))
+                    continue
+                cuts = analysis['cuts'] if custom_cuts is None else custom_cuts
+                if (not isinstance(cuts, list) or not cuts or any(type(c) is not int for c in cuts)
+                        or any(not 1 <= h <= rgb.width * 2 for h in segment_heights(rgb.height, cuts))):
+                    raise ValueError('切线必须为递增整数，且每段高度不能超过宽度的两倍')
+                segments = []
+                for index, content in enumerate(encode_detail_segments(rgb, cuts, self.settings.max_image_bytes), 1):
+                    path = self._unique(folder / '{}_切{:02d}.jpg'.format(source.stem, index), used)
+                    segments.append((path, content))
+                plans.append((source, segments))
+                new_ordered[-1:] = [p.name for p, _ in segments]
+                accepted += len(segments) - int(not tall)
+        if plans and accepted > 99:
+            raise ValueError('切段后启用详情图将超过 99 张')
+        if plans:
+            if self._revision(item) != initial_revision:
+                raise ValueError('切段分析期间素材已改变，请刷新后重试')
+            next_splits = list(state['detail_splits'])
+            with self._transaction(item) as tx:
+                for source, segments in plans:
+                    backup = tx.backup(source)
+                    records = []
+                    for path, content in segments:
+                        tx.write_new_image(backup, path, content)
+                        records.append(dict(name=path.name, signature=list(file_signature(path)),
+                                            sha256=hashlib.sha256(content).hexdigest(), ctime_ns=path.stat().st_ctime_ns))
+                    next_splits.append(dict(split_id=uuid.uuid4().hex, created_at=datetime.now(timezone.utc).isoformat(),
+                                            original_name=source.name, backup_relpath=backup.relative_to(item).as_posix(),
+                                            backup_signature=list(file_signature(backup)), backup_ctime_ns=backup.stat().st_ctime_ns,
+                                            backup_sha256=hashlib.sha256(backup.read_bytes()).hexdigest(), segments=records))
+                tx.write_json(folder / '.order.json', dict(schema_version=1, ordered_files=new_ordered, disabled_files=disabled))
+                self._update_organizer_state(tx, item, remove_cleared=('detail',), detail_splits=next_splits)
+        return dict(self.inspect_item(item.name), split_summary=dict(
+            split_count=len(plans), generated_count=sum(len(segments) for _, segments in plans),
+            split_files=[source.name for source, _ in plans], unsplit_files=unsplit))
+
+    @_revision_guard
+    def undo_detail_split(self, folder_name, *, split_id=None, expected_revision=None):
+        item = self._item(folder_name)
+        folder = self._module_folder(item, 'detail')
+        order = inspect_module_order(folder)
+        state = self._read_organizer_state(item)
+        undoable = self._inspect_detail_splits(item, folder, order, state)['undoable_splits']
+        if split_id is None and undoable:
+            split_id = undoable[-1]['split_id']
+        if not any(entry['split_id'] == split_id for entry in undoable):
+            raise ValueError('切段记录已失效或不可撤销，请在 .originals/ 中核对原图备份')
+        record = next(entry for entry in state['detail_splits'] if entry['split_id'] == split_id)
+        names = [segment['name'] for segment in record['segments']]
+        ordered = order['ordered_files']
+        start = ordered.index(names[0])
+        ordered[start:start + len(names)] = [record['original_name']]
+        with self._transaction(item) as tx:
+            for name in names:
+                tx.backup(folder / name)
+            tx.move(item / record['backup_relpath'], folder / record['original_name'])
+            tx.write_json(folder / '.order.json', dict(schema_version=1, ordered_files=ordered,
+                                                       disabled_files=order['disabled_files']))
+            self._update_organizer_state(tx, item, detail_splits=[
+                entry for entry in state['detail_splits'] if entry['split_id'] != split_id])
+        return self.inspect_item(item.name)
+
     @_revision_guard
     def clear_module(self, folder_name, module, *, expected_revision=None):
         item = self._item(folder_name)
@@ -1843,7 +2030,8 @@ class MaterialWorkspace:
         with self._transaction(item) as tx:
             for path in managed:
                 tx.backup(path)
-            self._update_organizer_state(tx, item, add_cleared=(module,))
+            self._update_organizer_state(tx, item, add_cleared=(module,),
+                                         detail_splits=[] if module == 'detail' else None)
         return self.inspect_item(item.name)
 
     @staticmethod

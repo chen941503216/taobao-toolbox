@@ -89,6 +89,11 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
       }
       return response({mode:'batch',shop_name:'测试店',synced_count:1,skipped_count:1,total_bound:2,synced:[{folder_name:'款B',item_id:'款B',title:'live',colors:['香槟金','星空灰']}],warnings:[],stopped_error:'',already_complete:false});
     }
+    if (url === '/api/detail/split-preview') {
+      assert.equal(body.target_file, 'tall.jpg');
+      return response({filename:'tall.jpg', url:'/image?path=tall.jpg', width:100, height:300,
+        too_tall:true, can_auto_split:false, mode:'uniform_fallback', cuts:[150], segment_heights:[150,150]});
+    }
     if (url === '/api/size-chart/ocr') {
       const r = currentBackend(body);
       const fromSaved = !!r._savedProcessing && !body.force_ocr;
@@ -149,6 +154,19 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
     } else if (url === '/api/bind') { row.item_id = body.item_id; row.note = body.note; row.bound = true; }
     else if (url === '/api/convert') { row.png_count = 0; }
     else if (url === '/api/auto_organize') { /* mock keeps row */ }
+    else if (url === '/api/detail/split-tall') {
+      if (!body.allow_fallback) return response({...row, split_summary:{split_count:0, generated_count:0,
+        split_files:[], unsplit_files:[{name:'tall.jpg', reason:'未检出可用通栏白边'}]}});
+      assert.deepEqual(body.files, ['tall.jpg']);
+      assert.deepEqual(body.custom_cuts, [150]);
+      row.modules.detail = {...row.modules.detail, undoable_splits:[{split_id:'split-1'}]};
+      return response({...row, split_summary:{split_count:1, generated_count:2,
+        split_files:['tall.jpg'], unsplit_files:[]}});
+    }
+    else if (url === '/api/detail/undo-split') {
+      assert.equal(body.split_id, 'split-1');
+      row.modules.detail.undoable_splits = [];
+    }
     else if (url === '/api/size-chart/extract') { row.modules.size_chart.files = [info('尺码表.png')]; row.modules.size_chart.status = 'invalid'; row.modules.size_chart.review_status = '待审核尺码表'; row.modules.size_chart.chart_summary = null; }
     else if (url === '/api/size-chart/approve') {
       if (approveGate) { const gate = approveGate; approveGate = null; await gate; }
@@ -180,6 +198,12 @@ async function assertCompositionEnterIgnored(field, endpoint) {
     assert.equal(prevented,false,'allow the input method to commit its composition');
   }
 }
+function sidebarRow(folder) {
+  const row = ids.items.children.find(node => node.dataset.folder === folder);
+  assert.ok(row, 'sidebar row ' + folder);
+  return row;
+}
+function selectSidebar(row) { return byClass(row, 'item-select').click(); }
 function moduleBox(module) { const n = find(ids.workspace,e => e.dataset.module === module); assert.ok(n,'module ' + module); return n; }
 function card(name, module = 'detail') { const n = find(moduleBox(module),e => e.classList.contains('card') && e.dataset.filename === name); assert.ok(n, 'card ' + name); return n; }
 function phoneNames() { return byClass(moduleBox('detail'),'phone').children.filter(n => n.tagName === 'IMG').map(n => n.alt); }
@@ -190,9 +214,75 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   await tick(); assert.equal(requests[0].url,'/api/state?fast=1');
   assert.equal(ids.space.textContent,attack); assert.equal(ids['catalog-count'].textContent,'商品索引 12 条'); assert.ok(ids.items.textContent.includes(attack));
   assert.equal(evaluate('current.folder_name'),'款A');
-  const side0 = ids.items.children[0], side1 = ids.items.children[1];
-  await side1.click(); assert.equal(ids.items.children[1],side1,'sidebar node preserved across switch'); assert.ok(side1.classList.contains('active')); assert.ok(!side0.classList.contains('active'));
-  await side0.click(); assert.equal(ids.items.children[0],side0,'sidebar node preserved on switch back');
+  const cleanRow = clone(backend.items[0]);
+  await btn(moduleBox('detail'), '一键白边智能切段').click(); await idle();
+  assert.match(ids.message.textContent, /未检出安全通栏白边/);
+  assert.match(byClass(moduleBox('detail'), 'detail-split-notice').textContent, /tall.jpg/);
+  await btn(moduleBox('detail'), '预览切线并确认切段').click(); await idle();
+  assert.equal(ids['split-preview-dialog'].open, true);
+  assert.equal(ids['split-preview-status'].classList.contains('warn'), true);
+  assert.equal(ids['split-preview-lines'].children[0].style.top, '50%');
+  await ids['split-cancel'].click();
+  assert.equal(ids['split-preview-dialog'].open, false);
+  assert.equal(ids['split-preview-image'].src, undefined);
+  await btn(card('tall.jpg'), '切段').click(); await idle();
+  assert.equal(ids['split-confirm'].disabled, true);
+  ids['split-preview-image'].onload();
+  await ids['split-confirm'].click(); await idle();
+  assert.match(ids.message.textContent, /已智能切段 1 张/);
+  assert.equal(ids['split-preview-dialog'].open, false);
+  await btn(moduleBox('detail'), '撤销切段').click(); await idle();
+  assert.match(ids.message.textContent, /已撤销切段/);
+
+  assert.equal(btn(card('a.jpg'), '放大').parentNode.classList.contains('detail-hover-bar'), true);
+  const drag = {types:['application/x-organizer-cards'],setData(type,value){this.payload = value;},getData(){return this.payload;}};
+  await card('a.jpg').querySelector('img').click();
+  await card('b.jpg').querySelector('img').fire('click', {ctrlKey:true});
+  let chartBox = moduleBox('size_chart');
+  const countExtract = () => requests.filter(r => r.url === '/api/size-chart/extract').length;
+  let extracts = countExtract();
+  await card('a.jpg').fire('dragstart', {dataTransfer:drag});
+  await drop(byClass(chartBox,'single-thumb'),drag);
+  assert.equal(countExtract(), extracts);
+  assert.match(ids.message.textContent,/一次只能拖入单张/);
+  ids['lightbox-dialog'].showModal();
+  await windows.fire('keydown',{key:'Escape'});
+  assert.equal(byClass(moduleBox('detail'),'batch-bar').hidden, false);
+  await ids['lightbox-dialog'].close();
+  const beforeEscape = card('a.jpg');
+  await windows.fire('keydown',{key:'Escape'});
+  assert.equal(byClass(moduleBox('detail'),'batch-bar').hidden, true);
+  assert.equal(card('a.jpg'), beforeEscape);
+  assert.equal(moduleBox('size_chart'), chartBox);
+  await card('a.jpg').fire('dragstart', {dataTransfer:drag});
+  await drop(byClass(chartBox,'single-thumb'),drag);
+  assert.equal(countExtract(), ++extracts);
+  assert.equal(requests.filter(r => r.url === '/api/size-chart/extract').at(-1).body.source_relpath, '详情图/a.jpg');
+
+  await btn(moduleBox('size_chart'),'扫描候选').click(); await idle();
+  await btn(moduleBox('size_chart'),'采用并去 OCR 核对').click(); await idle();
+  assert.equal(countExtract(), ++extracts);
+  assert.equal(ids['chart-review-dialog'].open, true);
+  await ids['chart-review-dialog'].close();
+  await btn(moduleBox('size_chart'),'框选提取').click();
+  assert.equal(ids['crop-full'].disabled, true);
+  Object.assign(ids['crop-image'], {naturalWidth:100, naturalHeight:150});
+  ids['crop-image'].onload();
+  assert.equal(ids['crop-full'].disabled, false);
+  await ids['crop-full'].click(); await idle();
+  assert.equal(countExtract(), ++extracts);
+  assert.equal(requests.filter(r => r.url === '/api/size-chart/extract').at(-1).body.crop_box, undefined);
+  assert.equal(ids['crop-dialog'].open, false);
+  assert.equal(ids['chart-review-dialog'].open, true);
+  await ids['chart-review-dialog'].close();
+  backend.items[0] = cleanRow;
+  rev = 1;
+  requests.splice(1);
+  await ids.refresh.click();
+
+  const side0 = sidebarRow('款A'), side1 = sidebarRow('款B');
+  await selectSidebar(side1); assert.equal(ids.items.children[1],side1,'sidebar node preserved across switch'); assert.ok(side1.classList.contains('active')); assert.ok(!side0.classList.contains('active'));
+  await selectSidebar(side0); assert.equal(ids.items.children[0],side0,'sidebar node preserved on switch back');
   assert.equal(byClass(ids.workspace,'setup').open,false);
   // Bound items retain local catalog search when the setup tools are expanded.
   assert.equal(evaluate('current.bound'),true);
@@ -206,6 +296,28 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.ok(byClass(setup,'search-results').textContent.includes('未找到匹配商品'));
   setup.open = false; await setup.fire('toggle');
   assert.equal(byClass(ids.workspace,'summary').children.length,7);
+  const detailPill = btn(ids.workspace, '详情 · 3传/1跳');
+  assert.ok(detailPill.classList.contains('warn'));
+  assert.ok(byClass(moduleBox('detail'), 'badge').classList.contains('warn'));
+  assert.ok(byClass(moduleBox('sku_images'), 'badge').classList.contains('warn'));
+  await detailPill.click();
+  assert.ok(moduleBox('detail').scrolled);
+  assert.ok(card('tall.jpg').classList.contains('skip-highlight'));
+  await card('tall.jpg').fire('animationend');
+  assert.ok(!card('tall.jpg').classList.contains('skip-highlight'));
+  assert.equal(side0.querySelectorAll('.light').length, 7);
+  assert.ok(side0.querySelectorAll('.light')[4].classList.contains('warn'));
+  await btn(ids.workspace, '收起上方看板').click();
+  let dotStopped = false;
+  await side0.querySelectorAll('.light')[4].fire('click', {stopPropagation() { dotStopped = true; }});
+  assert.ok(dotStopped);
+  assert.equal(find(ids.workspace, n => n.id === 'panorama').hidden, false);
+  await side1.querySelectorAll('.light')[0].click();
+  assert.equal(evaluate('current.folder_name'), '款B');
+  assert.ok(moduleBox('images_34').scrolled);
+  await selectSidebar(side0);
+  assert.ok(!find(card('main.jpg', 'images_11'), n => n.tagName === 'BUTTON' && n.textContent === '放大'));
+
   assert.equal(byClass(moduleBox('images_11'),'slots').children.length,5);
   assert.ok(!find(moduleBox('images_11'),e => e.classList.contains('dropzone')));
   assert.ok(byClass(moduleBox('long_image'),'single-body'));
@@ -225,12 +337,12 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   await card('b.jpg').fire('dragstart',{dataTransfer:internal});
   const before = card('a.jpg'); await before.fire('dragover',{dataTransfer:internal,clientX:0}); assert.ok(before.classList.contains('drop-before')); await before.fire('drop',{dataTransfer:internal,clientX:0});
   btn(card('c.jpg'),'首图').click(); // Intentionally do not await a queued request behind the gate.
-  await tick(); await ids.items.children[1].click(); assert.ok(ids.workspace.textContent.includes('款B'));
+  await tick(); await selectSidebar(sidebarRow('款B')); assert.ok(ids.workspace.textContent.includes('款B'));
   const bMarkup = ids.workspace.children.slice(); release(); await idle();
   const orders = requests.filter(r => r.url === '/api/order'); assert.equal(orders.length,2);
   assert.equal(orders[0].body.folder_name,'款A'); assert.equal(orders[1].body.folder_name,'款A'); assert.equal(orders[0].body.expected_revision,'rev-1'); assert.equal(orders[1].body.expected_revision,'rev-2'); assert.notEqual(orders[0].body.op_id,orders[1].body.op_id);
   assert.equal(evaluate('state.items[0].revision'),'rev-3'); assert.equal(evaluate('current.folder_name'),'款B'); assert.deepEqual(ids.workspace.children,bMarkup,'other item view is not replaced');
-  await ids.items.children[0].click(); ids.workspace.scrollTop = 234; byClass(moduleBox('detail'),'phone').scrollTop = 86;
+  await selectSidebar(sidebarRow('款A')); ids.workspace.scrollTop = 234; byClass(moduleBox('detail'),'phone').scrollTop = 86;
   await btn(moduleBox('detail'),'撤销').click(); await idle(); assert.deepEqual(backend.items[0].modules.detail.ordered_files,['b.jpg','c.jpg','a.jpg','tall.jpg']); assert.equal(ids.workspace.scrollTop,234); assert.equal(byClass(moduleBox('detail'),'phone').scrollTop,86);
   // Auto enable/disable and selection bulk actions; no explicit save.
   await btn(card('c.jpg'),'禁用').click(); await idle(); assert.ok(backend.items[0].modules.detail.disabled_files.includes('c.jpg'));
@@ -281,11 +393,11 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   // 409 cancels queued successors for A, refreshes A, and preserves sticky errors.
   let releaseConflict; orderGate = new Promise(resolve => { releaseConflict = resolve; }); failOrder = true;
   const initial = requests.filter(r => r.url === '/api/order').length;
-  btn(card('b.jpg'),'首图').click(); btn(card('c.jpg'),'首图').click(); await tick(); await ids.items.children[1].click(); const conflictBView = ids.workspace.children.slice(); releaseConflict(); await idle();
+  btn(card('b.jpg'),'首图').click(); btn(card('c.jpg'),'首图').click(); await tick(); await selectSidebar(sidebarRow('款B')); const conflictBView = ids.workspace.children.slice(); releaseConflict(); await idle();
   assert.equal(evaluate('current.folder_name'),'款B'); assert.deepEqual(ids.workspace.children,conflictBView,'conflict recovery leaves other item view intact');
   assert.equal(requests.filter(r => r.url === '/api/order').length,initial+1); assert.equal(evaluate('state.items[0].revision'),'external-revision'); assert.ok(requests.some(r => r.url.startsWith('/api/item?'))); assert.ok(ids.message.classList.contains('error')); const sticky = ids.message.textContent;
   evaluate('message("正在加载…")'); assert.equal(ids.message.textContent,sticky); await ids['dismiss-message'].click(); assert.equal(ids.message.textContent,'');
-  await ids.items.children[0].click();
+  await selectSidebar(sidebarRow('款A'));
   // Thumbnail modifier clicks use the same range and multiselect semantics.
   await card('a.jpg').querySelector('img').fire('click'); await card('b.jpg').querySelector('img').fire('click',{metaKey:true}); assert.ok(card('a.jpg').classList.contains('selected')); assert.ok(card('b.jpg').classList.contains('selected'));
   // Clear supplies identity/version/op ID, with exact backup/online-skip disclosure.
@@ -359,7 +471,7 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   backend.items[1].modules.size_chart.status = 'invalid';
   backend.items[1].modules.size_chart.review_status = '待审核尺码表';
   await ids.refresh.click();
-  await ids.items.children[1].click();
+  await selectSidebar(sidebarRow('款B'));
   await btn(moduleBox('size_chart'), '识别并审核尺码表').click(); await tick();
   const itemBOcr = requests.filter(r => r.url === '/api/size-chart/ocr').at(-1);
   assert.equal(itemBOcr.body.weight_jin_to_kg, false);
@@ -394,7 +506,7 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.equal(ids['chart-review-dialog'].open, false);
 
   // 重开第一款恢复已保存的 jin_to_kg=true，之后关窗恢复默认状态
-  await ids.items.children[0].click();
+  await selectSidebar(sidebarRow('款A'));
   await btn(moduleBox('size_chart'), '查看 / 修改尺码表').click(); await tick();
   assert.equal(ids['chart-review-jin'].checked, true);
   await ids['chart-review-cancel'].click();
@@ -414,11 +526,12 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.equal(lightboxImage.src,undefined);
   // Focus, keyboard exclusions, counted filters, and conflict unlock are wired.
   await btn(ids.workspace,'收起上方看板').click(); assert.equal(find(ids.workspace,n => n.id === 'panorama').hidden,true); await btn(ids.workspace,'展开上方看板').click();
-  await windows.fire('keydown',{key:'ArrowDown',target:ids.search}); assert.equal(evaluate('current.folder_name'),'款A'); ids['lightbox-dialog'].showModal(); await windows.fire('keydown',{key:'ArrowDown'}); assert.equal(evaluate('current.folder_name'),'款A'); ids['lightbox-dialog'].close(); await windows.fire('keydown',{key:'ArrowDown'}); assert.equal(evaluate('current.folder_name'),'款B');
+  const nextArrow = ids.items.children[0].dataset.folder === '款A' ? 'ArrowDown' : 'ArrowUp';
+  await windows.fire('keydown',{key:nextArrow,target:ids.search}); assert.equal(evaluate('current.folder_name'),'款A'); ids['lightbox-dialog'].showModal(); await windows.fire('keydown',{key:nextArrow}); assert.equal(evaluate('current.folder_name'),'款A'); ids['lightbox-dialog'].close(); await windows.fire('keydown',{key:nextArrow}); assert.equal(evaluate('current.folder_name'),'款B');
   ids.search.value = 'not-found'; await ids.search.fire('input'); assert.equal(ids.items.children.length,0); ids.search.value = ''; ids.filter.value = 'draft'; await ids.filter.fire('change'); assert.equal(ids.items.children.length,0); ids.filter.value = 'all'; await ids.filter.fire('change'); assert.match(ids.filter.children[0].textContent,/全部 \(2\)/);
   backend.rollback_conflicts = [{folder_name:'款A',message:'incomplete',conflicts:['a.jpg']}]; await ids.refresh.click(); assert.equal(ids['clear-conflict'].hidden,false); await ids['clear-conflict'].click(); assert.equal(ids['clear-conflict'].hidden,true); assert.ok(requests.some(r => r.url === '/api/clear_conflict'));
   // Module-wide invalid notice and explicit confirmation of newly discovered files.
-  await ids.items.children[0].click(); const detail = backend.items[0].modules.detail; detail.files.push(info('new.jpg')); detail.untracked_files = ['new.jpg']; detail.status = 'invalid'; detail.reasons = ['新增图片未确认']; detail.warnings = ['请确认新图']; detail.accepted_files = []; await ids.refresh.click(); assert.ok(byClass(moduleBox('detail'),'blocker').textContent.includes('新增图片未确认')); assert.deepEqual(phoneNames(),[]); await btn(moduleBox('detail'),'确认全部新图并启用').click(); await idle(); assert.ok(backend.items[0].modules.detail.ordered_files.includes('new.jpg'));
+  await selectSidebar(sidebarRow('款A')); const detail = backend.items[0].modules.detail; detail.files.push(info('new.jpg')); detail.untracked_files = ['new.jpg']; detail.status = 'invalid'; detail.reasons = ['新增图片未确认']; detail.warnings = ['请确认新图']; detail.accepted_files = []; await ids.refresh.click(); assert.ok(byClass(moduleBox('detail'),'blocker').textContent.includes('新增图片未确认')); assert.ok(sidebarRow('款A').querySelectorAll('.light')[4].classList.contains('invalid')); assert.ok(byClass(ids.workspace, 'summary').children[4].classList.contains('invalid')); assert.deepEqual(phoneNames(),[]); await btn(moduleBox('detail'),'确认全部新图并启用').click(); await idle(); assert.ok(backend.items[0].modules.detail.ordered_files.includes('new.jpg'));
   // Confirming multiple untracked images one by one is normal progress.
   detail.files.push(info('next-1.jpg'),info('next-2.jpg')); detail.untracked_files = ['next-1.jpg','next-2.jpg']; detail.status = 'invalid'; detail.accepted_files = []; await ids.refresh.click(); await ids['dismiss-message'].click();
   const beforeConfirm = requests.filter(r => r.url === '/api/order').length;
@@ -438,8 +551,10 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   ids.filter.value = 'invalid'; await ids.filter.fire('change'); assert.equal(ids.items.children.length,0);
   ids.filter.value = 'ready'; await ids.filter.fire('change'); assert.equal(ids.items.children.length,2);
   ids.filter.value = 'all'; await ids.filter.fire('change');
-  await ids.items.children[0].click();
-  await btn(moduleBox('images_11'),'入主图').click(); await idle();
+  await selectSidebar(sidebarRow('款A'));
+  const mainDrawer = byClass(moduleBox('images_11'), 'candidate-drawer');
+  assert.ok(!find(mainDrawer, n => n.tagName === 'BUTTON' && n.textContent === '放大'));
+  await btn(mainDrawer,'入主图').click(); await idle();
   const placeReq = requests.filter(r => r.url === '/api/place').at(-1);
   assert.deepEqual(placeReq.body.assignments,[{relpath:'商品图/pool1.jpg',target_module:'images_11'}]);
   const skuBar = byClass(moduleBox('sku_images'),'sku-add-bar'), skuInput = find(skuBar, n => n.tagName === 'INPUT');
@@ -467,9 +582,9 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   await ids['batch-bind'].click(); await tick(); assert.ok(requests.some(r => r.url === '/api/batch_bind'));
   // Smart organize + todo PNG conversion + untracked notice + scope pinning
   backend.items[1].png_count = 2; backend.items[0].bound = false; await ids.refresh.click();
-  await ids.items.children[0].click();
+  await selectSidebar(sidebarRow('款A'));
   assert.ok(ids.workspace.textContent.includes('未绑宝贝 ID'));
-  await ids.items.children[1].click();
+  await selectSidebar(sidebarRow('款B'));
   await btn(ids.workspace, '含 2 张 PNG · 一键转白底 JPG').click(); await idle();
   assert.ok(requests.some(r => r.url === '/api/convert'));
   backend.items[1].png_count = 3; backend.items[0].bound = false; await ids.refresh.click();
@@ -513,13 +628,13 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   backend.items[0].bound = true;
   backend.items[0].untracked_count = 1;
   backend.items[0].modules.detail.untracked_files = ['x.jpg'];
-  await ids.refresh.click(); await ids.items.children[0].click();
+  await ids.refresh.click(); await selectSidebar(sidebarRow('款A'));
   assert.ok(find(ids.workspace, n => n.id === 'item-todo').textContent.includes('新图未确认'));
   assert.ok(!find(ids.workspace, n => n.id === 'item-todo').textContent.includes('✓ 本款检查全部通过'));
   backend.items[0].untracked_count = 0;
   backend.items[0].modules.detail.untracked_files = [];
 
-  backend.items[0].bound = true; await ids.refresh.click(); await ids.items.children[0].click();
+  backend.items[0].bound = true; await ids.refresh.click(); await selectSidebar(sidebarRow('款A'));
   await ids['sync-live-skus'].click(); await tick(); await tick(); assert.ok(requests.some(r => r.url === '/api/sync_live_skus')); assert.match(ids.message.textContent,/后台只读同步完成/);
   await btn(moduleBox('sku_images'),'恢复索引/后台颜色').click(); await idle(); assert.equal(requests.filter(r => r.url === '/api/sku_targets').at(-1).body.reset_to_catalog,true);
   const skuNameInput = find(byClass(moduleBox('sku_images'),'sku-add-bar'), n => n.tagName === 'INPUT');
@@ -532,7 +647,7 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.equal(skuEnterRequests.length,1);
   assert.ok(skuEnterRequests[0].body.colors.includes('香槟金'));
   assert.equal(skuNameInput.value,'');
-  await ids.items.children[1].click(); await btn(moduleBox('sku_images'),'从后台读 SKU').click(); await tick(); await tick();
+  await selectSidebar(sidebarRow('款B')); await btn(moduleBox('sku_images'),'从后台读 SKU').click(); await tick(); await tick();
   assert.equal(requests.filter(r => r.url === '/api/sync_live_skus').at(-1).body.folder_name,'款B');
   assert.ok(find(moduleBox('sku_images'),n => n.dataset.color === '香槟金').classList.contains('picking'));
   // Mixed-ratio loose_files never pollute setup/SKU, reference drawer stays collapsed, and 5/5 slot replacement & long swap work in one step.
@@ -580,7 +695,13 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   repSelect.value = '0'; await repSelect.fire('change'); await idle();
   assert.equal(moduleBox('detail'),detailSwapKeep,'select replace keeps detail DOM intact');
   assert.deepEqual(requests.filter(r => r.url === '/api/place').at(-1).body.assignments,[{relpath:'原片/cand7.jpg',target_module:'images_11',replace_file:'m1.jpg'}]);
-  await btn(moduleBox('long_image'),'替换长图').click(); await idle();
+  const longDrawer = byClass(moduleBox('long_image'), 'candidate-drawer');
+  assert.equal(longDrawer.open, true);
+  longDrawer.open = false; await longDrawer.fire('toggle');
+  assert.equal(evaluate("view(current).poolOpen.long_image"), false);
+  longDrawer.open = true; await longDrawer.fire('toggle');
+  assert.ok(!find(longDrawer, n => n.tagName === 'BUTTON' && n.textContent === '放大'));
+  await btn(longDrawer,'替换长图').click(); await idle();
   assert.equal(moduleBox('detail'),detailSwapKeep,'replacing long image keeps detail DOM intact');
   assert.equal(requests.filter(r => r.url === '/api/place').at(-1).body.fast,true);
   assert.deepEqual(requests.filter(r => r.url === '/api/place').at(-1).body.assignments,[{relpath:'高清/long_alt.jpg',target_module:'long_image',replace:true}]);
@@ -660,7 +781,7 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   backend.items[0].bound = false; backend.items[1].bound = false;
   await ids.refresh.click();
   ids.filter.value = 'draft'; await ids.filter.fire('change');
-  await ids.items.children[0].click();
+  await selectSidebar(sidebarRow('款A'));
   await ids['next-pending'].click(); assert.equal(evaluate('current.folder_name'),'款B');
   await ids['next-pending'].click(); assert.equal(evaluate('current.folder_name'),'款A');
   ids.search.value = '款A'; await ids.search.fire('input');
@@ -673,15 +794,47 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   ids.search.value = '款B'; await ids.search.fire('input');
   await ids['next-pending'].click(); assert.equal(evaluate('current.folder_name'),'款B','if current is filtered out, pick first visible pending item');
   assert.equal(ids['next-pending-status'].hidden,true);
+  ids.search.value = ''; ids.filter.value = 'all'; await ids.search.fire('input');
+  assert.ok(find(sidebarRow('款A'), n => n.textContent === '待绑 ID' && n.classList.contains('invalid')));
+  await selectSidebar(sidebarRow('款A'));
+  const oldFolder = '款A', newFolder = '1234567890000_款A';
+  const indexBeforeRename = ids.items.children.indexOf(sidebarRow(oldFolder));
+  evaluate(`const beforeRename = getRow('${oldFolder}');
+    updateItem(frozenTarget(beforeRename), {...beforeRename, folder_name:'${newFolder}', bound:true});
+    renderItems();`);
+  assert.equal(ids.items.children.indexOf(sidebarRow(newFolder)), indexBeforeRename);
+  assert.equal(evaluate('current.folder_name'), newFolder);
+  assert.ok(sidebarRow(newFolder).classList.contains('active'));
+  backend.items[0].folder_name = newFolder; backend.items[0].bound = true;
+  await ids.refresh.click();
+  assert.equal(ids.items.children[0].dataset.folder, '款B', 'refresh recalculates urgency');
+  assert.equal(evaluate('current.folder_name'), newFolder);
+
+  // Desktop-to-organizer deep links (hashchange + one-shot initial_focus on state reload).
+  windows.location = {hash: '#folder=' + encodeURIComponent(newFolder) + '&module=sku_images', pathname: '/', search: ''};
+  let replacedUrl = null;
+  windows.history = {replaceState(_s, _t, url) { replacedUrl = url; windows.location.hash = ''; }};
+  await windows.fire('hashchange');
+  assert.equal(evaluate('current.folder_name'), newFolder);
+  assert.ok(moduleBox('sku_images').scrolled);
+  assert.equal(replacedUrl, '/');
+  assert.equal(windows.location.hash, '');
+  backend.initial_focus = {item_id: '款A', module: 'detail'};
+  await ids.refresh.click();
+  delete backend.initial_focus;
+  assert.equal(evaluate('current.folder_name'), newFolder);
+  assert.ok(moduleBox('detail').scrolled);
+  assert.ok(card('tall.jpg').classList.contains('skip-highlight'));
+
   const openingTag = id => html.match(new RegExp(`<[^>]+\\sid="${id}"[^>]*>`))[0];
   assert.match(openingTag('lightbox-dialog'),/\sclosedby="any"(?:\s|>)/);
   assert.doesNotMatch(openingTag('crop-dialog'),/\sclosedby(?:\s|=|>)/);
   assert.doesNotMatch(openingTag('chart-review-dialog'),/\sclosedby(?:\s|=|>)/);
   assert.equal([...html.matchAll(/\sclosedby(?:\s|=|>)/gi)].length,1);
-  for (const id of ['crop-confirm','crop-cancel','chart-review-approve','chart-review-cancel','chart-review-reload','lightbox-close']) {
+  for (const id of ['crop-full','split-confirm','split-cancel','crop-confirm','crop-cancel','chart-review-approve','chart-review-cancel','chart-review-reload','lightbox-close']) {
     assert.match(openingTag(id),/\stype="button"(?:\s|>)/);
   }
-  for (const [id,dialog] of [['crop-cancel','crop-dialog'],['chart-review-cancel','chart-review-dialog'],['lightbox-close','lightbox-dialog']]) {
+  for (const [id,dialog] of [['split-cancel','split-preview-dialog'],['crop-cancel','crop-dialog'],['chart-review-cancel','chart-review-dialog'],['lightbox-close','lightbox-dialog']]) {
     assert.match(openingTag(id),new RegExp(`\\scommandfor="${dialog}"(?:\\s|>)`));
     assert.match(openingTag(id),/\scommand="close"(?:\s|>)/);
   }
@@ -689,5 +842,6 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   for (const sink of ['innerHTML','outerHTML','insertAdjacentHTML','document.write','eval(']) assert.ok(!source.includes(sink),sink);
   assert.ok(!/renderReview|review_save|api\('recognize'/.test(source)); assert.ok(!/https:\/\/|\son\w+\s*=/i.test(html));
   const css = fs.readFileSync(process.argv[3],'utf8'); assert.match(css,/\.phone\{width:375px/); assert.match(css,/\.phone img\{display:block;width:100%;height:auto;margin:0;padding:0;border:0/);
+  for (const legacyHex of ['#edf4f0', '#e5f2eb', '#1f483b', '#359477']) assert.ok(!css.includes(legacyHex), 'legacy green hex removed: ' + legacyHex);
   console.log('DOM contract passed: revision chain, item isolation, undo, clear, upload splitting/abort, 409 cancellation, slots, preview, SKU safety, crop, XSS');
 })().catch(error => { console.error(error); process.exitCode = 1; });

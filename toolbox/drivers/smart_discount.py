@@ -1,14 +1,17 @@
 """已探查的店铺智能优惠字段；自动放弃，活动协议由使用者本人选择。"""
+import re
+
 from toolbox.engine.driver import DriverError
 
 FIELD = '#sell-field-storeCoupons'
 LABELS = {'decline': '放弃机会', 'enable': '抢占流量且同意以上活动协议'}
+CHOICE_BY_LABEL = {**{label: choice for choice, label in LABELS.items()}, '抢占流量': 'enable'}
 READ = r'''() => { // toolbox-smart-discount-read
  const fields=[...document.querySelectorAll('#sell-field-storeCoupons')].filter(e=>e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden');
  return fields.map(e=>({title:e.querySelector('.sell-component-info-wrapper-label')?.textContent.trim(),
  options:[...e.querySelectorAll('.radio-item')].map(r=>({
  label:r.querySelector('.item-label')?.textContent.trim(),
- inputs:[...r.querySelectorAll('input[type="radio"]')].map(i=>({checked:i.checked,disabled:i.disabled}))
+ inputs:[...r.querySelectorAll('input[type="radio"]')].map(i=>({checked:i.checked,disabled:i.matches(':disabled')}))
  }))})); }'''
 OUTSIDE = r'''() => [...document.querySelectorAll('input,textarea,select')]
  .filter(e=>!e.closest('#sell-field-storeCoupons')&&!e.closest('.next-select-search')&&e.type!=='hidden'&&e.type!=='file')
@@ -30,7 +33,7 @@ class SmartDiscount:
         field = fields[0]
         options = field.get('options', [])
         if (field.get('title') != '店铺智能优惠' or len(options) != 2
-                or {r.get('label') for r in options} != set(LABELS.values())
+                or {CHOICE_BY_LABEL.get(r.get('label')) for r in options} != set(LABELS)
                 or any(len(r.get('inputs', [])) != 1 for r in options)):
             raise DriverError('mandatory_fields', '店铺智能优惠选项结构已变化，请人工核对')
         selected = [r['label'] for r in options if r['inputs'][0]['checked']]
@@ -38,7 +41,7 @@ class SmartDiscount:
             raise DriverError('mandatory_fields', '店铺智能优惠选中状态冲突')
         return {'selected': selected[0] if selected else '', 'options': options}
 
-    async def _validate_target(self, choice):
+    async def _change_required(self, choice):
         if choice not in LABELS:
             raise DriverError('invalid_material', '店铺智能优惠方案值不合法')
         state = await self.read()
@@ -46,41 +49,39 @@ class SmartDiscount:
             if choice == 'enable':
                 raise DriverError('mandatory_fields', '本商品未找到店铺智能优惠，无法核验开启')
             return None, None
-        target = LABELS[choice]
-        if choice == 'enable' and state['selected'] != target:
+        if CHOICE_BY_LABEL.get(state['selected']) == choice:
+            return state, None
+        if choice == 'enable':
             raise DriverError('mandatory_fields', '开启店铺智能优惠需本人在千牛查看并同意活动协议；软件不会代为同意，请完成后重新预检')
-        if state['selected'] != target:
-            option = next(r for r in state['options'] if r['label'] == target)
-            if option['inputs'][0]['disabled']:
-                raise DriverError('mandatory_fields', '店铺智能优惠的放弃机会选项不可用')
-        return state, target
+        option = next(r for r in state['options'] if r['label'] == LABELS['decline'])
+        if option['inputs'][0]['disabled']:
+            raise DriverError('mandatory_fields', '店铺智能优惠的放弃机会选项不可用')
+        field = self.page.locator(FIELD + ':visible')
+        exact_label = re.compile(r'^\s*' + re.escape(LABELS['decline']) + r'\s*$')
+        label = self.page.locator('.item-label', has_text=exact_label)
+        radio = field.locator('.radio-item').filter(has=label).locator('input[type="radio"]')
+        if await radio.count() != 1:
+            raise DriverError('mandatory_fields', '店铺智能优惠的放弃机会入口不唯一')
+        return state, radio
 
     async def check(self, choice):
-        state, target = await self._validate_target(choice)
+        state, _ = await self._change_required(choice)
         if state is None:
             return '本商品没有店铺智能优惠字段'
-        if state['selected'] != target:
-            label = self.page.locator(FIELD + ':visible').get_by_text(target, exact=True)
-            if await label.count() != 1:
-                raise DriverError('mandatory_fields', '店铺智能优惠的放弃机会入口不唯一')
-        return '店铺智能优惠预检通过：' + target
+        return '店铺智能优惠预检通过：' + LABELS[choice]
 
     async def apply(self, choice):
-        state, target = await self._validate_target(choice)
+        state, radio = await self._change_required(choice)
         if state is None:
             self.expected = {'present': False, 'choice': choice}
             return '本商品没有店铺智能优惠字段'
-        if state['selected'] != target:
-            field = self.page.locator(FIELD + ':visible')
-            label = field.get_by_text(target, exact=True)
-            if await label.count() != 1:
-                raise DriverError('mandatory_fields', '店铺智能优惠的放弃机会入口不唯一')
+        if radio is not None:
             outside = await self.page.evaluate(OUTSIDE)
             await self.guard()
-            await label.click()
+            await radio.click()
             for _ in range(25):
                 state = await self.read()
-                if state and state['selected'] == target:
+                if state and CHOICE_BY_LABEL.get(state['selected']) == choice:
                     break
                 await self.page.wait_for_timeout(200)
             else:
@@ -88,14 +89,14 @@ class SmartDiscount:
             if await self.page.evaluate(OUTSIDE) != outside:
                 raise DriverError('mismatch', '选择店铺智能优惠时其他表单字段发生变化，停止提交')
         self.expected = {'present': True, 'choice': choice}
-        return '店铺智能优惠：' + target
+        return '店铺智能优惠：' + LABELS[choice]
 
     async def verify(self):
         if self.expected is None:
             return
         state = await self.read()
         if self.expected['present']:
-            valid = state is not None and state['selected'] == LABELS[self.expected['choice']]
+            valid = state is not None and CHOICE_BY_LABEL.get(state['selected']) == self.expected['choice']
         else:
             valid = state is None
         if not valid:

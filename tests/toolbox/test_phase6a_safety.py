@@ -111,15 +111,15 @@ def build_engine(tmp_path, store, *, status=None, event_callback=None):
 
 
 @pytest.mark.asyncio
-async def test_selfcheck_initial_gap_happens_once_before_first_preparation(tmp_path):
+async def test_selfcheck_startup_buffer_happens_once_before_first_preparation(tmp_path):
     with StateStore(tmp_path / "state.sqlite3") as store:
         engine, driver, clock = build_engine(tmp_path, store)
         result = await engine.run_batch([Task("123456789", tmp_path)], dry_plan(),
                                         initial_gap=True, shop_name="已确认店铺")
-        assert sum(clock.waits) == 90
-        assert driver.steps[0] == ("prepare", "123456789", datetime(2026, 11, 12, 9, 1, 30))
+        assert sum(clock.waits) == 3
+        assert driver.steps[0] == ("prepare", "123456789", datetime(2026, 11, 12, 9, 0, 3))
         waits = [event for event in store.list_events(result["run_id"]) if event["type"] == "wait_start"]
-        assert [(event["action"], event["total_seconds"]) for event in waits] == [("item_gap", 90)]
+        assert [(event["action"], event["total_seconds"]) for event in waits] == [("startup_buffer", 3)]
         assert store.daily_count(clock.now().date()) == 1
         run = store.get_run(result["run_id"])
         assert run["driver"] == result["driver"] == "real"
@@ -138,7 +138,7 @@ async def test_selfcheck_initial_gap_happens_once_before_first_preparation(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_initial_gap_skips_invalid_tasks_and_keeps_original_batch_boundaries(tmp_path):
+async def test_startup_buffer_skips_invalid_tasks_and_keeps_original_batch_boundaries(tmp_path):
     ids = ["123456789", "123456790", "123456791", "123456792"]
     plan = dry_plan()
     plan["pacing"]["items_per_batch"] = 2
@@ -147,13 +147,13 @@ async def test_initial_gap_skips_invalid_tasks_and_keeps_original_batch_boundari
         result = await engine.run_batch([Task(item, tmp_path) for item in ids], plan, initial_gap=True)
         waits = [event for event in store.list_events(result["run_id"]) if event["type"] == "wait_start"]
         assert [(e["action"], e["total_seconds"]) for e in waits] == [
-            ("item_gap", 90), ("item_gap", 90), ("batch_gap", 120)]
+            ("startup_buffer", 3), ("item_gap", 90), ("batch_gap", 120)]
         assert driver.steps[0][1] == ids[1]
         assert store.daily_count(clock.now().date()) == 3
 
 
 @pytest.mark.asyncio
-async def test_initial_gap_can_stop_before_any_platform_call(tmp_path):
+async def test_startup_buffer_can_stop_before_any_platform_call(tmp_path):
     engine = None
     def callback(event):
         if event["type"] == "wait_start":
@@ -164,6 +164,24 @@ async def test_initial_gap_can_stop_before_any_platform_call(tmp_path):
         assert result["status"] == "stopped"
         assert not driver.steps
         assert not clock.waits
+        assert store.daily_count(clock.now().date()) == 0
+
+
+@pytest.mark.asyncio
+async def test_startup_buffer_rechecks_materials_before_opening(tmp_path):
+    item_id = "123456789"
+    material_status = {item_id: "ready"}
+
+    def callback(event):
+        if event["type"] == "wait_start" and event["action"] == "startup_buffer":
+            material_status[item_id] = "invalid"
+
+    with StateStore(tmp_path / "state.sqlite3") as store:
+        engine, driver, clock = build_engine(tmp_path, store, status=material_status, event_callback=callback)
+        result = await engine.run_batch([Task(item_id, tmp_path)], dry_plan(), initial_gap=True)
+        assert result["status"] == "failed"
+        assert result["items"][0]["error_type"] == "material_changed"
+        assert not driver.steps
         assert store.daily_count(clock.now().date()) == 0
 
 

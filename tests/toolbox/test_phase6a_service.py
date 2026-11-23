@@ -174,7 +174,7 @@ def test_modes_isolate_tasks_status_runs_reports_and_restart(service_factory, tm
         assert store.get_module(ITEM, "images_11")["status"] == "done"
 
 
-def test_readonly_selfcheck_requires_confirmation_and_initial_gap(service_factory, tmp_path):
+def test_readonly_selfcheck_requires_confirmation_and_three_second_buffer(service_factory, tmp_path):
     service = service_factory()
     real(service)
     add(service, tmp_path)
@@ -189,11 +189,12 @@ def test_readonly_selfcheck_requires_confirmation_and_initial_gap(service_factor
     assert found["evidence"]["total"] == 1
     assert "secret-cell" not in str(found)
     assert service._session.settings.expected_shop_name is None
+    assert not service.waits
     with pytest.raises(RuntimeError, match="正在运行"):
         cmd(service, "mode_switch", driver="fake")
     cmd(service, "selfcheck_confirm", request_id=found["request_id"], confirmed=True)
     result = running.result(timeout=10)
-    assert sum(service.waits) >= 90
+    assert sum(service.waits) == 3
     assert result["driver"] == "real" and result["shop_name"] == "甲店"
     assert Path(result["report_path"]).parents[2] == service.db_path.parent
     assert service._session.settings.expected_shop_name == "甲店"
@@ -202,6 +203,8 @@ def test_readonly_selfcheck_requires_confirmation_and_initial_gap(service_factor
     with StateStore(service.db_path, readonly=True) as store:
         run = store.list_runs()[-1]
         assert run["shop_name"] == "甲店" and run["driver"] == "real"
+        waits = [e for e in store.list_events(result["run_id"]) if e["type"] == "wait_start"]
+        assert [(e["action"], e["total_seconds"]) for e in waits] == [("startup_buffer", 3)]
         assert "secret-cell" not in str(store.list_events())
 
 

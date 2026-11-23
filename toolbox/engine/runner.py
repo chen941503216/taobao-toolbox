@@ -280,7 +280,7 @@ class Engine:
 
         scope 为 all/selected/failed/unfinished；已完成且指纹不变的模块总跳过。
         返回 run_id/status/items/report_path/visual_report_path。每次调用重新开始一个运行记录。
-        initial_gap 供真实界面只读自检后使用，首个实际访问前执行一次链接间隔。
+        initial_gap 供真实界面只读自检确认后使用，首个实际访问前缓冲 3 秒。
         shop_name 保存本次人工确认的店铺名；它是报告快照，不替代驱动账号核对。
         """
         plan = deepcopy(default_plan() if plan is None else plan)
@@ -579,13 +579,16 @@ class Engine:
                         return self._finish_item(task, run_id, "pending", "已达到每日链接上限", attempt - 1, stop_batch=True)
                     if not self._pacing_due:
                         break
-                    # 自检后的首次等待是链接间隔，不占批次名额，也不误算成批次间隔。
-                    batch_boundary = self._opened_items > 0 and self._opened_items % pacing["items_per_batch"] == 0
-                    gap = "batch_gap" if batch_boundary else "item_gap"
-                    bounds = pacing["batch_gap_seconds"] if batch_boundary else pacing["gap_seconds"]
-                    seconds = self.random_uniform(*bounds)
+                    if self._opened_items == 0:
+                        # 仅自检确认会在尚未处理链接时启用等待。
+                        gap, seconds = "startup_buffer", 3
+                    else:
+                        batch_boundary = self._opened_items % pacing["items_per_batch"] == 0
+                        gap = "batch_gap" if batch_boundary else "item_gap"
+                        bounds = pacing["batch_gap_seconds"] if batch_boundary else pacing["gap_seconds"]
+                        seconds = self.random_uniform(*bounds)
                     await self._wait(seconds, run_id, gap)
-                    # 同一已开页链接的间隔只消费一次；本次开页失败也不重复等待。
+                    # 等待只消费一次；本次开页失败也不重复等待。
                     self._pacing_due = False
                     if seconds <= 0:
                         break

@@ -50,7 +50,8 @@ ACTION_LABELS = {
     "delete": "删除旧内容", "add": "添加新素材", "verify": "核对更换内容",
     "confirm": "逐品确认", "submit": "提交更换", "confirm_saved": "确认保存结果",
     "close": "关闭编辑页", "readback": "回读核对", "recovery": "恢复未确认的提交记录",
-    "item_gap": "链接间隔", "batch_gap": "批次间隔", "retry_backoff": "重试等待",
+    "startup_buffer": "首条链接启动缓冲", "item_gap": "链接间隔", "batch_gap": "批次间隔",
+    "retry_backoff": "重试等待",
     "paused": "暂停等待", "resolve": "登记核查结论", "reset": "重置为待办",
     "remove_task": "移出任务列表",
 }

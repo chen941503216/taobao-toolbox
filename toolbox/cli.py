@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from .compat import sanitize
-from .core.paths import data_dir, guard_fake_store_path
+from .core.paths import data_dir, guard_fake_store_path, is_real_workspace_db
 from .core.validation import DEFAULT_MIN_ITEM_ID_DIGITS, validate_min_item_id_digits
 from .engine.driver import DriverError
 from .models import MODULE_LABELS, MODULE_ORDER, STATUS_LABELS, Task
@@ -341,10 +341,16 @@ def execute(args):
         return 0 if outcome["status"] in ("done", "completed", "dry", "skipped") and not unsuccessful else 1
     with StateStore(args.db, readonly=True, min_item_id_digits=args.min_item_id_digits) as store:
         if args.command == "status":
+            from .engine.selection import fake_run_ids, project_modules_for_mode
+            ignored = fake_run_ids(store) if is_real_workspace_db(args.db) else frozenset()
             for task in store.list_tasks():
                 print(sanitize("{} {}".format(task.item_id, task.note)))
+                projected = {
+                    row["module"]: row
+                    for row in project_modules_for_mode(store.list_modules(task.item_id), ignored_run_ids=ignored)
+                }
                 for module in MODULE_ORDER:
-                    state = store.get_module(task.item_id, module)
+                    state = projected[module]
                     print("  {}：{} {}".format(MODULE_LABELS[module], STATUS_LABELS[state["status"]], sanitize(state.get("reason", ""))))
         elif args.command == "precheck":
             plan = _plan(args.plan)

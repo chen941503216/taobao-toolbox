@@ -196,7 +196,7 @@ class ToolboxApp:
     def _ready(self, result):
         self.driver_mode = result.get("driver", "fake")
         self._shops_loaded(result)
-        self.reader = GuiReader(result.get("db_path", self.service.db_path))
+        self.reader = GuiReader(result.get("db_path", self.service.db_path), require_real=self.driver_mode == "real")
         self._update_mode_view()
         self.refresh()
         self._send("capabilities", self._capabilities_loaded)
@@ -493,6 +493,7 @@ class ToolboxApp:
         self.snapshot = self.reader.snapshot()
         selected = self.selected_ids()
         self.tasks_tree.delete(*self.tasks_tree.get_children())
+        ignored_runs = frozenset(self.snapshot.get("ignored_run_ids") or ())
         tasks = filter_tasks(
             self.snapshot["tasks"],
             self.snapshot["modules"],
@@ -500,6 +501,7 @@ class ToolboxApp:
             mode=FILTERS[self.filter_var.get()],
             unresolved=self.snapshot["unresolved"],
             unknown_stage=self.snapshot.get("unknown_stage"),
+            ignored_run_ids=ignored_runs,
         )
         latest = {row["item_id"]: row for row in self.snapshot["latest"]}
         unknown_stage_opt = self.snapshot.get("unknown_stage")
@@ -510,6 +512,7 @@ class ToolboxApp:
                 self.snapshot["modules"],
                 latest.get(task.item_id),
                 stage_unknown=(task.item_id in unknown_stage) if unknown_stage_opt is not None else None,
+                ignored_run_ids=ignored_runs,
             )
             if task.item_id in self.snapshot["unresolved"] or task.item_id in unknown_stage:
                 row["tag"] = "attention"
@@ -1937,7 +1940,7 @@ class ToolboxApp:
         self.task_windows = []
         if self.reader:
             self.reader.close()
-        self.reader = GuiReader(result["db_path"])
+        self.reader = GuiReader(result["db_path"], require_real=self.driver_mode == "real")
         self.current_run = None
         self.report_path = None
         self.processed = set()

@@ -863,8 +863,10 @@ def test_case_variant_and_hardlinked_real_db_reject_fake_run_and_real_reruns_fak
         assert real_driver.count('open') == 2 and real_driver.count('submit') == 1
 
 
-def test_desktop_preflight_and_selfcheck_ignore_historical_fake_done(tmp_path):
+def test_desktop_preflight_and_selfcheck_ignore_historical_fake_done(tmp_path, capsys):
     from toolbox.engine.plan import default_plan
+    from toolbox.gui.presentation import filter_tasks, task_row
+    from toolbox.gui.reader import GuiReader
     from toolbox.gui.service import ToolboxService
     from tests.toolbox.test_phase6a_service import RealStub, Session, cmd
 
@@ -876,7 +878,7 @@ def test_desktop_preflight_and_selfcheck_ignore_historical_fake_done(tmp_path):
     Image.new('RGB', (80, 80), color=(30, 60, 90)).save(m11 / '1.jpg')
     fp = precheck_task(task)['images_11'].fingerprint
 
-    # 预置一条历史遗留假驱动 done 状态。
+    # 预置一条历史遗留假驱动 done 状态，其余模块无素材。
     with StateStore(shop_db) as store:
         store.upsert_task(task)
         with store.connection:
@@ -885,8 +887,31 @@ def test_desktop_preflight_and_selfcheck_ignore_historical_fake_done(tmp_path):
                 ('run-fake-old', '2026-11-23T00:00:00+08:00', '2026-11-23T00:01:00+08:00',
                  'completed', '{}', '{"driver":"fake"}'),
             )
-        store.set_module(ITEM, 'images_11', 'done', run_id='run-fake-old',
-                         fingerprint=fp, source_run_id='run-fake-old', action='readback')
+        for m in MODULE_ORDER:
+            if m == 'images_11':
+                store.set_module(ITEM, m, 'done', run_id='run-fake-old',
+                                 fingerprint=fp, source_run_id='run-fake-old', action='readback')
+            else:
+                store.set_module(ITEM, m, 'no_material')
+
+    reader = GuiReader(shop_db)
+    try:
+        snap = reader.snapshot()
+        assert filter_tasks(
+            snap['tasks'], snap['modules'], snap['latest'],
+            mode='unfinished', unresolved=snap['unresolved'],
+            unknown_stage=snap['unknown_stage'],
+            ignored_run_ids=snap['ignored_run_ids'],
+        ) == [task]
+        row = task_row(task, snap['modules'], ignored_run_ids=snap['ignored_run_ids'])
+        assert row['statuses']['images_11'] == 'pending' and row['tag'] == 'pending'
+        detail = reader.detail(ITEM)
+        assert next(m for m in detail['modules'] if m['module'] == 'images_11')['status'] == 'pending'
+    finally:
+        reader.close()
+
+    assert cli.main(['--db', str(shop_db), 'status']) == 0
+    assert '1:1 主图：待办' in capsys.readouterr().out
 
     plan = default_plan()
     plan['run_mode'] = 'dry'
@@ -910,6 +935,7 @@ def test_desktop_preflight_and_selfcheck_ignore_historical_fake_done(tmp_path):
         pre_all = cmd(service, 'precheck', plan=plan, scope='all')
         assert pre_unfin['items'] == [{'item_id': ITEM, 'status': 'runnable', 'reason': '可以运行'}]
         assert pre_all['items'] == [{'item_id': ITEM, 'status': 'runnable', 'reason': '可以运行'}]
+        assert next(m for m in pre_all['modules'] if m['item_id'] == ITEM and m['module'] == 'images_11')['status'] == 'pending'
 
         fut = service.submit('start', plan=plan, scope='all', precheck_token=pre_all['token'])
         events = []

@@ -22,7 +22,7 @@ from toolbox.core.browser import BrowserSettings, BrowserSession
 from toolbox.engine import Engine, FakeDriver, Fault
 from toolbox.engine.plan import checked_plan, default_plan, load_plan, save_plan
 from toolbox.engine.tasks import register_tasks
-from toolbox.engine.selection import fake_run_ids, module_done, select_tasks
+from toolbox.engine.selection import fake_run_ids, module_done, project_modules_for_mode, select_tasks
 from toolbox.engine.driver import DriverError, ATTENTION_KINDS
 from toolbox.engine.real_gate import guard_driver_plan, verified_modules
 from toolbox.materials import import_tasks, scan_root
@@ -1012,9 +1012,11 @@ class ToolboxService:
             identities.append((task.item_id, str(task.material_dir), task.note))
             summary[status] += 1
             summary["total"] += 1
+        ignored_runs = fake_run_ids(self._store) if require_real else frozenset()
         return {"plan": plan, "scope": scope, "selected_ids": sorted(selected), "rows": rows,
                 "items": items, "checks_by_id": checks_by_id, "summary": summary,
-                "identities": identities, "modules": self._store.list_modules()}
+                "identities": identities,
+                "modules": project_modules_for_mode(self._store.list_modules(), ignored_run_ids=ignored_runs)}
 
     async def _start(self, args):
         if self._closing.is_set():

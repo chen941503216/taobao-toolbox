@@ -263,12 +263,20 @@ def _unknown_stage_attention(latest):
             and latest.get("error_type") in STAGE_UNKNOWN_KINDS)
 
 
-def task_row(task, modules, latest=None, *, stage_unknown=None):
+def _display_module_status(record, ignored_run_ids):
+    status = record.get("status", "pending")
+    if ignored_run_ids and status == "done" and record.get("source_run_id") in ignored_run_ids:
+        return "pending"
+    return status
+
+
+def task_row(task, modules, latest=None, *, stage_unknown=None, ignored_run_ids=()):
     """返回 Treeview 所需文字和行颜色标签；七个模块始终按固定顺序。"""
     item_id = _get(task, "item_id")
     index = _module_index(modules)
     latest = latest or {}
-    states = {module: index.get((item_id, module), index.get(("", module), {})).get("status", "pending")
+    ignored = frozenset(ignored_run_ids or ())
+    states = {module: _display_module_status(index.get((item_id, module), index.get(("", module), {})), ignored)
               for module in MODULE_ORDER}
     latest_unknown = _unknown_stage_attention(latest) if stage_unknown is None else bool(stage_unknown)
     if "attention" in states.values() or _pre_submit_attention(latest) or latest_unknown:
@@ -286,7 +294,7 @@ def task_row(task, modules, latest=None, *, stage_unknown=None):
             "values": (item_id, _get(task, "note", "")) + tuple(STATUS_LABELS.get(states[m], states[m]) for m in MODULE_ORDER) + (result,)}
 
 
-def filter_tasks(tasks, modules, latest_items=(), mode="all", unresolved=None, unknown_stage=None):
+def filter_tasks(tasks, modules, latest_items=(), mode="all", unresolved=None, unknown_stage=None, *, ignored_run_ids=()):
     if mode not in FILTER_LABELS:
         raise ValueError("未知筛选条件：" + str(mode))
     latest = _latest_index(latest_items)
@@ -298,7 +306,7 @@ def filter_tasks(tasks, modules, latest_items=(), mode="all", unresolved=None, u
         item_id = _get(task, "item_id")
         current_latest = latest.get(item_id, {})
         is_unknown_stage = (item_id in unknown_stage_map) if unknown_stage_explicit else _unknown_stage_attention(current_latest)
-        row = task_row(task, modules, current_latest, stage_unknown=is_unknown_stage)
+        row = task_row(task, modules, current_latest, stage_unknown=is_unknown_stage, ignored_run_ids=ignored_run_ids)
         states = row["statuses"].values()
         held = (item_id in unresolved or is_unknown_stage or "attention" in states
                 or _pre_submit_attention(current_latest))
@@ -510,10 +518,11 @@ def precheck_rows(checks_by_id, plan):
     return rows
 
 
-def precheck_summary(checks_by_id, plan, module_states=(), unresolved=None):
+def precheck_summary(checks_by_id, plan, module_states=(), unresolved=None, *, ignored_run_ids=()):
     """汇总单位为链接；不合格、待人工、已完成均不能计入可运行。"""
     states = _module_index(module_states)
     unresolved = unresolved or {}
+    ignored = frozenset(ignored_run_ids or ())
     summary = {"total": len(checks_by_id), "runnable": 0, "skipped": 0, "invalid": 0, "attention": 0, "done": 0}
     enabled = [m for m in MODULE_ORDER if plan["modules"][m]["enabled"]]
     for item_id, checks in checks_by_id.items():
@@ -525,7 +534,7 @@ def precheck_summary(checks_by_id, plan, module_states=(), unresolved=None):
             summary["invalid"] += 1
         else:
             ready = [m for m in enabled if _get(checks.get(m), "status") == "ready"]
-            remaining = [m for m in ready if current[m].get("status") != "done"
+            remaining = [m for m in ready if _display_module_status(current[m], ignored) != "done"
                          or current[m].get("fingerprint") != _get(checks[m], "fingerprint")]
             if remaining:
                 summary["runnable"] += 1

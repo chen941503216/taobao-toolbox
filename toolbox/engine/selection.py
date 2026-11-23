@@ -29,6 +29,19 @@ def module_done(state, check, *, ignored_run_ids=()):
             and state["fingerprint"] == check.fingerprint)
 
 
+def project_modules_for_mode(modules, *, ignored_run_ids=()):
+    """真实模式下将历史假驱动留下的 done 状态投影为待办 pending，不回写数据库。"""
+    if not ignored_run_ids:
+        return list(modules)
+    projected = []
+    for row in modules:
+        if row.get("status") == "done" and row.get("source_run_id") in ignored_run_ids:
+            projected.append(dict(row, status="pending", reason="历史模拟运行结果在真实模式下视为待办"))
+        else:
+            projected.append(row)
+    return projected
+
+
 @dataclass
 class Selection:
     task: object

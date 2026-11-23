@@ -1,6 +1,8 @@
-"""按预检、任务状态、槽位和保留期盘点图片。人工删除后才能追加核销。"""
+"""按预检、任务状态、线上引用、共享资源、槽位与保留期盘点图片。人工删除后才能追加核销。"""
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
+import json
+from pathlib import Path
 import re
 
 from toolbox.core.lock import SingleInstanceLock
@@ -9,9 +11,20 @@ from toolbox.core.validation import validate_min_item_id_digits
 from toolbox.materials import precheck_task
 from .canary import check_shop
 from .image_search import QueryEvidence
-from .image_adapter import IMAGE_CARDS, IMAGE_PREPARATION_MODULES, append_ledger, load_ledger, own_data_path
+from .image_adapter import (
+    IMAGE_CARDS,
+    IMAGE_PREPARATION_MODULES,
+    append_ledger,
+    image_file_key,
+    load_ledger,
+    own_data_path,
+)
 from .page_ops import FOLDER_NAME
 from .preupload_adapter import _SucaiUploader
+
+
+_HEX64_RE = re.compile(r'^[0-9a-f]{64}$', re.I)
+_FILE_KEY_TEXT_RE = re.compile(r'O1CN[A-Za-z0-9_!\-]+\.(?:jpe?g|png|webp)', re.I)
 
 
 _BATCH_MODULES = {
@@ -83,13 +96,50 @@ def _recent(stamp, cutoff):
     return uploaded >= cutoff
 
 
+def _collect_baseline_keys(value, out):
+    if isinstance(value, dict):
+        for v in value.values():
+            _collect_baseline_keys(v, out)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            _collect_baseline_keys(v, out)
+    elif isinstance(value, str):
+        key = image_file_key(value)
+        if key:
+            out.add(key)
+        for found in _FILE_KEY_TEXT_RE.findall(value):
+            k = image_file_key(found)
+            if k:
+                out.add(k)
+
+
+def _load_baseline_keys_by_module(store):
+    keys_by_module = defaultdict(set)
+    runs_dir = Path(store.path).parent / 'runs'
+    if not runs_dir.is_dir() or runs_dir.is_symlink():
+        return keys_by_module
+    for pattern in ('baselines/*/*.json', '*/baselines/*/*.json'):
+        for path in runs_dir.glob(pattern):
+            if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
+                continue
+            item_id = path.parent.name
+            module = path.stem.split('-', 1)[0]
+            try:
+                payload = json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            if isinstance(payload, dict) and 'data' in payload:
+                _collect_baseline_keys(payload['data'], keys_by_module[(item_id, module)])
+    return keys_by_module
+
+
 def plan_sucai_cleanup(store, ledger_path, *, keep_days=7, now_dt=None, min_item_id_digits=9):
     path = own_data_path(ledger_path)
     validate_min_item_id_digits(min_item_id_digits)
     if type(keep_days) is not int or keep_days < 0:
         raise ValueError('保留天数必须为非负整数')
     cutoff = (now_dt or datetime.now()).astimezone() - timedelta(days=keep_days)
-    active_modules, current_names = set(), set()
+    current_names, ready_modules = set(), {}
     protected = set(store.unresolved_submissions())
     protected.update(row['item_id'] for row in store.list_modules()
                      if row['status'] in ('pending', 'running', 'attention'))
@@ -100,7 +150,7 @@ def plan_sucai_cleanup(store, ledger_path, *, keep_days=7, now_dt=None, min_item
         for module, check in checks.items():
             if check.status != 'ready':
                 continue
-            active_modules.add((task.item_id, module))
+            ready_modules[(task.item_id, module)] = str(check.fingerprint or '').lower()
             for name in check.payload.get('names', []):
                 current_names.add(name.lower())
             if (module in IMAGE_PREPARATION_MODULES and check.files
@@ -109,8 +159,45 @@ def plan_sucai_cleanup(store, ledger_path, *, keep_days=7, now_dt=None, min_item
                 prefix6 = check.fingerprint[:6].lower()
                 for idx in range(1, min(len(check.files), 999) + 1):
                     current_names.add(f"{task.item_id}_{prefix6}_{kind}_{idx:0{3 if kind == 'detail' else 2}d}.jpg")
+
+    confirmed_replaced, live_batches, live_file8_modules, unknown_ref_modules = set(), set(), set(), set()
+    for row in store.list_modules():
+        item_id, module, status = row['item_id'], row['module'], row['status']
+        fp = str(row.get('fingerprint') or '').strip().lower()
+        local_fp = ready_modules.get((item_id, module), '')
+        if status == 'done':
+            if fp and _HEX64_RE.fullmatch(fp) and local_fp and fp == local_fp and item_id not in protected:
+                confirmed_replaced.add((item_id, module))
+            elif not fp:
+                unknown_ref_modules.add((item_id, module))
+            else:
+                if len(fp) >= 6:
+                    live_batches.add((item_id, module, fp[:6]))
+                live_file8_modules.add((item_id, module))
+    if store.connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_modules'"
+    ).fetchone():
+        for row in store.connection.execute(
+            "SELECT item_id, module, status, fingerprint FROM run_modules WHERE status IN ('done', 'unknown', 'attention')"
+        ):
+            key = (row['item_id'], row['module'])
+            if key in confirmed_replaced:
+                continue
+            fp = str(row['fingerprint'] or '').strip().lower()
+            if not fp:
+                unknown_ref_modules.add(key)
+            else:
+                if len(fp) >= 6:
+                    live_batches.add((row['item_id'], row['module'], fp[:6]))
+                live_file8_modules.add(key)
+
+    protected_file_keys, protected_file_ids = set(), set()
+    for (item_id, module), keys in _load_baseline_keys_by_module(store).items():
+        if (item_id, module) not in confirmed_replaced:
+            protected_file_keys.update(keys)
+
     records = load_ledger(path, strict=True)
-    eligible, newest_batch, newest_file8 = {}, {}, {}
+    eligible, last_slot_name = {}, {}
     summary = Counter()
     for name in records:
         parsed = _parse_toolbox_name(name)
@@ -118,33 +205,58 @@ def plan_sucai_cleanup(store, ledger_path, *, keep_days=7, now_dt=None, min_item
             summary['unknown_name'] += 1
             continue
         eligible[name] = parsed
-        if parsed['format'] == 'batch6':
-            newest_batch[(parsed['item_id'], parsed['module'])] = parsed['digest']
-        else:
-            newest_file8[(parsed['item_id'], parsed['module'], parsed['index'])] = parsed['digest']
-    stale = []
+        slot_key = (parsed['format'], parsed['item_id'], parsed['module'], int(parsed['index']))
+        last_slot_name[slot_key] = name
+
+    pending_candidates = []
     for name, parsed in eligible.items():
         item_id, module = parsed['item_id'], parsed['module']
-        in_active_module = (item_id, module) in active_modules
+        slot_key = (parsed['format'], item_id, module, int(parsed['index']))
+        is_confirmed = (item_id, module) in confirmed_replaced
         if name.lower() in current_names:
             reason = 'current'
         elif item_id in protected:
             reason = 'protected_item'
-        elif not in_active_module and (
-            (parsed['format'] == 'batch6' and parsed['digest'] == newest_batch[(item_id, module)])
-            or (parsed['format'] == 'file8' and parsed['digest'] == newest_file8[(item_id, module, parsed['index'])])
+        elif (
+            (item_id, module) in unknown_ref_modules
+            or (parsed['format'] == 'batch6' and (item_id, module, parsed['digest']) in live_batches)
+            or (parsed['format'] == 'file8' and (item_id, module) in live_file8_modules)
         ):
+            reason = 'live_reference'
+        elif not is_confirmed and name == last_slot_name.get(slot_key):
             reason = 'last_slot_version'
         elif keep_days and _recent(records[name].get('ts'), cutoff):
             reason = 'retention'
         else:
-            stale.append(name)
+            pending_candidates.append((name, records[name]))
             continue
         summary[reason] += 1
-    return dict(stale_candidates=stale, groups=_groups(stale), protected_summary=dict(summary))
+        rec = records[name]
+        fk = image_file_key(rec.get('url'))
+        if fk:
+            protected_file_keys.add(fk)
+        fid = rec.get('fileId')
+        if fid is not None and str(fid) != '':
+            protected_file_ids.add(str(fid))
+
+    stale = []
+    for name, rec in pending_candidates:
+        fk = image_file_key(rec.get('url'))
+        fid = rec.get('fileId')
+        if (fk and fk in protected_file_keys) or (fid is not None and str(fid) != '' and str(fid) in protected_file_ids):
+            summary['shared_asset'] += 1
+            continue
+        stale.append(name)
+    return dict(
+        stale_candidates=stale,
+        groups=_groups(stale),
+        protected_summary=dict(summary),
+        limitations=['图片空间同名可见结果与预传台账均不能单独证明线上商品已解除引用，删除前须核实商品状态与留底。'],
+    )
 
 
 async def verify_cleanup_online(session, candidates, *, expected_shop_name):
+    """只读核对图片空间内可见副本数量；不能证明线上商品已解除旧图引用。"""
     names = list(candidates)
     parsed = [_parse_toolbox_name(name) for name in names]
     if any(item is None for item in parsed):

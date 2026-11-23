@@ -63,6 +63,6 @@ python -m toolbox --db real/shops/demo/state.sqlite3 canary 1234567890123 --expe
 python -m toolbox --db real/shops/demo/state.sqlite3 cleanup-images --expected-shop-name "店铺全名"
 ```
 
-`canary` 只读检查七个模块、智能优惠及图片空间。`cleanup-images` 默认离线按搜索前缀列出已过时的 6 位预传模块指纹与 8 位文件指纹历史图。可用 `--verify-online` 核对可见副本。按清单在千牛人工删除后，用 `--mark-purged 完整文件名` 追加核销记录。六个媒体模块的真实保存和独立回读仍待授权验收。
+`canary` 只读检查七个模块、智能优惠及图片空间。`cleanup-images` 默认离线按搜索前缀列出已过时的 6 位预传模块指纹与 8 位文件指纹历史图（严格保护当前素材、线上仍在引用或引用未知的历史版本、共享文件键及每槽最后版本）；`--verify-online` 仅统计图片空间同名可见结果，不单独构成商品解除引用证明。按清单在千牛人工删除后，用 `--mark-purged 完整文件名` 追加核销记录。六个媒体模块的真实保存和独立回读仍待授权验收。
 
-原 taobao-autolist 新品跑批源码、运维脚本与说明见[归档目录](docs/archive/autolist/)。旧台账在原数据目录保留。
+原 taobao-autolist 新品跑批源码、运维脚本与说明已彻底退役归档于源码仓库 `docs/archive/autolist/`（绿色包不打包归档目录），仅作历史查阅；旧台账留在原数据目录，严禁直接运行归档脚本。

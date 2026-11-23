@@ -148,7 +148,8 @@ def test_format_guards(tmp_path):
     assert classify_page('https://login.taobao.com/') == 'login'
     assert classify_page('https://qn.taobao.com/', '安全验证') == 'risk_control'
     assert sanitize_raw('token=example') == 'token=***'
-    meta = dict(container='mp4', duration=60, width=1024, height=576)
+    meta = dict(container='mp4', duration=90, width=720, height=960)
     assert not video_problems(meta)
-    assert video_problems(dict(meta, duration=61))
-    assert video_problems(dict(meta, height=479))
+    assert video_problems(dict(meta, duration=301))
+    assert video_problems(dict(meta, width=1024, height=576))
+    assert video_problems(dict(meta, width=640, height=640))

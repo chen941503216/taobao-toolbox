@@ -221,7 +221,7 @@ def test_duplicate_sku_color_names_are_invalid(tmp_path):
     assert precheck_task(Task("123456789", tmp_path))["sku_images"].status == "invalid"
 
 
-@pytest.mark.parametrize("width,height,duration,phrase", [(720, 960, 4, "短于"), (720, 960, 301, "超过"), (479, 479, 30, "480"), (1280, 800, 30, "宽高比")])
+@pytest.mark.parametrize("width,height,duration,phrase", [(720, 960, 4, "短于"), (720, 960, 301, "超过"), (640, 640, 30, "720p"), (1280, 720, 30, "宽高比")])
 def test_video_reuses_platform_constraints(tmp_path, width, height, duration, phrase):
     video(tmp_path / "视频.mp4", width, height, duration)
     result = precheck_task(Task("123456789", tmp_path))["video"]

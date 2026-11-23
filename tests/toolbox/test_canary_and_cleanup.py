@@ -121,8 +121,10 @@ def test_cleanup_current_slot_retention_purge_and_reupload(tmp_path, monkeypatch
     with StateStore(tmp_path / 'state.db') as store:
         store.upsert_task(task)
         assert not cleanup.plan_sucai_cleanup(store, path)['stale_candidates']
+        checks = precheck_task(task)
         for m in MODULE_ORDER:
-            store.set_module(ITEM, m, 'done')
+            store.set_module(ITEM, m, 'done' if checks[m].status == 'ready' else 'skipped',
+                             fingerprint=checks[m].fingerprint or '')
         plan = cleanup.plan_sucai_cleanup(store, path, now_dt=datetime(2026, 11, 23))
         assert set(plan['stale_candidates']) == {old, superseded}
         assert plan['groups'][ITEM + '_dt_'] == [superseded]
@@ -253,15 +255,19 @@ def test_cleanup_supports_6hex_batch_shrunk_slot_detail3_and_unregistered(tmp_pa
         write_file(path, name)
     with StateStore(tmp_path / 'state.db') as store:
         store.upsert_task(task)
+        checks = precheck_task(task)
         for m in MODULE_ORDER:
-            store.set_module(ITEM, m, 'done')
+            store.set_module(ITEM, m, 'done' if checks[m].status == 'ready' else 'skipped',
+                             fingerprint=checks[m].fingerprint or '')
         plan = cleanup.plan_sucai_cleanup(store, path, keep_days=0)
-        assert set(plan['stale_candidates']) == set(old_batch + detail_old)
+        assert set(plan['stale_candidates']) == set(old_batch + [detail_old[0]])
         assert set(plan['groups'][f'{ITEM}_{fp_old}_m11_']) == set(old_batch)
-        assert set(plan['groups'][f'{other_item}_aaaaaa_detail_']) == set(detail_old)
-        assert plan['protected_summary'] == {'current': 3, 'last_slot_version': 1}
+        assert plan['groups'][f'{other_item}_aaaaaa_detail_'] == [detail_old[0]]
+        assert plan['protected_summary'] == {'current': 3, 'last_slot_version': 2}
         with pytest.raises(ValueError, match='拒绝核销'):
             cleanup.mark_candidates_purged(store, path, [old_batch[0], current_batch[0]], keep_days=0)
+        with pytest.raises(ValueError, match='拒绝核销'):
+            cleanup.mark_candidates_purged(store, path, [detail_old[1]], keep_days=0)
         with pytest.raises(ValueError, match='拒绝核销'):
             cleanup.mark_candidates_purged(store, path, [detail_latest[0]], keep_days=0)
         purged = old_batch + [detail_old[0]]
@@ -270,6 +276,109 @@ def test_cleanup_supports_6hex_batch_shrunk_slot_detail3_and_unregistered(tmp_pa
         for name in purged:
             assert name not in ledger
         assert current_batch[0] in ledger and detail_latest[0] in ledger
+
+
+def test_cleanup_protects_live_references_shared_assets_and_unconfirmed_slots(tmp_path, monkeypatch):
+    monkeypatch.setattr(cleanup, 'default_lock_path', lambda: tmp_path / 'cleanup.lock')
+    task = Task(ITEM, tmp_path / 'materials')
+    images = task.material_dir / '主图1x1'
+    images.mkdir(parents=True)
+    Image.new('RGB', (80, 80), color=(10, 20, 30)).save(images / '1.jpg')
+    fp_a = precheck_task(task)['images_11'].fingerprint
+    Image.new('RGB', (80, 80), color=(200, 100, 50)).save(images / '1.jpg')
+    fp_b = precheck_task(task)['images_11'].fingerprint
+    assert fp_a[:6] != fp_b[:6]
+
+    a_batch = f'{ITEM}_{fp_a[:6]}_m11_01.jpg'
+    a_file8 = f'{ITEM}_m11_01_11111111.jpg'
+    shared_old = f'{ITEM}_111111_detail_001.jpg'
+    shared_fid = f'{ITEM}_222222_detail_001.jpg'
+    latest_detail = f'{ITEM}_333333_detail_001.jpg'
+    b_batch = f'{ITEM}_{fp_b[:6]}_m11_01.jpg'
+    other = '9876543210987'
+    partial_old_1 = f'{other}_111111_m11_01.jpg'
+    partial_old_2 = f'{other}_111111_m11_02.jpg'
+    partial_new_1 = f'{other}_222222_m11_01.jpg'
+
+    path = tmp_path / 'ledger.jsonl'
+    shared_url = 'https://img.alicdn.com/imgextra/i1/1/O1CN01SHARED_!!1.jpg'
+    append_ledger(dict(type='file', status='ok', name=a_batch, url=shared_url, fileId=9901, ts='2020-01-01'), path)
+    append_ledger(dict(type='file', status='ok', name=a_file8, url='https://img.alicdn.com/imgextra/i1/1/O1CN01LIVE8_!!1.jpg', fileId=9902, ts='2020-01-01'), path)
+    append_ledger(dict(type='file', status='ok', name=shared_old, url=shared_url, ts='2020-01-01'), path)
+    append_ledger(dict(type='file', status='ok', name=shared_fid, fileId=9901, ts='2020-01-01'), path)
+    write_file(path, latest_detail)
+    append_ledger(dict(type='file', status='ok', name=b_batch, url='https://img.alicdn.com/imgextra/i1/1/O1CN01NEWB_!!1.jpg', fileId=9903, ts='2020-01-01'), path)
+    for name in (partial_old_1, partial_old_2, partial_new_1):
+        write_file(path, name)
+
+    with StateStore(tmp_path / 'state.db') as store:
+        store.upsert_task(task)
+        for m in MODULE_ORDER:
+            store.set_module(ITEM, m, 'done' if m == 'images_11' else 'skipped',
+                             fingerprint=fp_a if m == 'images_11' else '')
+        # 本地换成 B 图尚未提交：线上仍在用 fp_a，A 图及共享 file_key/fileId 均受保护；未登记缺槽 partial_old_2 与 latest_detail 受每槽最后版本保护。
+        plan = cleanup.plan_sucai_cleanup(store, path, keep_days=0)
+        assert set(plan['stale_candidates']) == {partial_old_1}
+        assert plan['protected_summary']['live_reference'] == 2
+        assert plan['protected_summary']['shared_asset'] == 2
+        assert plan['protected_summary']['last_slot_version'] == 3
+
+        # 一旦 B 图在状态库确认 done 且匹配本地 fp_b，旧 fp_a（未与 B 共享文件键）即可释放进候选。
+        store.set_module(ITEM, 'images_11', 'done', fingerprint=fp_b)
+        plan_after = cleanup.plan_sucai_cleanup(store, path, keep_days=0)
+        assert {a_batch, a_file8, shared_old, shared_fid, partial_old_1} == set(plan_after['stale_candidates'])
+
+        # 若模块为 done 但指纹为空（人工核销/旧库未知引用），整模块应被保护。
+        store.set_module(ITEM, 'images_11', 'done', fingerprint='')
+        plan_unknown = cleanup.plan_sucai_cleanup(store, path, keep_days=0)
+        assert a_batch not in plan_unknown['stale_candidates'] and a_file8 not in plan_unknown['stale_candidates']
+
+
+def test_cli_rejects_linked_profile_and_hardlinked_ledger(tmp_path, make_symlink):
+    import os
+    profiles = ShopProfiles(tmp_path)
+    profiles.create('测试', 'one')
+    profiles.bind('one', SHOP)
+    profiles.create('他店', 'two')
+    shop1 = profiles.directory('one')
+    shop2 = profiles.directory('two')
+    with StateStore(shop1 / 'state.sqlite3'):
+        pass
+    target_profile = shop2 / 'browser_profile'
+    target_profile.mkdir(parents=True)
+    make_symlink(shop1 / 'browser_profile', target_profile, target_is_directory=True)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(['--db', str(shop1 / 'state.sqlite3'), 'canary', ITEM, '--expected-shop-name', SHOP])
+    assert exc.value.code == 2
+
+    (shop1 / 'browser_profile').unlink()
+    other_ledger = shop2 / 'preupload_ledger.jsonl'
+    write_file(other_ledger, f'{ITEM}_m11_01_aaaaaaaa.jpg')
+    (shop1 / 'uploads').mkdir(parents=True, exist_ok=True)
+    os.link(other_ledger, shop1 / 'uploads/preupload_ledger.jsonl')
+    with pytest.raises(SystemExit) as exc2:
+        cli.main(['--db', str(shop1 / 'state.sqlite3'), 'cleanup-images', '--expected-shop-name', SHOP])
+    assert exc2.value.code == 2
+
+
+async def test_canary_rejects_missing_card_tiles_and_zero_video_slots(monkeypatch):
+    class EmptySlotsPage(Page):
+        async def evaluate(self, script, *args):
+            if 'drag-item' in script:
+                return []
+            if 'emptyVideo' in script:
+                return {'slots': 0, 'filled': 0}
+            return await super().evaluate(script, *args)
+
+    page = EmptySlotsPage()
+    session = SimpleNamespace(new_page=AsyncMock(return_value=page))
+    monkeypatch.setattr(canary.SkuImageAdapter, 'read', AsyncMock(return_value={
+        'route': 'inline', 'colors': ['白'], 'images': ['k'], 'color_prop': 'p-1627207',
+    }))
+    report = await canary.run_readonly_canary(session, ITEM, expected_shop_name=SHOP, check_sucai=False)
+    assert not report['ok']
+    assert not report['modules']['images_34']['ok'] and report['modules']['images_34']['slots'] == 0
+    assert not report['modules']['video']['ok'] and report['modules']['video']['slots'] == 0
 
 
 def test_corrupt_ledger_blocks_cleanup_and_mark(tmp_path):

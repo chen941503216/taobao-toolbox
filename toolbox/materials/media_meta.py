@@ -90,9 +90,9 @@ def disguised_image(path: Path) -> Optional[str]:
 
 VIDEO_FILE = '视频.mp4'
 MIN_SECONDS = 5.0
-MAX_SECONDS = 60.0
-MIN_SHORT_SIDE = 480
-ALLOWED_RATIOS = ((1, 1), (16, 9), (3, 4), (9, 16))
+MAX_SECONDS = 300.0
+MIN_SHORT_SIDE = 720
+ALLOWED_RATIOS = {'1:1': 1.0, '3:4': 3 / 4, '9:16': 9 / 16}
 RATIO_TOLERANCE = 0.02
 LIBRARY_TITLE_LEN = 20
 
@@ -222,15 +222,14 @@ def ratio_label(width: int, height: int) -> Optional[str]:
     if not width or not height:
         return None
     r = width / height
-    for w, h in ALLOWED_RATIOS:
-        want = w / h
+    for name, want in ALLOWED_RATIOS.items():
         if abs(r - want) / want <= RATIO_TOLERANCE:
-            return f"{w}:{h}"
+            return name
     return None
 
 
 def video_problems(meta: Dict[str, Any]) -> List[str]:
-    """按工具箱离线规格检查（parse_mp4 的结果）；返回问题列表，空 = 合规。"""
+    """按平台要求检查（parse_mp4 的结果）；返回问题列表，空 = 合规。"""
     probs: List[str] = []
     if meta.get('container') not in ('mp4', 'mov'):
         return ['不是 mp4/mov 文件（文件头不对，可能下载坏了）']
@@ -240,15 +239,15 @@ def video_problems(meta: Dict[str, Any]) -> List[str]:
     elif dur < MIN_SECONDS:
         probs.append(f'时长 {dur:.1f} 秒，短于 {MIN_SECONDS:.0f} 秒')
     elif dur > MAX_SECONDS:
-        probs.append(f'时长 {dur:.1f} 秒，超过 {MAX_SECONDS:.0f} 秒')
+        probs.append(f'时长 {dur:.1f} 秒，超过 5 分钟')
     w, h = meta.get('width'), meta.get('height')
     if not w or not h:
         probs.append('读不出画面尺寸')
     else:
         if ratio_label(w, h) is None:
-            probs.append(f'宽高比 {w}×{h} 不是 1:1 / 16:9 / 3:4 / 9:16')
+            probs.append(f'宽高比 {w}×{h} 不是 1:1 / 3:4 / 9:16')
         if min(w, h) < MIN_SHORT_SIDE:
-            probs.append(f'清晰度 {w}×{h} 短边低于 {MIN_SHORT_SIDE}')
+            probs.append(f'清晰度 {w}×{h} 低于 720p')
     return probs
 
 

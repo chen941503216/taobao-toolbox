@@ -158,16 +158,19 @@ def _maintenance(args):
         print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else format_canary_report(report))
         return 0 if report['ok'] else 1
 
+    from .gui.data_layout import checked_path
     shop_dir = args.db.parent
     roots = [shop_dir / 'uploads', shop_dir / 'runs/real']
     if args.run_dir:
-        root = own_data_path(args.run_dir)
-        if shop_dir.resolve() not in (root, *root.parents):
-            raise ValueError('清理台账须位于所选店铺空间内')
+        root = checked_path(shop_dir, args.run_dir.expanduser().absolute(), directory=True)
+        own_data_path(root)
         roots = [root, root / 'real']
-    ledgers = [own_data_path(root / 'preupload_ledger.jsonl') for root in roots]
-    if any(shop_dir.resolve() not in path.parents for path in ledgers):
-        raise ValueError('台账解析到所选店铺空间之外')
+    ledgers = []
+    for base in roots:
+        checked_path(shop_dir, base, directory=True)
+        candidate = checked_path(shop_dir, base / 'preupload_ledger.jsonl')
+        own_data_path(candidate)
+        ledgers.append(candidate)
     found = [path for path in ledgers if path.is_file()]
     if len(found) > 1:
         raise ValueError('找到多个预传台账，请用 --run-dir 指定其中一个目录')
@@ -181,10 +184,13 @@ def _maintenance(args):
             report['marked_purged'] = mark_candidates_purged(store, ledger, args.mark_purged, **options)
         if args.verify_online:
             report['online'] = asyncio.run(online(verify_cleanup_online, report['stale_candidates']))
+            report['online_note'] = '在线复核仅统计图片空间同名可见结果，不单独构成商品解除引用证明'
     report['ledger'] = str(ledger)
     output = json.dumps(report, ensure_ascii=False, indent=2)
     if args.output:
-        with own_data_path(args.output).open('x', encoding='utf-8') as stream:
+        out_abs = args.output.expanduser().absolute()
+        checked_path(out_abs.parent, out_abs)
+        with own_data_path(out_abs).open('x', encoding='utf-8') as stream:
             stream.write(output + '\n')
     if not args.json:
         print('图片空间盘点  候选 {} 张'.format(len(report['stale_candidates'])))
@@ -349,7 +355,7 @@ def _validate_database(args):
         raise ValueError("真实运行必须显式提供 --db 店铺状态库")
     if not args.expected_shop_name or not args.expected_shop_name.strip():
         raise ValueError("真实运行必须提供非空白 --expected-shop-name")
-    from .gui.data_layout import checked_path
+    from .gui.data_layout import LEGACY_DIRECTORIES, REAL_LEGACY_ASSETS, checked_path
     from .gui.shop_profiles import ShopProfiles, checked_shop_id
     path = args.db.expanduser().absolute()
     if (".." in path.parts or len(path.parts) < 5 or path.name != "state.sqlite3"
@@ -357,8 +363,13 @@ def _validate_database(args):
         raise ValueError("真实 --db 必须为 <root>/real/shops/<shop_id>/state.sqlite3")
     shop_id = checked_shop_id(path.parent.name)
     root = path.parents[3]
+    shop_dir = path.parent
     checked_path(root, root, directory=True)
+    checked_path(root, shop_dir, directory=True)
     checked_path(root, path)
+    for name in REAL_LEGACY_ASSETS:
+        is_dir = name in LEGACY_DIRECTORIES
+        checked_path(root, shop_dir / name, directory=is_dir, recursive=is_dir and name != "browser_profile")
     args.expected_shop_name = args.expected_shop_name.strip()
     profiles = ShopProfiles(root)
     checked_path(root, profiles.path)

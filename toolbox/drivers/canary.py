@@ -65,7 +65,7 @@ async def run_readonly_canary(session, item_id, *, expected_shop_name, check_suc
             "() => !!window.Json && typeof window.Json === 'object' && Object.keys(window.Json).length > 0")
         for module, (label, _) in IMAGE_CARDS.items():
             tiles = await ImagePublisherAdapter._card_tile_srcs(SimpleNamespace(page=page), label)
-            modules[module] = dict(ok=tiles is not None, filled=sum(map(bool, tiles or [])))
+            modules[module] = dict(ok=bool(tiles), slots=len(tiles or []), filled=sum(map(bool, tiles or [])))
         detail = page.locator('#sell-field-descRepublicOfSell')
         modules['detail'] = dict(ok=await detail.count() == 1, images=await detail.locator('img').count())
         try:
@@ -77,8 +77,8 @@ async def run_readonly_canary(session, item_id, *, expected_shop_name, check_suc
                 raise
             modules['sku_images'] = dict(ok=False, error=sanitize(exc))
         video = await block_state(page)
-        modules['video'] = dict(ok=video is not None, slots=(video or {}).get('slots'),
-                                filled=(video or {}).get('filled'))
+        modules['video'] = dict(ok=bool(video and (video.get('slots') or 0) > 0),
+                                slots=(video or {}).get('slots'), filled=(video or {}).get('filled'))
         entry = await page.locator('button.upload-button').count()
         form = await page.evaluate(FORM_READER)
         modules['size_chart'] = dict(ok=entry == 1 and form is not None, entries=entry,

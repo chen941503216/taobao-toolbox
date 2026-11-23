@@ -102,10 +102,20 @@ class BrowserSession:
             self._context = None
             self._login_checked = False
 
+    def _validate_state_file(self):
+        if self.state_file.is_symlink():
+            raise DriverError("browser_unavailable", "登录状态存档不能为符号链接，请先人工核查")
+        if self.state_file.exists():
+            if not self.state_file.is_file() or self.state_file.stat().st_nlink > 1:
+                raise DriverError("browser_unavailable", "登录状态存档不能为硬链接或非常规文件，请先人工核查")
+
     async def _restore_cookies(self):
         # 历史来源（H2 已退役）：sizechart-tool/uploader/browser.py::_restore_cookies；仅自己启动
         # 的独立档案恢复 Cookie，不向接入的用户浏览器注入别的档案。
-        if self._context is None or not self.state_file.exists():
+        if self._context is None:
+            return
+        self._validate_state_file()
+        if not self.state_file.exists():
             return
         try:
             data = json.loads(self.state_file.read_text(encoding="utf-8"))
@@ -120,6 +130,7 @@ class BrowserSession:
         # 已有浏览器的 Cookie 到本工具独立档案。
         if self._context is None or self.settings.connection != "launch":
             return
+        self._validate_state_file()
         try:
             await self._context.storage_state(path=str(self.state_file))
         except Exception:

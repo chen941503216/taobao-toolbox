@@ -313,6 +313,19 @@ def test_all_live_document_relative_links_exist():
             assert (path.parent / target).exists(), (relative, link)
 
 
+def test_bundled_docs_avoid_non_bundled_and_autolist_archive_links():
+    from urllib.parse import unquote
+    bundled = {p.as_posix() for p in bundle.collect_bundle_files(ROOT)}
+    for relative in ('README.md', 'docs/toolbox/使用说明.md'):
+        path = ROOT / relative
+        for link in re.findall(r'\]\(([^)]+)\)', path.read_text(encoding='utf-8')):
+            if '://' in link or link.startswith('#'):
+                continue
+            target = (path.parent / unquote(link.split('#', 1)[0])).resolve().relative_to(ROOT.resolve()).as_posix()
+            assert target in bundled, (relative, link, target)
+    assert 'docs/archive/autolist/' not in '\n'.join(re.findall(r'\]\(([^)]+)\)', (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')))
+
+
 def test_runtime_output_cannot_recursively_include_itself(source_repo, runtime):
     with pytest.raises(ValueError, match='源目录'):
         bundle.build_bundle(source_repo, runtime / 'Lib/output', runtime)

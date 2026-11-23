@@ -386,3 +386,135 @@ def test_corrupt_ledger_blocks_cleanup_and_mark(tmp_path):
     path.write_text('{"type":"file"')
     with StateStore(tmp_path / 'state.db') as store, pytest.raises(ValueError, match='损坏'):
         cleanup.plan_sucai_cleanup(store, path)
+
+
+def test_sku_partial_replace_protects_unreplaced_colors_unless_readback_proves(tmp_path, monkeypatch):
+    monkeypatch.setattr(cleanup, 'default_lock_path', lambda: tmp_path / 'cleanup.lock')
+    task = Task(ITEM, tmp_path / 'materials')
+    sku_dir = task.material_dir / 'SKU图'
+    sku_dir.mkdir(parents=True)
+    Image.new('RGB', (80, 80), color=(220, 40, 40)).save(sku_dir / '红色.jpg')
+    fp_red = precheck_task(task)['sku_images'].fingerprint
+    fp_old = '111111' if fp_red[:6] != '111111' else '222222'
+    old_black = f'{ITEM}_{fp_old}_sku_01.jpg'
+    old_red = f'{ITEM}_{fp_old}_sku_02.jpg'
+    old_search = f'{ITEM}_sku_03_abcdef12.jpg'
+    new_red = f'{ITEM}_{fp_red[:6]}_sku_01.jpg'
+
+    path = tmp_path / 'ledger.jsonl'
+    black_url = 'https://img.alicdn.com/imgextra/i1/1/O1CN01BLACK_!!1.jpg'
+    append_ledger(dict(type='file', status='ok', name=old_black, url=black_url, fileId=801, ts='2020-01-01'), path)
+    append_ledger(dict(type='file', status='ok', name=old_red, url='https://img.alicdn.com/imgextra/i1/1/O1CN01OLDRED_!!1.jpg', fileId=802, ts='2020-01-01'), path)
+    append_ledger(dict(type='file', status='ok', name=old_search, ts='2020-01-01'), path)
+    append_ledger(dict(type='file', status='ok', name=new_red, url='https://img.alicdn.com/imgextra/i1/1/O1CN01NEWRED_!!1.jpg', fileId=803, ts='2020-01-01'), path)
+
+    with StateStore(tmp_path / 'state.db') as store:
+        store.upsert_task(task)
+        for m in MODULE_ORDER:
+            store.set_module(ITEM, m, 'done' if m == 'sku_images' else 'skipped',
+                             fingerprint=fp_red if m == 'sku_images' else '',
+                             source_run_id='run-sku1' if m == 'sku_images' else '')
+        # 缺 readback after.json：整个 sku_images 模块历史图保持保护。
+        assert cleanup.plan_sucai_cleanup(store, path, keep_days=0)['stale_candidates'] == []
+
+        proof_dir = tmp_path / 'runs/run-sku1/proofs' / ITEM
+        proof_dir.mkdir(parents=True)
+        after = proof_dir / 'after.json'
+        # warnings 非空时不采用，仍保持整模块保护。
+        after.write_text(json.dumps({
+            'stage': 'readback', 'item_id': ITEM, 'warnings': ['incomplete'],
+            'modules': {'sku_images': {'images': [{'color': '红色', 'key': 'O1CN01NEWRED_!!1.jpg'}]}},
+        }), encoding='utf-8')
+        assert cleanup.plan_sucai_cleanup(store, path, keep_days=0)['stale_candidates'] == []
+
+        # 完整无告警 readback：保留仍在用的黑色旧图和无文件键副本，仅释放已被替代的旧红色图。
+        after.write_text(json.dumps({
+            'stage': 'readback', 'item_id': ITEM, 'warnings': [],
+            'modules': {'sku_images': {'images': [
+                {'color': '黑色', 'key': 'O1CN01BLACK_!!1.jpg'},
+                {'color': '红色', 'key': 'O1CN01NEWRED_!!1.jpg'},
+            ]}},
+        }), encoding='utf-8')
+        plan = cleanup.plan_sucai_cleanup(store, path, keep_days=0)
+        assert plan['stale_candidates'] == [old_red]
+        assert old_black not in plan['stale_candidates']
+        assert old_search not in plan['stale_candidates']
+
+
+def test_multicopy_name_protects_earlier_referenced_copy_from_purge(tmp_path, monkeypatch):
+    monkeypatch.setattr(cleanup, 'default_lock_path', lambda: tmp_path / 'cleanup.lock')
+    other = '9876543210987'
+    name = f'{ITEM}_m11_01_11111111.jpg'
+    latest_other = f'{ITEM}_m11_01_22222222.jpg'
+    path = tmp_path / 'ledger.jsonl'
+    used_url = 'https://img.alicdn.com/imgextra/i1/1/O1CN01SHAREDCOPY_!!1.jpg'
+    # 同名先传旧副本（被他品留底引用），后重传新副本（不同 O1CN）；按文件名核销必须拦截。
+    append_ledger(dict(type='file', status='ok', name=name, url=used_url, fileId=701, ts='2020-01-01'), path)
+    append_ledger(dict(type='file', status='ok', name=name, url='https://img.alicdn.com/imgextra/i1/1/O1CN01NEWER_!!1.jpg', fileId=702, ts='2020-01-01'), path)
+    append_ledger(dict(type='file', status='ok', name=latest_other, url='https://img.alicdn.com/imgextra/i1/1/O1CN01LATEST_!!1.jpg', fileId=703, ts='2020-01-01'), path)
+
+    base = tmp_path / f'runs/r1/baselines/{other}'
+    base.mkdir(parents=True)
+    (base / 'images_11-1.json').write_text(json.dumps({'data': {'urls': [used_url]}}), encoding='utf-8')
+
+    with StateStore(tmp_path / 'state.db') as store:
+        plan = cleanup.plan_sucai_cleanup(store, path, keep_days=0)
+        assert name not in plan['stale_candidates']
+        assert plan['protected_summary']['shared_asset'] == 1
+        with pytest.raises(ValueError, match='拒绝核销'):
+            cleanup.mark_candidates_purged(store, path, [name], keep_days=0)
+
+
+def test_state_file_link_rejected_while_chromium_lock_allowed(tmp_path, make_symlink):
+    import os
+    from toolbox.core.browser import BrowserSession, BrowserSettings
+    profiles = ShopProfiles(tmp_path)
+    profiles.create('测试', 'one')
+    profiles.bind('one', SHOP)
+    profiles.create('他店', 'two')
+    shop1 = profiles.directory('one')
+    shop2 = profiles.directory('two')
+    with StateStore(shop1 / 'state.sqlite3'):
+        pass
+    profile1 = shop1 / 'browser_profile'
+    profile1.mkdir(parents=True)
+    # Chromium 自身 SingletonLock 符号链接须照常放行。
+    make_symlink(profile1 / 'SingletonLock', tmp_path / 'lock-target')
+    foreign = shop2 / 'stolen_state.json'
+    foreign.parent.mkdir(parents=True, exist_ok=True)
+    foreign.write_text('{"cookies":[{"name":"sid"}]}', encoding='utf-8')
+    make_symlink(profile1 / 'taobao_state.json', foreign)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(['--db', str(shop1 / 'state.sqlite3'), 'canary', ITEM, '--expected-shop-name', SHOP])
+    assert exc.value.code == 2
+
+    (profile1 / 'taobao_state.json').unlink()
+    os.link(foreign, profile1 / 'taobao_state.json')
+    session = BrowserSession(BrowserSettings(), data_root=shop1)
+    with pytest.raises(DriverError, match='硬链接'):
+        session._validate_state_file()
+
+    (profile1 / 'taobao_state.json').unlink()
+    (profile1 / 'taobao_state.json').write_text('{"cookies":[]}', encoding='utf-8')
+    session._validate_state_file()
+    cli._validate_database(cli.parser().parse_args([
+        '--db', str(shop1 / 'state.sqlite3'), 'canary', ITEM, '--expected-shop-name', SHOP,
+    ]))
+
+
+def test_cleanup_existing_output_aborts_before_marking_purged(tmp_path):
+    root = tmp_path / 'real/shops/demo'
+    db = root / 'state.sqlite3'
+    with StateStore(db):
+        pass
+    ledger = root / 'uploads/preupload_ledger.jsonl'
+    first = ITEM + '_dt_01_aaaaaaaa.png'
+    write_file(ledger, first)
+    write_file(ledger, ITEM + '_dt_01_bbbbbbbb.png')
+    before = ledger.read_bytes()
+    out = tmp_path / 'existing.json'
+    out.write_text('keep', encoding='utf-8')
+    assert cli.main(['--db', str(db), 'cleanup-images', '--expected-shop-name', SHOP,
+                     '--mark-purged', first, '--output', str(out)]) == 2
+    assert ledger.read_bytes() == before
+    assert out.read_text(encoding='utf-8') == 'keep'

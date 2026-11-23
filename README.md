@@ -45,14 +45,12 @@ macOS/开发环境：
 powershell -ExecutionPolicy Bypass -File tools/build_windows_bundle.ps1 -PythonDir C:\Python311 -Version 0.7.7 -Zip
 ```
 
-默认从根 `.venv\Lib\site-packages` 取运行依赖；可指定 `-SitePackagesDir`。`-EmbedZip` 可叠加本地 3.11 x64 Embeddable ZIP，仍需完整 PythonDir 提供 Tk/标准库。没有网络下载或自动安装步骤。输出默认 `dist/taobao-toolbox-win64-v0.7.7/`，拒绝覆盖旧产物；自校验通过才交付。构建方法与边界见 [交付说明](docs/archive/toolbox/阶段7-任务包E与A-交付说明.md)。
+默认从根 `.venv\Lib\site-packages` 取运行依赖；可指定 `-SitePackagesDir`。`-EmbedZip` 可叠加本地 3.11 x64 Embeddable ZIP，仍需完整 PythonDir 提供 Tk/标准库。没有网络下载或自动安装步骤。输出默认 `dist/taobao-toolbox-win64-v0.7.7/`，拒绝覆盖旧产物；自校验通过才交付。构建与交付细节见源码仓库 `docs/archive/toolbox/阶段7-任务包E与A-交付说明.md`。
 
 ## 文档导航
 
-- [图文操作指南（全按钮图解）](docs/toolbox/图文操作指南.md)、[完整使用说明](docs/toolbox/使用说明.md)、[当前交接与待办](docs/toolbox/交接-剩余工作.md)
-- [v3 规划](docs/toolbox/规划书-v3.md)、[线上安全规则](docs/toolbox/规划书.md)
-- [演进日志与专题证据索引](CHANGELOG.md)、[真实页面探查记录](docs/toolbox/真实页面探查记录.md)
-- [Windows 历史验证](docs/archive/toolbox/Windows验证记录.md)、[阶段 7 E 与 A 交付](docs/archive/toolbox/阶段7-任务包E与A-交付说明.md)
+- 绿色包随附文档：[完整使用说明](docs/toolbox/使用说明.md)、[v3 规划](docs/toolbox/规划书-v3.md)、[演进日志](CHANGELOG.md)
+- 源码仓库补充文档：`docs/toolbox/图文操作指南.md`、`docs/toolbox/交接-剩余工作.md`、`docs/toolbox/规划书.md`、`docs/toolbox/真实页面探查记录.md`、`docs/archive/toolbox/Windows验证记录.md`（绿色包不打入这些源码/归档文档）
 
 ## 维护命令
 

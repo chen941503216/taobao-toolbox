@@ -48,12 +48,10 @@ def own_data_path(path):
     return path
 
 
-def load_ledger(path: Path, *, strict=False) -> Dict[str, Dict[str, Any]]:
-    """读取台账中每个文件名最近一条 status='ok' 的文件记录。坏行跳过。"""
-    ok: Dict[str, Dict[str, Any]] = {}
+def _iter_ledger_records(path: Path, *, strict=False):
     target = Path(path)
     if not target.is_file():
-        return ok
+        return
     for line in target.read_text(encoding='utf-8').splitlines():
         try:
             rec = json.loads(line)
@@ -65,11 +63,32 @@ def load_ledger(path: Path, *, strict=False) -> Dict[str, Dict[str, Any]]:
                        rec.get('type') == 'file' and not isinstance(rec.get('name'), str)):
             raise ValueError('预传台账记录格式不正确')
         if isinstance(rec, dict) and rec.get('type') == 'file' and rec.get('name'):
-            if rec.get('status') in ('ok', 'purged'):
-                ok.pop(rec['name'], None)
-            if rec.get('status') == 'ok':
-                ok[rec['name']] = rec
+            yield rec
+
+
+def load_ledger(path: Path, *, strict=False) -> Dict[str, Dict[str, Any]]:
+    """读取台账中每个文件名最近一条 status='ok' 的文件记录。"""
+    ok: Dict[str, Dict[str, Any]] = {}
+    for rec in _iter_ledger_records(path, strict=strict):
+        if rec.get('status') in ('ok', 'purged'):
+            ok.pop(rec['name'], None)
+        if rec.get('status') == 'ok':
+            ok[rec['name']] = rec
     return ok
+
+
+def load_ledger_history(path: Path, *, strict=False) -> Dict[str, List[Dict[str, Any]]]:
+    """读取台账中每个文件名尚未核销的全部 status='ok' 副本记录。"""
+    history: Dict[str, List[Dict[str, Any]]] = {}
+    for rec in _iter_ledger_records(path, strict=strict):
+        name = rec['name']
+        if rec.get('status') == 'purged':
+            history.pop(name, None)
+        elif rec.get('status') == 'ok':
+            copies = history.pop(name, [])
+            copies.append(rec)
+            history[name] = copies
+    return history
 
 
 def append_ledger(rec: Dict[str, Any], path: Path) -> None:

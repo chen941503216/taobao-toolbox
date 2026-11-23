@@ -75,7 +75,7 @@ def mode_data_path(root, driver):
 
 
 def _check_asset(path, directory, recursive=True):
-    # Chromium 自己管理内部锁链接和缓存；只检查档案目录与祖先边界。
+    # Chromium 自己管理内部锁链接和缓存；只检查档案目录、祖先边界与工具自管存档。
     if directory and path.name == "browser_profile":
         recursive = False
     if path.is_symlink():
@@ -86,6 +86,8 @@ def _check_asset(path, directory, recursive=True):
         raise ValueError("数据资产类型不符合预期，请先人工核查：{}".format(path))
     if not directory and path.stat().st_nlink > 1:
         raise ValueError("数据资产与其他路径引用同一文件（硬链接），请先人工核查")
+    if directory and path.name == "browser_profile":
+        _check_asset(path / "taobao_state.json", directory=False, recursive=False)
     if directory and recursive:
         for entry in path.rglob("*"):
             if entry.is_symlink():

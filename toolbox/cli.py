@@ -178,20 +178,43 @@ def _maintenance(args):
         raise ValueError('所选目录未找到预传台账 preupload_ledger.jsonl')
     ledger = found[0]
     options = dict(keep_days=args.keep_days, min_item_id_digits=args.min_item_id_digits)
-    with StateStore(args.db, readonly=True, min_item_id_digits=args.min_item_id_digits) as store:
-        report = plan_sucai_cleanup(store, ledger, **options)
-        if args.mark_purged:
-            report['marked_purged'] = mark_candidates_purged(store, ledger, args.mark_purged, **options)
-        if args.verify_online:
-            report['online'] = asyncio.run(online(verify_cleanup_online, report['stale_candidates']))
-            report['online_note'] = '在线复核仅统计图片空间同名可见结果，不单独构成商品解除引用证明'
-    report['ledger'] = str(ledger)
-    output = json.dumps(report, ensure_ascii=False, indent=2)
+    out_stream = None
+    out_abs = None
+    purged_done = False
     if args.output:
         out_abs = args.output.expanduser().absolute()
         checked_path(out_abs.parent, out_abs)
-        with own_data_path(out_abs).open('x', encoding='utf-8') as stream:
-            stream.write(output + '\n')
+        own_data_path(out_abs)
+        out_abs.parent.mkdir(parents=True, exist_ok=True)
+        out_stream = out_abs.open('x', encoding='utf-8')
+    try:
+        with StateStore(args.db, readonly=True, min_item_id_digits=args.min_item_id_digits) as store:
+            report = plan_sucai_cleanup(store, ledger, **options)
+            if args.mark_purged:
+                report['marked_purged'] = mark_candidates_purged(store, ledger, args.mark_purged, **options)
+                purged_done = True
+            if args.verify_online:
+                report['online'] = asyncio.run(online(verify_cleanup_online, report['stale_candidates']))
+                report['online_note'] = '在线复核仅统计图片空间同名可见结果，不单独构成商品解除引用证明'
+        report['ledger'] = str(ledger)
+        output = json.dumps(report, ensure_ascii=False, indent=2)
+        if out_stream is not None:
+            try:
+                out_stream.write(output + '\n')
+                out_stream.close()
+                out_stream = None
+            except OSError as exc:
+                if purged_done:
+                    raise OSError('台账核销已完成，但写入报告文件失败：' + str(exc)) from exc
+                raise
+    except BaseException:
+        if out_stream is not None:
+            try:
+                out_stream.close()
+            finally:
+                if not purged_done and out_abs is not None:
+                    out_abs.unlink(missing_ok=True)
+        raise
     if not args.json:
         print('图片空间盘点  候选 {} 张'.format(len(report['stale_candidates'])))
     print(output)

@@ -16,7 +16,7 @@ from .image_adapter import (
     IMAGE_PREPARATION_MODULES,
     append_ledger,
     image_file_key,
-    load_ledger,
+    load_ledger_history,
     own_data_path,
 )
 from .page_ops import FOLDER_NAME
@@ -24,7 +24,9 @@ from .preupload_adapter import _SucaiUploader
 
 
 _HEX64_RE = re.compile(r'^[0-9a-f]{64}$', re.I)
+_RUN_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,100}$')
 _FILE_KEY_TEXT_RE = re.compile(r'O1CN[A-Za-z0-9_!\-]+\.(?:jpe?g|png|webp)', re.I)
+_FULL_REPLACE_MODULES = frozenset(('images_34', 'images_11', 'long_image', 'detail'))
 
 
 _BATCH_MODULES = {
@@ -113,24 +115,68 @@ def _collect_baseline_keys(value, out):
                 out.add(k)
 
 
+def _safe_regular_json(path):
+    if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
+        return None
+    if not path.is_file() or path.stat().st_nlink > 1:
+        return None
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+
+
+def _load_sku_readback_keys(store, item_id, source_run_id):
+    if not isinstance(source_run_id, str) or not _RUN_ID_RE.fullmatch(source_run_id):
+        return None
+    runs_dir = Path(store.path).parent / 'runs'
+    if not runs_dir.is_dir() or runs_dir.is_symlink():
+        return None
+    for base in (runs_dir / source_run_id, runs_dir / 'real' / source_run_id):
+        if base.is_symlink():
+            continue
+        after_path = base / 'proofs' / item_id / 'after.json'
+        payload = _safe_regular_json(after_path)
+        if not isinstance(payload, dict):
+            continue
+        if payload.get('stage') != 'readback' or payload.get('item_id') != item_id or payload.get('warnings'):
+            continue
+        modules = payload.get('modules')
+        sku = modules.get('sku_images') if isinstance(modules, dict) else None
+        images = sku.get('images') if isinstance(sku, dict) else None
+        if not isinstance(images, (list, dict)) or not images:
+            return None
+        keys = set()
+        _collect_baseline_keys(images, keys)
+        return keys
+    return None
+
+
 def _load_baseline_keys_by_module(store):
     keys_by_module = defaultdict(set)
     runs_dir = Path(store.path).parent / 'runs'
     if not runs_dir.is_dir() or runs_dir.is_symlink():
         return keys_by_module
-    for pattern in ('baselines/*/*.json', '*/baselines/*/*.json'):
+    for pattern in ('baselines/*/*.json', '*/baselines/*/*.json', '*/*/baselines/*/*.json'):
         for path in runs_dir.glob(pattern):
-            if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
-                continue
+            payload = _safe_regular_json(path)
             item_id = path.parent.name
             module = path.stem.split('-', 1)[0]
-            try:
-                payload = json.loads(path.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                continue
             if isinstance(payload, dict) and 'data' in payload:
                 _collect_baseline_keys(payload['data'], keys_by_module[(item_id, module)])
     return keys_by_module
+
+
+def _record_assets(copies):
+    keys, fids = set(), set()
+    for rec in copies:
+        fk = image_file_key(rec.get('url'))
+        if fk:
+            keys.add(fk)
+        fid = rec.get('fileId')
+        if fid is not None and str(fid) != '':
+            fids.add(str(fid))
+    return keys, fids
 
 
 def plan_sucai_cleanup(store, ledger_path, *, keep_days=7, now_dt=None, min_item_id_digits=9):
@@ -160,20 +206,45 @@ def plan_sucai_cleanup(store, ledger_path, *, keep_days=7, now_dt=None, min_item
                 for idx in range(1, min(len(check.files), 999) + 1):
                     current_names.add(f"{task.item_id}_{prefix6}_{kind}_{idx:0{3 if kind == 'detail' else 2}d}.jpg")
 
-    confirmed_replaced, live_batches, live_file8_modules, unknown_ref_modules = set(), set(), set(), set()
+    confirmed_replaced, sku_readback_verified, live_batches, live_file8_modules, unknown_ref_modules = (
+        set(), set(), set(), set(), set()
+    )
+    protected_file_keys, protected_file_ids = set(), set()
     for row in store.list_modules():
         item_id, module, status = row['item_id'], row['module'], row['status']
         fp = str(row.get('fingerprint') or '').strip().lower()
         local_fp = ready_modules.get((item_id, module), '')
         if status == 'done':
-            if fp and _HEX64_RE.fullmatch(fp) and local_fp and fp == local_fp and item_id not in protected:
-                confirmed_replaced.add((item_id, module))
-            elif not fp:
-                unknown_ref_modules.add((item_id, module))
-            else:
-                if len(fp) >= 6:
-                    live_batches.add((item_id, module, fp[:6]))
-                live_file8_modules.add((item_id, module))
+            if module in _FULL_REPLACE_MODULES:
+                if fp and _HEX64_RE.fullmatch(fp) and local_fp and fp == local_fp and item_id not in protected:
+                    confirmed_replaced.add((item_id, module))
+                elif not fp:
+                    unknown_ref_modules.add((item_id, module))
+                else:
+                    if len(fp) >= 6:
+                        live_batches.add((item_id, module, fp[:6]))
+                    live_file8_modules.add((item_id, module))
+            elif module == 'sku_images':
+                readback_keys = None
+                if fp and _HEX64_RE.fullmatch(fp) and local_fp and fp == local_fp and item_id not in protected:
+                    run_id = row.get('source_run_id')
+                    if not run_id and store.connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_modules'"
+                    ).fetchone():
+                        hit = store.connection.execute(
+                            "SELECT run_id FROM run_modules WHERE item_id=? AND module='sku_images' AND status='done' AND fingerprint=? ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                            (item_id, row['fingerprint']),
+                        ).fetchone()
+                        run_id = hit['run_id'] if hit else None
+                    readback_keys = _load_sku_readback_keys(store, item_id, run_id)
+                if readback_keys is not None:
+                    sku_readback_verified.add(item_id)
+                    protected_file_keys.update(readback_keys)
+                else:
+                    unknown_ref_modules.add((item_id, module))
+                    if len(fp) >= 6:
+                        live_batches.add((item_id, module, fp[:6]))
+                    live_file8_modules.add((item_id, module))
     if store.connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_modules'"
     ).fetchone():
@@ -181,7 +252,7 @@ def plan_sucai_cleanup(store, ledger_path, *, keep_days=7, now_dt=None, min_item
             "SELECT item_id, module, status, fingerprint FROM run_modules WHERE status IN ('done', 'unknown', 'attention')"
         ):
             key = (row['item_id'], row['module'])
-            if key in confirmed_replaced:
+            if key in confirmed_replaced or (key[1] == 'sku_images' and key[0] in sku_readback_verified):
                 continue
             fp = str(row['fingerprint'] or '').strip().lower()
             if not fp:
@@ -191,15 +262,14 @@ def plan_sucai_cleanup(store, ledger_path, *, keep_days=7, now_dt=None, min_item
                     live_batches.add((row['item_id'], row['module'], fp[:6]))
                 live_file8_modules.add(key)
 
-    protected_file_keys, protected_file_ids = set(), set()
     for (item_id, module), keys in _load_baseline_keys_by_module(store).items():
-        if (item_id, module) not in confirmed_replaced:
+        if (item_id, module) not in confirmed_replaced and not (module == 'sku_images' and item_id in sku_readback_verified):
             protected_file_keys.update(keys)
 
-    records = load_ledger(path, strict=True)
+    copies_by_name = load_ledger_history(path, strict=True)
     eligible, last_slot_name = {}, {}
     summary = Counter()
-    for name in records:
+    for name in copies_by_name:
         parsed = _parse_toolbox_name(name)
         if parsed is None or len(parsed['item_id']) < min_item_id_digits:
             summary['unknown_name'] += 1
@@ -212,7 +282,9 @@ def plan_sucai_cleanup(store, ledger_path, *, keep_days=7, now_dt=None, min_item
     for name, parsed in eligible.items():
         item_id, module = parsed['item_id'], parsed['module']
         slot_key = (parsed['format'], item_id, module, int(parsed['index']))
-        is_confirmed = (item_id, module) in confirmed_replaced
+        is_confirmed = ((item_id, module) in confirmed_replaced
+                        or (module == 'sku_images' and item_id in sku_readback_verified))
+        copies = copies_by_name[name]
         if name.lower() in current_names:
             reason = 'current'
         elif item_id in protected:
@@ -221,29 +293,26 @@ def plan_sucai_cleanup(store, ledger_path, *, keep_days=7, now_dt=None, min_item
             (item_id, module) in unknown_ref_modules
             or (parsed['format'] == 'batch6' and (item_id, module, parsed['digest']) in live_batches)
             or (parsed['format'] == 'file8' and (item_id, module) in live_file8_modules)
+            or (module == 'sku_images' and item_id in sku_readback_verified
+                and any(image_file_key(rec.get('url')) is None for rec in copies))
         ):
             reason = 'live_reference'
         elif not is_confirmed and name == last_slot_name.get(slot_key):
             reason = 'last_slot_version'
-        elif keep_days and _recent(records[name].get('ts'), cutoff):
+        elif keep_days and any(_recent(rec.get('ts'), cutoff) for rec in copies):
             reason = 'retention'
         else:
-            pending_candidates.append((name, records[name]))
+            pending_candidates.append((name, copies))
             continue
         summary[reason] += 1
-        rec = records[name]
-        fk = image_file_key(rec.get('url'))
-        if fk:
-            protected_file_keys.add(fk)
-        fid = rec.get('fileId')
-        if fid is not None and str(fid) != '':
-            protected_file_ids.add(str(fid))
+        keys, fids = _record_assets(copies)
+        protected_file_keys.update(keys)
+        protected_file_ids.update(fids)
 
     stale = []
-    for name, rec in pending_candidates:
-        fk = image_file_key(rec.get('url'))
-        fid = rec.get('fileId')
-        if (fk and fk in protected_file_keys) or (fid is not None and str(fid) != '' and str(fid) in protected_file_ids):
+    for name, copies in pending_candidates:
+        keys, fids = _record_assets(copies)
+        if (keys & protected_file_keys) or (fids & protected_file_ids):
             summary['shared_asset'] += 1
             continue
         stale.append(name)

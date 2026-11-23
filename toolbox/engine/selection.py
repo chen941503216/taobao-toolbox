@@ -8,8 +8,23 @@ SCOPES = ("all", "selected", "failed", "unfinished")
 FAILED_STATUSES = frozenset(("failed", "invalid", "attention"))
 
 
-def module_done(state, check):
-    """素材须仍合格且指纹一致，旧 done 不能掩盖策略变化后的不合格。"""
+def fake_run_ids(store):
+    conn = getattr(store, "connection", None) if store is not None else None
+    if conn is None:
+        return frozenset()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone() is None:
+        return frozenset()
+    return frozenset(
+        row[0] for row in conn.execute(
+            "SELECT run_id FROM runs WHERE json_extract(fields, '$.driver') = 'fake'"
+        )
+    )
+
+
+def module_done(state, check, *, ignored_run_ids=()):
+    """素材须仍合格且指纹一致，旧 done 不能掩盖策略变化后的不合格；真实驱动不继承假驱动 done。"""
+    if ignored_run_ids and state.get("source_run_id") in ignored_run_ids:
+        return False
     return (state["status"] == "done" and check.status == "ready"
             and state["fingerprint"] == check.fingerprint)
 
@@ -23,7 +38,7 @@ class Selection:
     reason: str
 
 
-def select_tasks(store, tasks, plan, prechecker, scope="all", selected_ids=None):
+def select_tasks(store, tasks, plan, prechecker, scope="all", selected_ids=None, *, require_real=False):
     """返回本次报告/执行目标，包括待人工与无素材的跳过项。
 
     failed 使用同步指纹前的模块状态及最近运行项；attention 和未解决提交
@@ -41,6 +56,7 @@ def select_tasks(store, tasks, plan, prechecker, scope="all", selected_ids=None)
     latest = store.latest_run_items()
     unresolved = store.unresolved_submissions()
     unknown_stage = store.unknown_stage_attentions()
+    ignored_runs = fake_run_ids(store) if require_real else frozenset()
     active = [m for m in MODULE_ORDER if plan["modules"][m]["enabled"]]
     result = []
     for task in tasks:
@@ -54,7 +70,7 @@ def select_tasks(store, tasks, plan, prechecker, scope="all", selected_ids=None)
         if scope == "failed" and task.item_id not in unresolved and task.item_id not in unknown_stage and not failed:
             continue
         checks = prechecker(task)
-        done = {m for m in active if module_done(states[m], checks[m])}
+        done = {m for m in active if module_done(states[m], checks[m], ignored_run_ids=ignored_runs)}
         complete = bool(active) and all(m in done or checks[m].status == "no_material" for m in active)
         if scope == "unfinished" and not held and complete:
             continue

@@ -779,3 +779,144 @@ def test_custom_run_dir_reads_sku_proofs_and_reconciles_mark_purged(tmp_path, mo
                      '--run-dir', str(custom_runs), '--keep-days', '0', '--mark-purged', old_red, '--json']) == 0
     remaining = load_ledger(ledger)
     assert old_red not in remaining and old_black in remaining and new_red in remaining
+
+
+def test_case_variant_and_hardlinked_real_db_reject_fake_run_and_real_reruns_fake_done(tmp_path, monkeypatch):
+    import asyncio
+    import os
+    from toolbox.core.paths import is_real_workspace_db
+    from toolbox.engine import Engine, FakeDriver
+    from toolbox.engine.plan import default_plan
+
+    profiles = ShopProfiles(tmp_path)
+    profiles.create('测试', 'one')
+    profiles.bind('one', SHOP)
+    shop_dir = profiles.directory('one')
+    shop_db = shop_dir / 'state.sqlite3'
+
+    task = Task(ITEM, tmp_path / 'materials')
+    m11 = task.material_dir / '主图1x1'
+    m11.mkdir(parents=True)
+    Image.new('RGB', (80, 80), color=(30, 60, 90)).save(m11 / '1.jpg')
+
+    with StateStore(shop_db) as store:
+        store.upsert_task(task)
+
+    assert is_real_workspace_db(tmp_path / 'REAL/SHOPS/one/state.sqlite3')
+    assert is_real_workspace_db(tmp_path / 'Real/state.sqlite3')
+    assert not is_real_workspace_db(tmp_path / 'fake/state.sqlite3')
+
+    # macOS APFS/HFS+ 或 Windows NTFS 不区分大小写时，大写别名路径必须直接被 CLI 和引擎拦截。
+    upper_db = tmp_path / 'REAL/SHOPS/one/state.sqlite3'
+    if upper_db.exists():
+        with pytest.raises(SystemExit) as exc:
+            cli.main(['--db', str(upper_db), 'run', '--mode', 'auto', '--confirm-auto'])
+        assert exc.value.code == 2
+        with StateStore(upper_db) as store:
+            with pytest.raises(ValueError, match='真实店铺状态库'):
+                asyncio.run(Engine(FakeDriver(), store, lock_path=tmp_path / 'r.lock', run_dir=tmp_path / 'runs').run_batch())
+
+    # 硬链接伪装路径指向真实店铺库，同样在写入前拦截。
+    alias_db = tmp_path / 'fake_alias.sqlite3'
+    os.link(shop_db, alias_db)
+    with pytest.raises(SystemExit) as exc2:
+        cli.main(['--db', str(alias_db), 'run', '--mode', 'auto', '--confirm-auto'])
+    assert exc2.value.code == 2
+
+    # 即使历史非真实路径数据库存在假驱动 done 记录，真实驱动重跑也不得将假结果当作已完成跳过。
+    class StubRealDriver(FakeDriver):
+        is_fake = False
+        implemented_modules = frozenset(('images_11',))
+        shop_name = SHOP
+
+    plan = default_plan()
+    plan['run_mode'] = 'auto'
+    for m in MODULE_ORDER:
+        plan['modules'][m]['enabled'] = (m == 'images_11')
+
+    with StateStore(tmp_path / 'mixed_nonreal/state.sqlite3') as store:
+        store.upsert_task(task)
+        fake_driver = FakeDriver()
+        fake_res = asyncio.run(Engine(fake_driver, store, lock_path=tmp_path / 'f.lock',
+                                      run_dir=tmp_path / 'f_runs').run_batch(plan=plan))
+        assert fake_res['items'][0]['status'] == 'done'
+        assert store.get_module(ITEM, 'images_11')['status'] == 'done'
+
+        real_driver = StubRealDriver()
+        real_res = asyncio.run(Engine(real_driver, store, lock_path=tmp_path / 'r2.lock',
+                                      run_dir=tmp_path / 'r_runs').run_batch(plan=plan))
+        assert real_res['items'][0]['status'] == 'done'
+        assert real_driver.count('open') == 2 and real_driver.count('submit') == 1
+
+
+def test_direct_shop_real_ledger_dir_reads_parent_baselines_and_sku_proofs(tmp_path, monkeypatch):
+    monkeypatch.setattr(cleanup, 'default_lock_path', lambda: tmp_path / 'cleanup.lock')
+    profiles = ShopProfiles(tmp_path)
+    profiles.create('测试', 'one')
+    profiles.bind('one', SHOP)
+    shop_dir = profiles.directory('one')
+    db = shop_dir / 'state.sqlite3'
+
+    task = Task(ITEM, tmp_path / 'materials')
+    sku_dir = task.material_dir / 'SKU图'
+    sku_dir.mkdir(parents=True)
+    Image.new('RGB', (80, 80), color=(220, 40, 40)).save(sku_dir / '红色.jpg')
+    fp_red = precheck_task(task)['sku_images'].fingerprint
+    fp_old = '111111' if fp_red[:6] != '111111' else '222222'
+    old_black = f'{ITEM}_{fp_old}_sku_01.jpg'
+    old_red = f'{ITEM}_{fp_old}_sku_02.jpg'
+    new_red = f'{ITEM}_{fp_red[:6]}_sku_01.jpg'
+    other_item = '9876543210987'
+    live_m11 = f'{other_item}_111111_m11_01.jpg'
+    old_m11_superseded = f'{other_item}_000000_m11_01.jpg'
+
+    # 模拟 `run --driver real --run-dir <shop_dir>` 布局：台账在 <shop_dir>/real，留底与证明在 <shop_dir>/<run_id>/
+    ledger = shop_dir / 'real/preupload_ledger.jsonl'
+    append_ledger(dict(type='file', status='ok', name=old_black, url='https://img.alicdn.com/imgextra/i1/1/O1CN01BLACK_!!1.jpg', fileId=831, ts='2020-01-01'), ledger)
+    append_ledger(dict(type='file', status='ok', name=old_red, url='https://img.alicdn.com/imgextra/i1/1/O1CN01OLDRED_!!1.jpg', fileId=832, ts='2020-01-01'), ledger)
+    append_ledger(dict(type='file', status='ok', name=new_red, url='https://img.alicdn.com/imgextra/i1/1/O1CN01NEWRED_!!1.jpg', fileId=833, ts='2020-01-01'), ledger)
+    append_ledger(dict(type='file', status='ok', name=old_m11_superseded, url='https://img.alicdn.com/imgextra/i1/1/O1CN01OLDM11_!!1.jpg', fileId=834, ts='2020-01-01'), ledger)
+    append_ledger(dict(type='file', status='ok', name=live_m11, url='https://img.alicdn.com/imgextra/i1/1/O1CN01LIVEM11_!!1.jpg', fileId=835, ts='2020-01-01'), ledger)
+
+    # 预传后未提交（0 submits）的失败留底写在 <shop_dir>/run-failed-0/baselines/
+    base_dir = shop_dir / 'run-failed-0/baselines' / other_item
+    base_dir.mkdir(parents=True)
+    (base_dir / 'images_11-1.json').write_text(json.dumps({
+        'data': {'sources': ['https://img.alicdn.com/imgextra/i1/1/O1CN01OLDM11_!!1.jpg']},
+    }), encoding='utf-8')
+
+    proof_dir = shop_dir / 'run-sku1/proofs' / ITEM
+    proof_dir.mkdir(parents=True)
+    (proof_dir / 'after.json').write_text(json.dumps({
+        'stage': 'readback', 'item_id': ITEM, 'warnings': [],
+        'modules': {'sku_images': {'images': [
+            {'color': '黑色', 'key': 'O1CN01BLACK_!!1.jpg'},
+            {'color': '红色', 'key': 'O1CN01NEWRED_!!1.jpg'},
+        ]}},
+    }), encoding='utf-8')
+
+    with StateStore(db) as store:
+        store.upsert_task(task)
+        with store.connection:
+            store.connection.execute(
+                "INSERT INTO runs VALUES(?,?,?,?,?,?)",
+                ('run-sku1', '2026-11-23T00:00:00+08:00', '2026-11-23T00:01:00+08:00',
+                 'completed', '{}', '{"driver":"real"}'),
+            )
+        for m in MODULE_ORDER:
+            store.set_module(
+                ITEM, m, 'done' if m == 'sku_images' else 'skipped',
+                **({'run_id': 'run-sku1', 'fingerprint': fp_red, 'source_run_id': 'run-sku1', 'action': 'readback'}
+                   if m == 'sku_images' else {}),
+            )
+
+    # 直接指定 <shop_dir>/real 作为 --run-dir 时，仍须读到父目录 <shop_dir>/<run_id> 下的 baselines 与 proofs。
+    assert cli.main(['--db', str(db), 'cleanup-images', '--expected-shop-name', SHOP,
+                     '--run-dir', str(shop_dir / 'real'), '--keep-days', '0', '--mark-purged', old_red, '--json']) == 0
+    remaining = load_ledger(ledger)
+    assert old_red not in remaining
+    assert old_black in remaining and new_red in remaining
+    assert old_m11_superseded in remaining and live_m11 in remaining
+
+    assert cli.main(['--db', str(db), 'cleanup-images', '--expected-shop-name', SHOP,
+                     '--run-dir', str(shop_dir / 'real'), '--keep-days', '0', '--mark-purged', old_m11_superseded]) == 2

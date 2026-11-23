@@ -140,6 +140,29 @@ def _safe_regular_json(path, root=None):
         return None
 
 
+def _iter_safe_subdirs(root_dir, *, max_depth=4):
+    if max_depth <= 0 or not root_dir.is_dir() or root_dir.is_symlink():
+        return
+    skip_dirs = {'browser_profile', 'baselines', 'proofs', 'shots', 'staging'}
+    queue = [(root_dir, 0)]
+    while queue:
+        current, depth = queue.pop(0)
+        yield current
+        if depth >= max_depth:
+            continue
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            if name.startswith('.') or name.lower() in skip_dirs:
+                continue
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            queue.append((entry, depth + 1))
+
+
 def _candidate_run_dirs(store, run_dir=None):
     shop_dir = Path(store.path).expanduser().absolute().parent
     candidates = []
@@ -148,12 +171,13 @@ def _candidate_run_dirs(store, run_dir=None):
         own_data_path(rd)
         if rd.is_symlink():
             raise DriverError('unsafe_ledger_path', '运行目录不能是符号链接：' + str(rd))
-        if len(shop_dir.parts) >= 3 and shop_dir.parent.name == 'shops' and shop_dir.parent.parent.name == 'real':
+        if len(shop_dir.parts) >= 3 and shop_dir.parent.name.lower() == 'shops' and shop_dir.parent.parent.name.lower() == 'real':
             checked_path(shop_dir, rd, directory=True)
         candidates.append(rd)
-        if rd.name == 'real' and rd.parent != shop_dir:
+        if rd != shop_dir and rd.name.lower() == 'real':
             candidates.append(rd.parent)
     candidates.append(shop_dir / 'runs')
+    candidates.extend(_iter_safe_subdirs(shop_dir, max_depth=4))
     dirs = []
     seen = set()
     for base in candidates:
@@ -236,9 +260,13 @@ def _load_sku_readback_keys(store, item_id, source_run_id, *, run_dir=None):
 
 def _load_baseline_keys_by_module(store, *, run_dir=None):
     keys_by_module = defaultdict(set)
+    seen_baselines = set()
     for runs_dir in _candidate_run_dirs(store, run_dir):
-        for pattern in ('baselines/*/*.json', '*/baselines/*/*.json', '*/*/baselines/*/*.json'):
-            for path in runs_dir.glob(pattern):
+        for base_dir in (runs_dir / 'baselines', runs_dir / 'real' / 'baselines'):
+            if base_dir in seen_baselines or base_dir.is_symlink() or not base_dir.is_dir():
+                continue
+            seen_baselines.add(base_dir)
+            for path in base_dir.glob('*/*.json'):
                 payload = _safe_regular_json(path, root=runs_dir)
                 item_id = path.parent.name
                 module = path.stem.split('-', 1)[0]

@@ -40,12 +40,15 @@ MAX_IMAGE_NAME_LENGTH = 32
 
 def own_data_path(path):
     """解析符号链接后再拒绝旧脚本目录；调用前不读取任何旧台账。"""
-    path = Path(path).expanduser().resolve()
+    target = Path(path).expanduser()
     root = Path(__file__).resolve().parents[2]
-    if any(folder == path or folder in path.parents
-           for folder in (root / 'scripts', root / 'docs/archive/autolist/scripts')):
-        raise DriverError('invalid_material', '图片数据路径不能位于 scripts/，本工具不读写旧跑批台账')
-    return path
+    root_lower = Path(*(part.lower() for part in root.parts))
+    blocked = (root_lower / 'scripts', root_lower / 'docs' / 'archive' / 'autolist' / 'scripts')
+    for candidate in (target.absolute(), target.resolve(strict=False)):
+        lowered = Path(*(part.lower() for part in candidate.parts))
+        if any(folder == lowered or folder in lowered.parents for folder in blocked):
+            raise DriverError('invalid_material', '图片数据路径不能位于 scripts/，本工具不读写旧跑批台账')
+    return target.resolve()
 
 
 def _iter_ledger_records(path: Path, *, strict=False):

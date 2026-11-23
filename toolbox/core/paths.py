@@ -27,3 +27,14 @@ def default_lock_path():
     if os.name == "nt":
         return Path(os.environ.get("PUBLIC", "C:/Users/Public")) / "taobao-toolbox" / "run.lock"
     return Path("/tmp/taobao-toolbox-run.lock")
+
+
+def is_real_workspace_db(path):
+    """大小写不敏感识别 real/ 与 real/shops/ 状态库路径（防御 macOS/Windows 大小写别名）。"""
+    target = Path(path).expanduser()
+    for candidate in (target.absolute(), target.resolve(strict=False)):
+        parts = [part.lower() for part in candidate.parts]
+        for idx, part in enumerate(parts[:-1]):
+            if part == "real" and (idx == len(parts) - 2 or parts[idx + 1] == "shops"):
+                return True
+    return False

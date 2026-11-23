@@ -11,7 +11,7 @@ from pathlib import Path
 
 from toolbox.compat import sanitize
 from toolbox.core.lock import SingleInstanceLock
-from toolbox.core.paths import default_lock_path
+from toolbox.core.paths import default_lock_path, is_real_workspace_db
 from toolbox.core.sleep_guard import SleepGuard
 from toolbox.core.notifier import WebhookNotifier
 from toolbox.models import MODULE_ORDER, parse_expected_modules
@@ -23,7 +23,7 @@ from toolbox.report.visual import export_visual_report
 from .driver import ATTENTION_KINDS, DriverError, MissingPreuploadedError
 from .plan import PlanError, default_plan, validate_plan
 from .real_gate import guard_driver_plan
-from .selection import module_done, select_tasks
+from .selection import fake_run_ids, module_done, select_tasks
 
 
 class _Stopped(Exception):
@@ -290,6 +290,17 @@ class Engine:
         if scope not in ("all", "selected", "failed", "unfinished"):
             raise ValueError("范围必须是 all、selected、failed 或 unfinished")
         guard_driver_plan(self.driver, plan, registry_path=self.registry_path)
+        if getattr(self.driver, "is_fake", False) and getattr(self.store, "path", None) is not None:
+            if is_real_workspace_db(self.store.path):
+                raise ValueError("真实店铺状态库禁止使用假驱动运行")
+            has_runs = self.store.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'"
+            ).fetchone()
+            if has_runs and self.store.connection.execute(
+                "SELECT 1 FROM runs WHERE json_extract(fields, '$.driver') = 'real' LIMIT 1"
+            ).fetchone() is not None:
+                raise ValueError("该状态库包含真实店铺运行记录，禁止使用假驱动混写")
+        require_real = not self.driver.is_fake
         with self._run_guard(), self.sleep_guard_factory():
             tasks = list(self.store.list_tasks() if tasks is None else tasks)
             ids = [task.item_id for task in tasks]
@@ -299,7 +310,9 @@ class Engine:
                 self.store.upsert_task(task)
             self._unresolved_items = self.store.unresolved_submissions()
             self._unknown_stage_items = self.store.unknown_stage_attentions()
-            prepared = select_tasks(self.store, tasks, plan, self.prechecker, scope, selected_ids)
+            ignored_runs = fake_run_ids(self.store) if require_real else frozenset()
+            prepared = select_tasks(self.store, tasks, plan, self.prechecker, scope, selected_ids,
+                                    require_real=require_real)
             for selection in prepared:
                 if not selection.held:
                     for module in MODULE_ORDER:
@@ -331,7 +344,8 @@ class Engine:
                     active = [m for m in MODULE_ORDER if plan["modules"][m]["enabled"]]
                     if (task.item_id not in self._unresolved_items
                             and task.item_id not in self._unknown_stage_items
-                            and active and all(module_done(self.store.get_module(task.item_id, m), checks[m]) for m in active)):
+                            and active and all(module_done(self.store.get_module(task.item_id, m), checks[m],
+                                                           ignored_run_ids=ignored_runs) for m in active)):
                         await self._emit("item_skipped", run_id, item_id=task.item_id, result="done", message="素材未变，已完成模块不重跑")
                         self.store.record_item(run_id, task.item_id, "skipped", started_at=self.clock().isoformat(), counted=False,
                                                reason="素材未变，已完成模块不重跑", note=task.note,
@@ -490,11 +504,12 @@ class Engine:
         await self._emit("item_start", run_id, item_id=task.item_id, result="running")
         checks = checks if checks is not None else self._prepare(task, plan)
         enabled = [m for m in MODULE_ORDER if plan["modules"][m]["enabled"]]
+        ignored_runs = fake_run_ids(self.store) if not self.driver.is_fake else frozenset()
         invalid = []
         ready = []
         for module in enabled:
             check = checks[module]
-            if module_done(self.store.get_module(task.item_id, module), check):
+            if module_done(self.store.get_module(task.item_id, module), check, ignored_run_ids=ignored_runs):
                 continue
             if check.status == "invalid":
                 invalid.append(module)

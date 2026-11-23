@@ -430,6 +430,27 @@ async function refreshPending() {
   renderPending();
 }
 
+function runEtaText(runtime) {
+  if (runtime.paused) return '已暂停，继续后重新计算预计完成时间';
+  if (runtime.active_selfcheck_confirmation || runtime.active_item_confirmation) {
+    return '等待人工确认，确认后重新计算预计完成时间';
+  }
+  const {remaining_seconds: remaining, eta_range_ms: eta, overrun} = runtime.progress;
+  if (!remaining) return '预计剩余 / 预计完成时间（本机时间）将在开始后显示';
+  if (!runtime.running) return '本批已结束';
+  const now = Date.now();
+  if (overrun || (eta && eta[1] <= now)) return '当前链接处理中，用时已超过初始估算，请耐心等待';
+  let completion = '开始处理链接后显示预计完成时间（本机时间）';
+  if (remaining[1] === 0) return completion;
+  const upperOnly = remaining[0] === 0 || (eta && eta[0] <= now);
+  const durationText = upperOnly ? duration(remaining[1]) + '以内' : remaining.map(duration).join(' 至 ');
+  if (eta) {
+    const localTime = ms => new Date(ms).toLocaleTimeString();
+    completion = '预计完成时间（本机时间）' + (upperOnly ? localTime(eta[1]) + ' 前' : eta.map(localTime).join(' 至 '));
+  }
+  return (isReal() ? '' : '按真实节奏换算 · ') + '预计剩余 ' + durationText + ' · ' + completion;
+}
+
 function applyRuntime(runtime) {
   if (runtime.cursor < appliedSeq ||
       (runtime.runtime_space_key && runtime.runtime_space_key.join('|') !== state.space_key.join('|'))) return;
@@ -449,18 +470,7 @@ function applyRuntime(runtime) {
   $('run-progress').value = runtime.last_run_result && !runtime.stopped ? progress.total : progress.processed;
   put('progress-count', progress.total ? progress.processed + ' / ' + progress.total : '');
   put('progress-label', [progress.item_id, progress.module].filter(Boolean).join(' · ') || webMessage(runtime.status_text));
-  const remaining = progress.remaining_seconds;
-  if (runtime.paused) {
-    put('run-eta', '已暂停，继续后重新计算预计完成时间');
-  } else if (remaining) {
-    let completion = '本批已结束';
-    if (runtime.running) {
-      completion = progress.eta_range_ms
-        ? '预计完成时间（本机时间）' + progress.eta_range_ms.map(ms => new Date(ms).toLocaleTimeString()).join(' 至 ')
-        : '开始处理链接后显示预计完成时间（本机时间）';
-    }
-    put('run-eta', (isReal() ? '' : '按真实节奏换算 · ') + '预计剩余 ' + remaining.map(duration).join(' 至 ') + ' · ' + completion);
-  } else put('run-eta', '预计剩余 / 预计完成时间（本机时间）将在开始后显示');
+  put('run-eta', runEtaText(runtime));
   const wait = runtime.wait_state;
   visible('wait-area', wait.active);
   put('wait-label', wait.action_label + (wait.remaining_seconds == null ? '' : ' · ' + Math.ceil(wait.remaining_seconds) + ' 秒'));

@@ -160,7 +160,9 @@ def test_runtime_eta_tracks_engine_waits_and_survives_refresh_and_pause(web, mon
     emit("resumed")
     assert runtime()["progress"]["eta_range_ms"] == [ms + 120_000 for ms in eta]
     now += 18
-    assert runtime()["progress"]["remaining_seconds"] == [0, 0]
+    overrun = runtime()["progress"]
+    assert overrun["remaining_seconds"] == [0, 0]
+    assert overrun["overrun"] and overrun.get("eta_range_ms") is None
 
 
 def test_loopback_origin_session_and_one_use_bootstrap(factory):

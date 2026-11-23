@@ -1,7 +1,10 @@
+from unittest.mock import Mock
+
 import pytest
 
+from toolbox.engine.plan import preset_plan
 from toolbox.gui.presentation import estimate_run_seconds
-from tests.toolbox.test_web_console import factory, service_factory, web
+from tests.toolbox.test_web_console import ITEM, factory, service_factory, web
 
 
 @pytest.mark.parametrize("n,driver,quota,effective,item,batch,seconds", [
@@ -44,9 +47,89 @@ def test_wait_estimate_keeps_future_batch_boundaries_and_daily_quota(web, monkey
     assert studio.runtime()["progress"]["remaining_seconds"] == [117, 147]
 
 
+@pytest.fixture
+def single_item_timing(web, monkeypatch):
+    _, client = web
+    clock = Mock(return_value=1_800_000_000)
+    monkeypatch.setattr("toolbox.gui.web_console.time", clock)
+
+    def emit(kind, **fields):
+        client.studio._record(dict(type=kind, driver="real", **fields))
+
+    emit("run_accepted", total=1, plan=preset_plan("只换视频"), runnable_ids=[ITEM],
+         timing=dict(per_item=[10, 20], samples=3, daily_count=0))
+
+    def start_item():
+        emit("run_started", item_ids=[ITEM], total=1)
+        emit("item_start", item_id=ITEM)
+        emit("wait_start", action="startup_buffer", total_seconds=3)
+        clock.return_value += 3
+        emit("wait_end", action="startup_buffer")
+
+    return clock, emit, start_item, client
+
+
+def test_retry_backoff_counts_down_then_restores_full_item_estimate(single_item_timing):
+    clock, emit, start_item, client = single_item_timing
+    start_item()
+    clock.return_value += 19
+    emit("wait_start", action="retry_backoff", total_seconds=20)
+    assert client.state()["progress"]["remaining_seconds"] == [30, 40]
+    # The engine can report a different tick than wall time (e.g. simulation).
+    clock.return_value += 5
+    emit("waiting", action="retry_backoff", remaining_seconds=10)
+    clock.return_value += 2
+    snapshot = client.state()
+    assert snapshot["wait_state"]["remaining_seconds"] == 8
+    assert snapshot["progress"]["remaining_seconds"] == [18, 28]
+    assert snapshot["progress"]["eta_range_ms"] == [(clock.return_value + s) * 1000 for s in (18, 28)]
+    clock.return_value += 8
+    emit("wait_end", action="retry_backoff")
+    clock.return_value += 1
+    assert client.state()["progress"]["remaining_seconds"] == [9, 19]
+
+
+def test_confirmations_freeze_estimate_until_all_waits_close(single_item_timing):
+    clock, emit, start_item, client = single_item_timing
+    emit("selfcheck_confirmation", request_id="shop")
+    clock.return_value += 90
+    progress = client.state()["progress"]
+    assert progress["remaining_seconds"] == [13, 23]
+    assert progress.get("eta_range_ms") is None
+    emit("selfcheck_confirmation_closed", request_id="shop")
+    start_item()
+    clock.return_value += 3
+    emit("confirmation", request_id="item")
+    clock.return_value += 30
+    emit("paused")
+    clock.return_value += 30
+    emit("resumed")
+    clock.return_value += 30
+    progress = client.state()["progress"]
+    assert progress["remaining_seconds"] == [7, 17]
+    assert progress.get("eta_range_ms") is None
+    emit("confirmation_closed", request_id="item")
+    clock.return_value += 1
+    progress = client.state()["progress"]
+    assert progress["remaining_seconds"] == [6, 16]
+    assert progress["eta_range_ms"] == [(clock.return_value + s) * 1000 for s in (6, 16)]
+
+
+def test_running_over_estimate_never_returns_a_past_eta(single_item_timing):
+    clock, _, start_item, client = single_item_timing
+    start_item()
+    clock.return_value += 10.1234
+    progress = client.state()["progress"]
+    assert progress["remaining_seconds"] == [0, 10]
+    assert progress["eta_range_ms"][0] >= clock.return_value * 1000
+    clock.return_value += 10
+    snapshot = client.state()
+    assert snapshot["running"] and snapshot["progress"]["overrun"]
+    assert snapshot["progress"].get("eta_range_ms") is None
+
+
 def test_history_uses_real_single_attempts_without_pauses_or_confirmations(tmp_path):
     from datetime import datetime, timedelta
-    from toolbox.engine.plan import preset_plan
     from toolbox.gui.reader import GuiReader
     from toolbox.models import Task
     from toolbox.state import StateStore

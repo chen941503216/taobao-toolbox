@@ -59,7 +59,7 @@ STATE_EVENTS = frozenset({"organizer_mutated", "organizer_synced", "mode_changed
                           "shop_confirmed", "run_finished", "run_released", "resolve", "reset"})
 EMPTY_WAIT = {"active": False, "action": "", "action_label": "", "remaining_seconds": None,
               "total_seconds": None, "item_id": None}
-PACING_WAITS = {"startup_buffer", "item_gap", "batch_gap"}
+ESTIMATED_WAITS = {"startup_buffer", "item_gap", "batch_gap", "retry_backoff"}
 
 
 def _hash_source(source):
@@ -203,7 +203,7 @@ class StudioWebServer:
         self._run_ids = []
         self._wait = dict(EMPTY_WAIT)
         self._estimate_anchor = None
-        self._paused_at = None
+        self._frozen_at = None
         self._after_wait_seconds = None
 
     def _consume_events(self):
@@ -273,12 +273,6 @@ class StudioWebServer:
             progress["module"] = MODULE_LABELS.get(event.get("module"), "")
         elif kind in ("paused", "resumed"):
             runtime["paused"] = kind == "paused"
-            if kind == "paused":
-                self._paused_at = time()
-            elif self._paused_at is not None:
-                if self._estimate_anchor is not None:
-                    self._estimate_anchor += time() - self._paused_at
-                self._paused_at = None
             if kind == "resumed" and driver == "real":
                 status = "已继续真实运行。"
         elif kind == "browser_status":
@@ -308,6 +302,16 @@ class StudioWebServer:
             runtime["paused"] = runtime["running"] = False
             if kind == "run_released" and not runtime["last_run_result"] and runtime["latest_attention"]:
                 runtime["stopped"] = True
+        frozen = runtime["paused"] or runtime["active_selfcheck_confirmation"] or runtime["active_item_confirmation"]
+        if frozen and self._frozen_at is None:
+            self._frozen_at = time()
+        elif not frozen and self._frozen_at is not None:
+            if self._estimate_anchor is not None:
+                self._estimate_anchor += time() - self._frozen_at
+            self._frozen_at = None
+
+    def _estimate_now(self):
+        return self._frozen_at if self._frozen_at is not None else time()
 
     def _start_item_estimate(self, progress, batch, driver):
         estimate = batch.get("estimate")
@@ -325,7 +329,7 @@ class StudioWebServer:
             gap = pacing["batch_gap_seconds" if done % pacing["items_per_batch"] == 0 else "gap_seconds"]
         self._after_wait_seconds = [max(0, total - wait) for total, wait in zip(remaining, gap)]
         progress["remaining_seconds"] = remaining
-        self._estimate_anchor = time()
+        self._estimate_anchor = self._estimate_now()
 
     def _apply_wait(self, event, kind):
         action = event.get("action")
@@ -338,11 +342,11 @@ class StudioWebServer:
                               item_id=event.get("item_id") or self._wait["item_id"])
         elif kind in ("wait_end", "batch_end", "run_finished", "run_released", "closed"):
             self._wait = dict(EMPTY_WAIT)
-        if action in PACING_WAITS and kind in ("wait_start", "waiting", "wait_end") and self._after_wait_seconds is not None:
+        if action in ESTIMATED_WAITS and kind in ("wait_start", "waiting", "wait_end") and self._after_wait_seconds is not None:
             left = 0 if kind == "wait_end" else self._wait["remaining_seconds"]
             if left is not None:
                 self._runtime["progress"]["remaining_seconds"] = [left + work for work in self._after_wait_seconds]
-                self._estimate_anchor = time()
+                self._estimate_anchor = self._estimate_now()
         self._runtime["wait_state"] = (dict(self._wait, active=True, action="paused", action_label="暂停等待",
                                              remaining_seconds=None)
                                        if self._runtime["paused"] and kind not in ("run_released", "run_finished", "closed")
@@ -381,6 +385,26 @@ class StudioWebServer:
         return view.attention_rows(snapshot["tasks"], snapshot["modules"], snapshot["latest"],
                                    snapshot["unresolved"], snapshot["resolve_targets"], snapshot["unknown_stage"])
 
+    def _project_estimate(self, data):
+        progress = data["progress"]
+        now = self._estimate_now()
+        elapsed = max(0, now - self._estimate_anchor)
+        wait = self._wait
+        wait_left = wait["remaining_seconds"] if wait["active"] else None
+        if wait_left is not None and wait["action"] in ESTIMATED_WAITS:
+            # Until wait_end, only consume the countdown, preserving the work after it.
+            elapsed = min(elapsed, wait_left)
+            wait_left -= elapsed
+            if not data["paused"]:
+                data["wait_state"] = dict(wait, remaining_seconds=math.ceil(wait_left))
+        remaining = [max(wait_left or 0, s - elapsed) for s in progress["remaining_seconds"]]
+        progress["remaining_seconds"] = [math.ceil(s) for s in remaining]
+        if self._frozen_at is None:
+            if remaining[1] > 0:
+                progress["eta_range_ms"] = [math.ceil((now + s) * 1000) for s in remaining]
+            else:
+                progress["overrun"] = True
+
     def runtime(self, space_key=None):
         with self._event_lock:
             if space_key is not None and tuple(space_key) != self._space:
@@ -389,17 +413,7 @@ class StudioWebServer:
             else:
                 data = dict(self._runtime, progress=dict(self._runtime["progress"]))
                 if data["running"] and self._estimate_anchor is not None:
-                    progress = data["progress"]
-                    baseline = progress["remaining_seconds"]
-                    now = self._paused_at if data["paused"] else time()
-                    elapsed = max(0, now - self._estimate_anchor)
-                    wait = data["wait_state"]
-                    if wait["active"] and wait["action"] in PACING_WAITS and wait["remaining_seconds"] is not None:
-                        elapsed = min(elapsed, wait["remaining_seconds"])
-                        data["wait_state"] = dict(wait, remaining_seconds=math.ceil(wait["remaining_seconds"] - elapsed))
-                    progress["remaining_seconds"] = [max(0, math.ceil(s - elapsed)) for s in baseline]
-                    if not data["paused"]:
-                        progress["eta_range_ms"] = [round((self._estimate_anchor + s) * 1000) for s in baseline]
+                    self._project_estimate(data)
                 space = self._space
             return dict(data, cursor=self._seq, runtime_space_key=space)
 

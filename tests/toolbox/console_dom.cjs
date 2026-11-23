@@ -143,8 +143,7 @@ function respond(url, options) {
       return reply({accepted: true});
     case 'selfcheck_confirm':
       assert.deepEqual([body.request_id, body.confirmed], ['read-only-1', true]);
-      event('confirmation', {active_selfcheck_confirmation: null,
-        active_item_confirmation: {request_id: 'item-1', text: hostile, chart_preview: '尺寸 | 体重\nS | 90-100'}});
+      event('run_started', {active_selfcheck_confirmation: null});
       return reply({confirmed: true});
     case 'confirm':
       assert.deepEqual([body.request_id, body.decision], ['item-1', 'skip']);
@@ -342,8 +341,14 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   await $('start').click();
   assert.equal($('decision-dialog').open, true);
   assert.equal($('decision-stop').hidden, true);
+  const waitingForConfirmation = '等待人工确认，确认后重新计算预计完成时间';
+  assert.equal($('run-eta').textContent, waitingForConfirmation);
+  assert.equal($('decision-text').textContent, hostile);
+  await $('decision-accept').click();
+  assert.equal($('decision-dialog').open, false);
 
-  const etaRange = [1800000100000, 1800000110000];
+  const now = Date.now();
+  const etaRange = [now + 100000, now + 110000];
   const eta = etaRange.map(ms => new Date(ms).toLocaleTimeString()).join(' 至 ');
   Object.assign(runtime.progress, {remaining_seconds:[100,110], eta_range_ms:etaRange});
   runtime.wait_state = {active:true, action_label:'链接间隔', remaining_seconds:90, total_seconds:90};
@@ -363,10 +368,22 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal($('run-eta').textContent, '已暂停，继续后重新计算预计完成时间');
   runtime.paused = false;
   runtime.wait_state = {active:false, action_label:''};
-  assert.equal($('decision-dialog').open, true);
+  Object.assign(runtime.progress, {remaining_seconds:[0,10], eta_range_ms:[now, now + 10000]});
+  await view.poll();
+  assert.match($('run-eta').textContent, /预计剩余 10 秒以内/);
+  const overrun = '当前链接处理中，用时已超过初始估算，请耐心等待';
+  // A snapshot whose upper bound expired in transit must also hide the local timestamp.
+  Object.assign(runtime.progress, {remaining_seconds:[0,1], eta_range_ms:[now - 2000, now - 1000]});
+  await view.poll();
+  assert.equal($('run-eta').textContent, overrun);
+  Object.assign(runtime.progress, {remaining_seconds:[0,0], eta_range_ms:null, overrun:true});
+  await view.poll();
+  assert.equal($('run-eta').textContent, overrun);
+  event('confirmation', {active_item_confirmation: {
+    request_id: 'item-1', text: hostile, chart_preview: '尺寸 | 体重\nS | 90-100'}});
+  await view.poll();
+  assert.equal($('run-eta').textContent, waitingForConfirmation);
   assert.equal(view.context.window.listeners.beforeunload?.length || 0, 0);
-  assert.equal($('decision-text').textContent, hostile);
-  await $('decision-accept').click();
   assert.ok(!$('panel-3').hidden);
   assert.match($('decision-chart').textContent, /S \| 90-100/);
   assert.equal($('decision-stop').hidden, false);

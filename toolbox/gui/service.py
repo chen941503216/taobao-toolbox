@@ -31,13 +31,22 @@ from toolbox.materials.naming import content_fingerprint
 from toolbox.materials.precheck import find_root_entries, save_reviewed_chart
 from toolbox.models import MODULE_ORDER, Task
 from toolbox.report import export_report, report_data
+from toolbox.report.artifacts import run_directory
 from toolbox.state import StateStore
 from toolbox.gui.fake import GuiFakeDriver
 from toolbox.gui.data_layout import (prepare_data_layout, mode_data_path, relocated_legacy_path,
-                                     relocated_real_legacy_path, atomic_json, checked_path)
+                                     relocated_real_legacy_path, atomic_json, checked_path,
+                                     validated_material_root)
 from toolbox.gui.data_layout import REAL_LEGACY_ASSETS, LEGACY_DIRECTORIES
 from toolbox.gui.shop_profiles import ShopProfiles
 from toolbox.core.notifier import WebhookNotifier, checked_notification, masked_webhook
+
+
+class TaskMaterialUnavailable(ValueError):
+    def __init__(self, task, reason):
+        # The authenticated console already displays this registered task path.
+        super().__init__("宝贝 {} 的素材目录不可用：{}（{}）".format(
+            task.item_id, task.material_dir, sanitize(str(reason))))
 
 
 class ToolboxService:
@@ -190,8 +199,7 @@ class ToolboxService:
             self.events.put(dict(self._mode_info(), type="ready"))
             while True:
                 await self._shutdown_requested.wait()
-                self._engine.stop()
-                self._cancel_selfcheck()
+                self._stop_run()
                 # 不取消任何运行；提交后保存确认、回读和报告必须正常收尾。
                 while self._commands:
                     await asyncio.gather(*list(self._commands), return_exceptions=True)
@@ -275,8 +283,7 @@ class ToolboxService:
         self.db_path = target / "state.sqlite3"
         self._precheck = None
         self._confirmed_shop = ""
-        if self._organizer is not None:
-            self._organizer.configure(self._organizer.workspace.root, target, self._organizer_space_name())
+        self._retarget_organizer()
 
     async def _change_mode(self, mode, settings):
         if self._review_jobs:
@@ -314,6 +321,13 @@ class ToolboxService:
         pending = self._selfcheck_confirmation
         if pending is not None and not pending[1].done():
             pending[1].set_result(False)
+
+    def _stop_run(self):
+        self._engine.stop()
+        self._cancel_selfcheck()
+        pending = self._confirmation
+        if pending is not None and not pending[1].done():
+            pending[1].set_result("skip")
 
     def _capabilities(self):
         from toolbox.drivers.real import RealDriver
@@ -361,6 +375,33 @@ class ToolboxService:
         if self._review_jobs:
             return "尺码识别尚未结束，请等待后整理"
         return None
+
+    def _configure_organizer(self, root, *, cleanup):
+        from toolbox.organizer.server import OrganizerServer
+
+        space_name = self._organizer_space_name()
+        if self._organizer is None:
+            self._organizer = OrganizerServer(
+                root, self.data_path, space_name=space_name, write_guard=self._organizer_write_guard,
+                on_mutated=self._organizer_mutated, sync_tasks=self._organizer_sync_tasks,
+                request_handler=self._organizer_http_request, ocr_parser=self._ocr_parser,
+                listen=False, cleanup=cleanup)
+        else:
+            self._organizer.configure(root, self.data_path, space_name, cleanup=cleanup)
+        return self._organizer
+
+    def _retarget_organizer(self):
+        organizer = self._organizer
+        if organizer is None:
+            return
+        try:
+            root = validated_material_root(organizer.workspace.root)
+        except (OSError, ValueError):
+            # Keep a removed or unsafe directory out of the new shop space.
+            self._organizer = None
+            organizer.close()
+        else:
+            organizer.configure(root, self.data_path, self._organizer_space_name())
 
     def _organizer_mutated(self):
         self._precheck = None
@@ -582,6 +623,9 @@ class ToolboxService:
             raise RuntimeError("程序正在安全退出，已排队操作不再开始")
         expected_space = args.get("_expected_space")
         if expected_space is not None and expected_space != self._space_key():
+            if command in ("mount_organizer_readonly", "organizer_request"):
+                from toolbox.organizer.server import OrganizerConflict
+                raise OrganizerConflict("店铺空间或素材目录已切换，请刷新后操作")
             raise ValueError("活动店铺空间已切换，请刷新主控台")
         if command == "studio_handoff":
             self._idle()
@@ -595,9 +639,10 @@ class ToolboxService:
                     "plans": await self._dispatch("plan_list", {}),
                     "precheck_token": self._precheck["token"] if self._precheck else None}
         if command in ("pause", "resume", "stop"):
-            getattr(self._engine, command)()
             if command == "stop":
-                self._cancel_selfcheck()
+                self._stop_run()
+            else:
+                getattr(self._engine, command)()
             return {"action": command}
         if command == "selfcheck_confirm":
             pending = self._selfcheck_confirmation
@@ -646,68 +691,69 @@ class ToolboxService:
 
             pending_ids = await asyncio.to_thread(scan_pending)
             return {"item_ids": pending_ids, "space_key": space_key}
+        if command == "mount_organizer_readonly":
+            root = validated_material_root(self._read_settings()["material_root"])
+            organizer = self._organizer
+            if organizer is None or organizer.workspace.root != root or organizer.space_path != self.data_path:
+                organizer = self._configure_organizer(root, cleanup=False)
+            return organizer, organizer.scope, self._space_key()
         if command == "open_organizer":
-            if args.get("reuse") is True and self._organizer is not None:
-                configured = self._read_settings()["material_root"]
-                root = Path(configured).expanduser().absolute()
-                if (configured and self._organizer.workspace.root == root
-                        and self._organizer.space_path == self.data_path):
-                    checked_path(root, root, directory=True)
-                    return {"root": str(root), "scope": self._organizer.scope}
             self._idle()
             if self._review_jobs:
                 raise RuntimeError("尺码识别尚未结束，不能切换素材目录")
             from toolbox.organizer.server import OrganizerServer
-            from toolbox.organizer.workspace import MaterialWorkspace
             from toolbox.organizer.catalog import sync_catalog_from_space
+
             open_browser = args.get("open_browser", True)
-            root = args.get("root") or self._read_settings()["material_root"]
-            if not root:
-                raise ValueError("请先选择素材根目录")
             focus = OrganizerServer._normalize_focus(
                 folder=args.get("folder"), item_id=args.get("item_id"), module=args.get("module")
-            )
-            target_root = Path(root).expanduser().absolute()
-            if (self._organizer is not None and ".." not in target_root.parts
-                    and self._organizer.workspace.root == target_root):
-                checked_path(target_root, target_root, directory=True)
-                workspace = self._organizer.workspace
-                workspace._cleanup_expired_stages()
-            else:
-                workspace = MaterialWorkspace(root)
+            ) or {}
+            configured = self._read_settings()["material_root"]
+            root = args.get("root")
+            if root is not None:
+                root = validated_material_root(root)
+            focused_parent = False
+            task = self._store.get_task(focus["item_id"]) if focus.get("item_id") else None
+            if task is None and focus.get("item_id") and (not open_browser or root is None):
+                raise ValueError("未登记宝贝ID：" + focus["item_id"])
+            if task is not None:
+                try:
+                    material = validated_material_root(task.material_dir)
+                except (ValueError, OSError) as exc:
+                    raise TaskMaterialUnavailable(task, exc) from None
+                try:
+                    candidate = validated_material_root(configured)
+                except (ValueError, OSError):
+                    candidate = None
+                root = material.parent
+                focused_parent = candidate != root
+                focus["folder"] = material.name
+            target_root = validated_material_root(configured if root is None else root)
             with SingleInstanceLock(self._engine.lock_path):
                 sync_catalog_from_space(self.data_path)
-                if self._organizer is None:
-                    self._organizer = OrganizerServer(workspace.root, self.data_path,
-                        space_name=self._organizer_space_name(), write_guard=self._organizer_write_guard,
-                        on_mutated=self._organizer_mutated, sync_tasks=self._organizer_sync_tasks,
-                        sync_live_skus=None, request_handler=self._organizer_http_request,
-                        workspace=workspace, ocr_parser=self._ocr_parser, listen=open_browser)
-                else:
-                    self._organizer.configure(workspace.root, self.data_path, self._organizer_space_name(), workspace=workspace)
+                organizer = self._configure_organizer(target_root, cleanup=True)
+                workspace = organizer.workspace
+                self._organizer_mutated()
                 if (self._organizer_write_guard() is None
-                        and not self._organizer.has_active_uploads()
-                        and not self._organizer.has_rollback_conflicts()):
+                        and not organizer.has_active_uploads()
+                        and not organizer.has_rollback_conflicts()):
                     with workspace.fast_mode(True):
                         workspace.batch_auto_organize()
-                focus_args = focus or {}
-                self._organizer.set_initial_focus(**focus_args)
-                if open_browser:
-                    self._organizer.start_http()
-                open_url = self._organizer.bootstrap_url_for(**focus_args)
                 self._save_settings({"material_root": str(workspace.root)})
-                self._precheck = None
-            if not open_browser:
-                return {"url": self._organizer.base_url or "/", "hash_url": open_url,
-                        "root": str(workspace.root), "port": self._organizer.port, "scope": self._organizer.scope}
-            self._organizer_jobs += 1
-            try:
-                await asyncio.to_thread(self._browser_opener, open_url)
-            except Exception as exc:
-                raise RuntimeError(sanitize(str(exc)).replace(self._organizer.token, "***")) from None
-            finally:
-                self._organizer_jobs -= 1
-            return {"url": self._organizer.base_url, "root": str(workspace.root), "port": self._organizer.port}
+                if open_browser:
+                    organizer.set_initial_focus(**focus)
+                    organizer.start_http()
+                    open_url = organizer.bootstrap_url_for(**focus)
+            if open_browser:
+                self._organizer_jobs += 1
+                try:
+                    await asyncio.to_thread(self._browser_opener, open_url)
+                except Exception as exc:
+                    raise RuntimeError(sanitize(str(exc)).replace(organizer.token, "***")) from None
+                finally:
+                    self._organizer_jobs -= 1
+                return {"url": organizer.base_url, "root": str(workspace.root), "port": organizer.port}
+            return {"root": str(workspace.root), "focus": focus, "focused_parent": focused_parent}
         if command == "import_upload":
             self._idle()
             filename = args["filename"]
@@ -801,7 +847,8 @@ class ToolboxService:
                     return await job
                 finally:
                     self._review_jobs.discard(job)
-            return await asyncio.to_thread(self._organizer.perform, action, data, args.get("readonly", False))
+            return await asyncio.to_thread(self._organizer.perform, action, data, args.get("readonly", False),
+                                           read_effects=not args.get("studio_readonly", False))
         if command in ("shop_create", "shop_rename", "shop_switch"):
             self._idle()
             if self.driver_mode != "real":
@@ -824,9 +871,8 @@ class ToolboxService:
                             self._profiles.create(args.get("display_name"), args.get("shop_id"))
                         else:
                             self._profiles.rename(args.get("shop_id"), args.get("display_name"))
-                    if self._organizer is not None and command == "shop_rename":
-                        self._organizer.configure(self._organizer.workspace.root, self.data_path,
-                                                  self._organizer_space_name())
+                    if command == "shop_rename":
+                        self._retarget_organizer()
                 result = self._mode_info()
                 self.events.put(dict(result, type="shops_changed"))
                 return result
@@ -873,7 +919,6 @@ class ToolboxService:
                 subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
             return {"path": str(path)}
         if command == "open_visual_report":
-            from toolbox.report.artifacts import run_directory
             run_id = args.get("run_id")
             item_id = args.get("item_id")
             if item_id is not None and (not isinstance(item_id, str) or not re.fullmatch(r"[0-9]+", item_id)):
@@ -914,7 +959,10 @@ class ToolboxService:
         if command == "settings_save":
             if self._mode_changing:
                 raise RuntimeError("正在切换模式，请稍候")
-            settings = self._settings_candidate(args["settings"])
+            updates = args["settings"]
+            if args.get("studio") is True and isinstance(updates, dict) and updates.get("material_root", "") != "":
+                updates = dict(updates, material_root=str(validated_material_root(updates["material_root"])))
+            settings = self._settings_candidate(updates)
             root_changed = (args.get("studio") is True and
                             settings["material_root"] != self._read_settings()["material_root"])
             if root_changed:
@@ -930,7 +978,7 @@ class ToolboxService:
                         return self._settings_view(settings)
                     finally:
                         self._mode_changing = False
-            saved = self._save_settings(args["settings"])
+            saved = self._save_settings(updates)
             if root_changed:
                 self._precheck = None
                 self.events.put({"type": "organizer_mutated", "driver": self.driver_mode})
@@ -952,8 +1000,12 @@ class ToolboxService:
                 if not runs:
                     raise ValueError("还没有运行记录可以导出")
                 run_id = runs[-1]["run_id"]
-            path = args.get("path") or self.data_path / "reports" / (run_id + ".xlsx")
-            path = Path(path)
+            path = args.get("path")
+            if args.get("studio") is True:
+                directory = run_directory(self.data_path / "runs", run_id)
+                if not path:
+                    path = checked_path(directory, directory / "report.xlsx")
+            path = Path(path or self.data_path / "reports" / (run_id + ".xlsx"))
             path.parent.mkdir(parents=True, exist_ok=True)
             export_report(self._store, run_id, path)
             return {"path": str(path), "run_id": run_id,
@@ -968,7 +1020,8 @@ class ToolboxService:
                     result = {"imported": register_tasks(self._store, [task]), "errors": [], "unrecognized": []}
                 else:
                     if command == "scan":
-                        scan = scan_root(args["root"])
+                        root = validated_material_root(args["root"])
+                        scan = scan_root(root)
                     elif args.get("upload") is True:
                         root = self._read_settings()["material_root"]
                         scan = import_tasks(args["path"], relative_to=Path(root) if root else None)
@@ -978,7 +1031,7 @@ class ToolboxService:
                               "errors": scan.errors, "unrecognized": scan.unrecognized}
             self._precheck = None
             if command == "scan":
-                self._save_settings({"material_root": str(args["root"])})
+                self._save_settings({"material_root": str(root)})
             return result
         if command in ("resolve", "reset"):
             if command == "resolve":
@@ -1105,8 +1158,8 @@ class ToolboxService:
         if any(current[key] != old[key] for key in ("plan", "scope", "selected_ids", "rows", "identities", "items")):
             self._precheck = None
             raise ValueError("方案、范围、任务状态或素材已变化，请重新预检并查看结果")
-        if not current["items"]:
-            raise ValueError("所选范围没有任务")
+        if not current["summary"]["runnable"]:
+            raise ValueError("本次没有可运行链接（已全部完成、存在不合格项或范围为空），请检查预检结果")
         scenario = args.get("scenario")
         scenarios = {"success": [], "captcha": [Fault("check_page", "captcha")],
                      "mandatory_fields": [Fault("submit", "mandatory_fields", message="模拟平台原文：请补填必填属性")],
@@ -1133,8 +1186,8 @@ class ToolboxService:
                 # The machine lock covers all readonly browser work and the confirmation.
                 # No other uploader/engine may enter while the first page is inspected.
                 with SingleInstanceLock(self._engine.lock_path):
-                    accepted = await self._selfcheck(current)
-                if not accepted:
+                    confirmed = await self._selfcheck(current)
+                if not confirmed:
                     result = {"status": "stopped", "items": [], "reason": "自检未确认，未开始处理链接",
                               "driver": "real", "shop_name": ""}
                     self.events.put({"type": "run_finished", "result": result})
@@ -1150,13 +1203,20 @@ class ToolboxService:
             result = await self._engine.run_batch(plan=plan, scope=current["scope"],
                                                    selected_ids=current["selected_ids"],
                                                    initial_gap=self.driver_mode == "real",
-                                                   shop_name=self._confirmed_shop)
-            result["summary"] = report_data(self._store, result["run_id"])["item_counts"]
+                                                   shop_name=self._confirmed_shop,
+                                                   report_failure_is_warning=True)
+            try:
+                result["summary"] = report_data(self._store, result["run_id"])["item_counts"]
+            except Exception as exc:
+                warning = "批次汇总生成失败：" + sanitize(str(exc))
+                result["report_error"] = "；".join(filter(None, (result.get("report_error"), warning)))
+                self.events.put({"type": "report_warning", "action": "report", "run_id": result["run_id"],
+                                 "message": warning})
             self.events.put({"type": "run_finished", "result": copy.deepcopy(result)})
             return result
         except Exception as exc:
-            self.events.put({"type": "attention", "driver": self.driver_mode,
-                             "action": phase,
+            self.events.put({"type": "attention" if phase == "selfcheck" else "batch_interrupted",
+                             "driver": self.driver_mode, "action": phase,
                              "submission_started": False if phase == "selfcheck" else None,
                              "error_type": getattr(exc, "kind", "selfcheck_failed"),
                              "message": sanitize(str(exc))})

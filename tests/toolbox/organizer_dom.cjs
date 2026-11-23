@@ -57,15 +57,22 @@ const backend = {space_name:attack,root:'/tmp/materials',scope:'scope-a',csrf_to
 const requests = [], confirms = [], sessions = new Map(); let orderGate = null, failOrder = false, failBatch = null, failUploadStatus = 400, rev = 1;
 let bindGate = null, failBind = false, approveGate = null, failChartConflict = false, onBatchBind = null, onBatchConvert = null, failNextRefresh = false, convertReusedOverride = 0;
 function currentBackend(body) { const row = backend.items.find(r => r.folder_name === body.folder_name); assert.ok(row, 'frozen folder exists'); return row; }
-function response(result, status = 200) { return {ok:status === 200,status,json:async () => clone(result)}; }
+let stateError = 0;
+function response(result, status = 200, studio = false) {
+  return {ok:status === 200,status,headers:{get: name => studio && name === 'X-Studio-Console' ? '/console' : null},
+    json:async () => clone(result)};
+}
+const scopeFromImage = src => new URL(src, 'http://local').searchParams.get('scope');
 const windows = new Element('window');
 const context = vm.createContext({document:{getElementById:id => ids[id] || find(ids.workspace,e => e.id === id), createElement:tag => new Element(tag),querySelector:selector => Object.values(ids).find(n => matches(n,selector)) || null},window:windows,confirm:text => { confirms.push(text); return true; },console,Uint8Array,btoa:raw => Buffer.from(raw,'binary').toString('base64'),
   fetch:async (url,options = {}) => {
     const body = options.body && JSON.parse(options.body); requests.push({url,options,body});
     if (url === '/api/state' || url === '/api/state?fast=1') {
       if (failNextRefresh) { failNextRefresh = false; return Promise.reject(new Error('刷新同步失败')); }
-      return response(backend);
+      if (stateError) return response({error:'请先选择素材根目录'}, stateError, true);
+      return response(backend, 200, Boolean(backend.console_url));
     }
+    if (url.startsWith('/image?')) return response({}, scopeFromImage(url) === backend.scope ? 200 : 409);
     if (url.startsWith('/api/item?')) { const name = new URL('http://local' + url).searchParams.get('folder_name'); return response(backend.items.find(r => r.folder_name === name)); }
     if (url.includes('catalog_search')) return response([]);
     if (url === '/api/size-chart/candidates') return response([info('b.jpg','detail',{hit_words:['尺码']})]);
@@ -325,10 +332,14 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.ok(!find(moduleBox('images_11'),e => e.classList.contains('dropzone')));
   assert.ok(byClass(moduleBox('long_image'),'single-body'));
   assert.ok(byClass(moduleBox('size_chart'),'single-body'));
-  assert.ok(card('main.jpg','images_11').querySelector('img').src.endsWith('&w=320'));
+  const mainThumb = card('main.jpg','images_11').querySelector('img').src;
+  assert.ok(mainThumb.endsWith('&w=320'));
+  assert.equal(scopeFromImage(mainThumb), 'scope-a');
   assert.equal(card('main.jpg','images_11').querySelector('img').decoding,'async');
   assert.equal(card('main.jpg','images_11').querySelector('img').loading,'eager');
-  assert.ok(byClass(moduleBox('detail'),'phone').children[0].src.endsWith('&w=750'));
+  const detailThumb = byClass(moduleBox('detail'),'phone').children[0].src;
+  assert.ok(detailThumb.endsWith('&w=750'));
+  assert.equal(scopeFromImage(detailThumb), 'scope-a');
   assert.deepEqual(phoneNames(),['a.jpg','b.jpg','c.jpg']);
   assert.ok(moduleBox('detail').textContent.includes('启用 4 张 · 预检通过 3 张 · 跳过超长 1 张'));
   const mode = find(moduleBox('detail'),e => e.tagName === 'SELECT'); mode.value = 'skipped'; await mode.fire('change'); assert.ok(byClass(moduleBox('detail'),'phone').textContent.includes('超长不上传')); mode.value = 'accepted'; await mode.fire('change');
@@ -416,6 +427,7 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   await ids['crop-confirm'].click(); await idle(); const extract = requests.filter(r => r.url === '/api/size-chart/extract').at(-1); assert.deepEqual(extract.body.crop_box,[50,100,550,600]); assert.equal(extract.body.module,'size_chart');
   assert.equal(ids['crop-image'].src,undefined); assert.equal(ids['crop-image'].onload,null);
   await btn(moduleBox('size_chart'),'框选提取').click(); assert.ok(ids['crop-image'].src && !ids['crop-image'].src.includes('&w='));
+  assert.equal(scopeFromImage(ids['crop-image'].src), 'scope-a');
   await ids['crop-dialog'].fire('click',{clientX:250,clientY:50});
   assert.equal(ids['crop-dialog'].open,true,'clicking outside keeps the crop dialog open');
   await ids['crop-cancel'].click();
@@ -520,6 +532,7 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   const lightbox = ids['lightbox-dialog'], lightboxImage = ids['lightbox-image'];
   assert.equal(lightbox.open,true);
   assert.ok(lightboxImage.src);
+  assert.equal(scopeFromImage(lightboxImage.src), 'scope-a');
   await lightbox.fire('click',{clientX:50,clientY:50});
   assert.equal(lightbox.open,true,'clicking inside the preview keeps it open');
   await lightbox.fire('click',{target:lightboxImage,clientX:250,clientY:50});
@@ -828,6 +841,40 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.equal(evaluate('current.folder_name'), newFolder);
   assert.ok(moduleBox('detail').scrolled);
   assert.ok(card('tall.jpg').classList.contains('skip-highlight'));
+
+  windows.location.hash = '#folder=不存在&item_id=123456789999&module=detail';
+  await ids.refresh.click();
+  assert.equal(evaluate('current'), null);
+  assert.match(ids.message.textContent, /未在当前素材根目录找到目标款/);
+  assert.ok(ids.message.className.includes('error'));
+  assert.equal(find(ids.workspace, n => n.id === 'module-detail'), undefined);
+
+  // Even an error response with no organizer state exposes navigation.
+  for (const code of [400, 409]) {
+    evaluate("state = null; studioConsole = '';");
+    ids['studio-nav'].hidden = true;
+    stateError = code;
+    let destination = '';
+    windows.location.assign = url => { destination = url; };
+    await ids.refresh.click();
+    assert.equal(ids['studio-nav'].hidden, false);
+    await ids['nav-console'].click();
+    assert.equal(destination, '/console');
+  }
+  stateError = 0;
+  backend.console_url = '/console';
+  await ids.refresh.click();
+  evaluate('errorVisible = false');
+  const oldImage = find(ids.workspace, n => n.tagName === 'IMG' && n.src?.startsWith('/image?'));
+  assert.ok(oldImage);
+  assert.equal(scopeFromImage(oldImage.src), 'scope-a');
+  backend.scope = 'scope-b';
+  await oldImage.fire('error');
+  assert.match(ids.message.textContent, /工作区已切换，请刷新页面/);
+  assert.equal(scopeFromImage(requests.at(-1).url), 'scope-a');
+  await ids.refresh.click();
+  const freshImage = find(ids.workspace, n => n.tagName === 'IMG' && n.src?.startsWith('/image?'));
+  assert.equal(scopeFromImage(freshImage.src), 'scope-b');
 
   const openingTag = id => html.match(new RegExp(`<[^>]+\\sid="${id}"[^>]*>`))[0];
   assert.match(openingTag('lightbox-dialog'),/\sclosedby="any"(?:\s|>)/);

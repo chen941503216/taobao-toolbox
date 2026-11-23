@@ -6,24 +6,26 @@ import json
 import re
 import secrets
 import threading
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import TimeoutError
 from dataclasses import asdict
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Empty
+from time import monotonic
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from toolbox.compat import sanitize
 from toolbox.engine.plan import PRESETS, PlanError, checked_plan, preset_plan
 from toolbox.gui import mode_policy as policy, presentation as view
-from toolbox.gui.data_layout import checked_path
+from toolbox.gui.data_layout import checked_path, validated_material_root
 from toolbox.gui.reader import GuiReader
+from toolbox.gui.service import TaskMaterialUnavailable
 from toolbox.models import MODULE_LABELS, MODULE_ORDER
 from toolbox.organizer.server import (
     ACTION_ALIASES, ASSETS as ORGANIZER_ASSETS, CSP, MAX_BODY,
-    OrganizerConflict, OrganizerServer, SINGLE_ITEM_WRITE_ACTIONS, _equal,
+    OrganizerConflict, SINGLE_ITEM_WRITE_ACTIONS, _equal,
 )
 from toolbox.report.artifacts import run_directory
 from toolbox.report.visual import SCRIPT as REPORT_SCRIPT, STYLE as REPORT_STYLE
@@ -33,6 +35,8 @@ from toolbox.version import VERSION
 ASSETS = Path(__file__).parent / "static"
 COOKIE = "toolbox_studio_session"
 CONSOLE_PREFIX = "/api/console/"
+BOOTSTRAP_LIMIT = 32
+BOOTSTRAP_TTL = 180
 FILES = {"/console": "console.html", "/console.css": "console.css", "/console.js": "console.js"}
 ORGANIZER_FILES = {"/": "index.html", "/app.js": "app.js", "/app.css": "app.css"}
 MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
@@ -105,7 +109,7 @@ class StudioWebServer:
         self.path_picker = path_picker
         self.token = secrets.token_urlsafe(32)
         self.cookie = secrets.token_urlsafe(32)
-        self._ticket = self.token
+        self._tickets = OrderedDict()
         self._ticket_lock = threading.Lock()
         self._closed = threading.Event()
         self._event_lock = threading.Lock()
@@ -129,16 +133,33 @@ class StudioWebServer:
 
     @property
     def bootstrap_url(self):
-        with self._ticket_lock:
-            if self._ticket is None:
-                self._ticket = secrets.token_urlsafe(32)
-            return self.base_url + "/console?" + urlencode({"token": self._ticket})
+        return self.mint_bootstrap_url()
 
-    def redeem_ticket(self, supplied):
+    def mint_bootstrap_url(self, fragment=""):
+        route = "/console"
         with self._ticket_lock:
-            if self._ticket is None or not _equal(supplied, self._ticket):
+            now = monotonic()
+            self._expire_tickets(now)
+            ticket = secrets.token_urlsafe(32)
+            while ticket in self._tickets or ticket in (self.token, self.cookie):
+                ticket = secrets.token_urlsafe(32)
+            if len(self._tickets) >= BOOTSTRAP_LIMIT:
+                self._tickets.popitem(last=False)
+            self._tickets[ticket] = (now, route)
+        suffix = "#" + fragment.lstrip("#") if fragment else ""
+        return self.base_url + route + "?" + urlencode({"token": ticket}) + suffix
+
+    def _expire_tickets(self, now):
+        while self._tickets and now - next(iter(self._tickets.values()))[0] >= BOOTSTRAP_TTL:
+            self._tickets.popitem(last=False)
+
+    def redeem_ticket(self, supplied, route):
+        with self._ticket_lock:
+            self._expire_tickets(monotonic())
+            record = self._tickets.get(supplied)
+            if record is None or record[1] != route:
                 return False
-            self._ticket = None
+            del self._tickets[supplied]
             return True
 
     def close(self):
@@ -245,6 +266,12 @@ class StudioWebServer:
         elif kind in ("attention", "save_unknown", "close_failed"):
             runtime["latest_attention"] = {k: v for k, v in event.items() if k != "evidence"}
             runtime["attention_message"] = policy.attention_message(event, driver)
+        elif kind == "batch_interrupted":
+            runtime["latest_attention"] = event
+            runtime["attention_message"] = "本批执行中断，请查看日志和批次记录。"
+            if event.get("message"):
+                runtime["attention_message"] += "\n" + event["message"]
+            status = "本批执行中断。"
         if event.get("run_id"):
             progress["run_id"] = event["run_id"]
         if status:
@@ -339,6 +366,8 @@ class StudioWebServer:
             item_modules = by_item.get(task.item_id, ())
             row = view.task_row(task, item_modules, item_latest, stage_unknown=task.item_id in snapshot["unknown_stage"],
                                 ignored_run_ids=ignored)
+            if task.item_id in snapshot["unresolved"] or task.item_id in snapshot["unknown_stage"]:
+                row["tag"] = "attention"
             row.update(asdict(task), history_fake=bool(item_latest and item_latest.get("run_id") in ignored))
             for name in ("attention", "unfinished", "failed"):
                 row[name] = bool(view.filter_tasks(
@@ -416,30 +445,26 @@ class StudioWebServer:
         raise PermissionError("只允许当前空间的验收画报和截图")
 
     def _organizer_root(self, context):
-        configured = context["settings"]["material_root"]
-        root = Path(configured).expanduser().absolute()
-        if not configured or not root.is_dir():
-            raise ValueError(MISSING_ROOT)
         try:
-            return str(checked_path(root, root, directory=True))
-        except ValueError as exc:
+            return validated_material_root(context["settings"]["material_root"])
+        except (ValueError, OSError) as exc:
             raise ValueError(MISSING_ROOT + "：" + str(exc)) from None
 
+    def _mount_organizer(self):
+        organizer, scope, space = self._submit("mount_organizer_readonly")
+        return organizer, scope, {"_expected_space": space}
+
     def organizer_request(self, action, data, *, readonly):
-        context = self._context()
-        root = self._organizer_root(context)
-        args = {"_expected_space": context["space_key"]}
-        result = self._submit("open_organizer", root=root, open_browser=False, reuse=True, **args)
-        organizer = self.service._organizer
-        # Writes retain the browser's original scope. Unscoped reads are pinned
-        # to the workspace selected above before entering the service queue.
+        organizer, scope, args = self._mount_organizer()
+        # Preserve an explicit scope from an existing tab. New reads are pinned
+        # to the mounted workspace before the action enters the service queue.
         if readonly:
-            data.setdefault("scope", result["scope"])
+            data.setdefault("scope", scope)
 
         def dispatch(name, payload, read_only):
             timeout = 3600 if name == "sync_live_skus" else 300
             return self._submit("organizer_request", action=name, data=payload, readonly=read_only,
-                                timeout=timeout, **args)
+                                studio_readonly=read_only, timeout=timeout, **args)
 
         response = organizer.request(action, data, readonly=readonly, dispatch=dispatch)
         if action == "state":
@@ -447,22 +472,17 @@ class StudioWebServer:
         return response
 
     def organizer_image(self, query):
-        if "path" not in query or set(query) - {"path", "v", "w"}:
+        if "path" not in query or set(query) - {"path", "v", "w", "scope"}:
             raise ValueError("图片路径不合法")
         width = query.get("w")
         if width is not None and width not in ("160", "320", "750"):
             raise ValueError("缩略图尺寸不合法")
-        context = self._context()
-        root = self._organizer_root(context)
-        self._submit("open_organizer", root=root, open_browser=False, reuse=True,
-                     _expected_space=context["space_key"])
-        organizer = self.service._organizer
-        with organizer._lock:
-            if organizer.space_path != Path(context["mode_info"]["data_path"]) or organizer.workspace.root != Path(root):
-                raise OrganizerConflict("店铺空间或素材目录已切换，请刷新后操作")
-            workspace = organizer.workspace
-        body, mime = organizer.read_image(query["path"], max_width=int(width) if width else None,
-                                          workspace=workspace)
+        scope = query.get("scope")
+        if not scope:
+            raise OrganizerConflict("店铺空间或素材目录已切换，请刷新后操作")
+        organizer, _, _ = self._mount_organizer()
+        body, mime = organizer.read_scoped_image(query["path"], scope=scope,
+                                                  max_width=int(width) if width else None, strict=True)
         cache = "private, max-age=3600, immutable" if query.get("v") else "no-store"
         return body, mime, cache
 
@@ -538,27 +558,16 @@ class StudioWebServer:
             result["url"] = visual_url.replace("/console/runs/", "/console/report/", 1) if visual_url else None
             return result
         if action == "open_organizer":
-            focus = OrganizerServer._normalize_focus(folder=data.get("folder"), item_id=data.get("item_id"),
-                                                     module=data.get("module")) or {}
-            root = data.get("root")
-            if not root and focus.get("item_id"):
-                reader = self._reader(context)
-                try:
-                    task = reader.store.get_task(focus["item_id"])
-                finally:
-                    reader.close()
-                if task is not None:
-                    configured = context["settings"]["material_root"]
-                    candidate = Path(configured).expanduser().absolute() if configured else None
-                    material = task.material_dir
-                    root = str(candidate if candidate is not None and candidate.is_dir()
-                               and material.is_relative_to(candidate) else material.parent)
-                    focus["folder"] = material.name
-            args = {"root": root or self._organizer_root(context), **focus,
-                    "_expected_space": context["space_key"], "open_browser": False}
-            result = self._submit("open_organizer", **args)
-            url = "/" + ("#" + urlencode({key: value for key, value in focus.items() if value}) if focus else "")
-            return {"url": url, "root": result["root"]}
+            result = self._submit("open_organizer", _expected_space=supplied_space, open_browser=False,
+                                  root=data.get("root"), folder=data.get("folder"), item_id=data.get("item_id"),
+                                  module=data.get("module"))
+            focus = {key: value for key, value in result["focus"].items() if value}
+            message = ""
+            if result["focused_parent"]:
+                focus["parent"] = "1"
+                message = "已切换到该款所在的上级目录"
+            url = "/" + ("#" + urlencode(focus) if focus else "")
+            return {"url": url, "root": result["root"], "message": message}
         if action in ("import_upload", "catalog_import_upload"):
             args = {"filename": args["filename"], "content": _upload_bytes(data), "_expected_space": supplied_space}
         elif action == "import_path":
@@ -570,9 +579,6 @@ class StudioWebServer:
         elif action in ("resolve", "reset"):
             self._check_attention(action, context, data)
         elif action == "settings_save":
-            settings = args["settings"]
-            if "material_root" in settings and settings["material_root"]:
-                settings["material_root"] = self._organizer_root({"settings": settings})
             args["studio"] = True
         elif action == "confirm" and data.get("decision") == "submit":
             with self._event_lock:
@@ -584,8 +590,8 @@ class StudioWebServer:
                 raise ValueError(error)
         elif action == "start" and context["mode_info"]["driver"] == "fake" and data.get("scenario") is None:
             args["scenario"] = "success"
-        elif action == "export_report" and data.get("run_id") is not None:
-            run_directory(Path(context["mode_info"]["data_path"]) / "runs", data["run_id"])
+        elif action == "export_report":
+            args["studio"] = True
         result = self._submit(ALIASES.get(action, action), **args)
         if action == "precheck":
             result["groups"] = view.precheck_groups(result)
@@ -615,6 +621,8 @@ class StudioHandler(BaseHTTPRequestHandler):
         if not isinstance(body, bytes):
             body = json.dumps(body, ensure_ascii=False, default=_json_path).encode("utf-8")
         self.send_response(status)
+        if getattr(self, "_organizer_api", False):
+            self.send_header("X-Studio-Console", "/console")
         for name, value in (
                 ("Content-Type", mime), ("Content-Length", str(len(body))), ("Content-Security-Policy", csp),
                 ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"),
@@ -644,17 +652,15 @@ class StudioHandler(BaseHTTPRequestHandler):
 
     def _authenticated(self, post):
         headers = self.headers.get_all("X-Console-Token", []) + self.headers.get_all("X-Organizer-Token", [])
-        direct = len(headers) == 1 and _equal(headers[0], self.studio.token)
+        csrf_valid = len(headers) == 1 and _equal(headers[0], self.studio.token)
         cookies = self.headers.get_all("Cookie", [])
-        if not cookies:
-            return direct
-        if len(cookies) != 1 or len(headers) > 1 or (headers and not direct):
+        if len(cookies) != 1 or len(headers) > 1 or (headers and not csrf_valid):
             return False
         cookie = SimpleCookie()
         try:
             cookie.load(cookies[0])
             session = cookie.get(COOKIE)
-            return bool(session and _equal(session.value, self.studio.cookie) and (direct or not post))
+            return bool(session and _equal(session.value, self.studio.cookie) and (csrf_valid or not post))
         except (ValueError, TypeError, CookieError):
             return False
 
@@ -722,8 +728,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return
             query = parse_qs(parts.query, keep_blank_values=True, max_num_fields=24)
             path = unquote(parts.path, errors="strict")
+            self._organizer_api = path.startswith("/api/") and not path.startswith(CONSOLE_PREFIX)
             if not post and path == "/console" and "token" in query:
-                if set(query) == {"token"} and len(query["token"]) == 1 and self.studio.redeem_ticket(query["token"][0]):
+                if set(query) == {"token"} and len(query["token"]) == 1 and self.studio.redeem_ticket(query["token"][0], path):
                     self._reply(302, extra=(("Location", "/console"), ("Set-Cookie",
                         "{}={}; HttpOnly; SameSite=Strict; Path=/".format(COOKIE, self.studio.cookie))))
                 else:
@@ -742,6 +749,8 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._reply(403, {"error": sanitize(str(exc))})
         except OrganizerConflict as exc:
             self._reply(409, {"error": sanitize(str(exc))})
+        except TaskMaterialUnavailable as exc:
+            self._reply(400, {"error": str(exc)})
         except TimeoutError:
             self._reply(504, {"error": "等待本地后台超时，请查看当前状态后再操作"})
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:

@@ -275,7 +275,7 @@ class Engine:
         return checks
 
     async def run_batch(self, tasks=None, plan=None, scope="all", selected_ids=None, *,
-                        initial_gap=False, shop_name=None):
+                        initial_gap=False, shop_name=None, report_failure_is_warning=False):
         """唯一建议的运行入口；单链接也传 [task]，以共享锁和运行记录。
 
         scope 为 all/selected/failed/unfinished；已完成且指纹不变的模块总跳过。
@@ -393,18 +393,29 @@ class Engine:
                 # 停批告警在导出报告之前发出；通知的网络/日志异常不会中断收尾。
                 if status in ("attention", "stopped") and summary["reason"] in ("intervention", "systemic"):
                     await self._notify("stopped", summary, run_id)
+                report_path, visual_report_path, report_error = "", "", ""
                 try:
                     self.store.finish_run(run_id, finished_at=self.clock().isoformat(), status=status,
                                           elapsed_seconds=elapsed, verification_count=self._verification_count,
                                           stopped_reason=stopped_reason)
-                    directory = run_directory(self.run_dir, run_id)
-                    report_path = export_report(self.store, run_id, directory / "report.xlsx")
-                    visual_report_path = ""
+                    directory = None
                     try:
-                        visual_report_path = str(export_visual_report(self.store, run_id, directory))
+                        directory = run_directory(self.run_dir, run_id)
+                        report_path = str(export_report(self.store, run_id, directory / "report.xlsx"))
                     except Exception:
-                        await self._artifact_warning("visual_report_warning", run_id)
-                    await self._emit("batch_end", run_id, result=status, message=stopped_reason, report_path=str(report_path),
+                        if not report_failure_is_warning:
+                            raise
+                        report_error = "运行结束时 Excel 报告生成失败，可在历史批次中补导出。"
+                        await self._artifact_warning("report_warning", run_id)
+                    if directory is not None:
+                        try:
+                            visual_report_path = str(export_visual_report(self.store, run_id, directory))
+                        except Exception:
+                            visual_error = "验收画报生成失败，请查看本批 Excel 报告或运行日志。"
+                            if report_failure_is_warning:
+                                report_error = "；".join(filter(None, (report_error, visual_error)))
+                            await self._artifact_warning("visual_report_warning", run_id)
+                    await self._emit("batch_end", run_id, result=status, message=stopped_reason, report_path=report_path,
                                      visual_report_path=visual_report_path,
                                      elapsed_seconds=elapsed, verification_count=self._verification_count)
                 except BaseException:
@@ -412,10 +423,13 @@ class Engine:
                     raise
                 finally:
                     await self._notify("finished", summary, run_id)
-            return {"run_id": run_id, "status": status, "items": items, "report_path": str(report_path),
-                    "visual_report_path": visual_report_path,
-                    "reason": stopped_reason, "elapsed_seconds": elapsed, "verification_count": self._verification_count,
-                    "driver": "fake" if self.driver.is_fake else "real", "shop_name": confirmed_shop}
+            result = {"run_id": run_id, "status": status, "items": items, "report_path": report_path,
+                      "visual_report_path": visual_report_path, "reason": stopped_reason,
+                      "elapsed_seconds": elapsed, "verification_count": self._verification_count,
+                      "driver": "fake" if self.driver.is_fake else "real", "shop_name": confirmed_shop}
+            if report_error:
+                result["report_error"] = report_error
+            return result
 
     async def _skip_attention(self, task, run_id):
         unknown_stage = getattr(self, "_unknown_stage_items", {})

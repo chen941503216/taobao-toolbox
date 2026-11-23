@@ -9,6 +9,7 @@ const BATCH_BYTES = 15 * 1024 * 1024;
 let state = null, current = null, csrf = '', refreshSerial = 0, opSerial = 0;
 let pumping = false, refreshing = false, globalBusy = false, syncingTasks = false, errorVisible = false, cropSession = null, chartSession = null, chartReqSeq = 0, draggingModule = '';
 let displayOrder = [];
+let studioConsole = '', imageScopeProbe = null, expiredImageScope = '';
 let lastSyncError = '';
 const dialogFocus = new Map();
 const queue = [], drafts = new Map(), histories = new Map(), selections = new Map(), views = new Map(), recovering = new Set();
@@ -36,10 +37,30 @@ function swapNode(oldNode, newNode) {
   if (idx < 0) return;
   children[idx] = newNode; parent.replaceChildren(...children);
 }
+function reportImageScope(img) {
+  const {imageScope: scope, imageUrl: url} = img.dataset;
+  if (!studioConsole || !img.src || !scope || state?.scope !== scope || expiredImageScope === scope || imageScopeProbe) return;
+  imageScopeProbe = fetch(url, {credentials:'same-origin', cache:'no-store'}).then(response => {
+    if (response.status === 409 && state?.scope === scope) {
+      expiredImageScope = scope;
+      message('工作区已切换，请刷新页面。', true);
+    }
+  }).catch(() => {}).finally(() => { imageScopeProbe = null; });
+  return imageScopeProbe;
+}
+function setImageSource(img, url, thumbWidth = null) {
+  if (typeof url !== 'string' || !url.startsWith('/image?')) return;
+  const scope = state?.scope;
+  const scoped = url + (scope ? '&scope=' + encodeURIComponent(scope) : '') + (thumbWidth ? '&w=' + thumbWidth : '');
+  if (!img.dataset.imageUrl) img.addEventListener('error', () => reportImageScope(img));
+  img.dataset.imageScope = scope || '';
+  img.dataset.imageUrl = scoped;
+  img.src = scoped;
+}
 function image(info, thumbWidth = 320, eager = false) {
   const n = el('img');
   n.draggable = false;
-  if (typeof info.url === 'string' && info.url.startsWith('/image?')) n.src = thumbWidth ? info.url + '&w=' + thumbWidth : info.url;
+  setImageSource(n, info.url, thumbWidth);
   n.alt = info.name; n.decoding = 'async'; n.loading = eager ? 'eager' : 'lazy'; return n;
 }
 function key(folder, module, scope = state.scope) { return JSON.stringify([scope, folder, module]); }
@@ -52,6 +73,7 @@ async function api(action, data = null, target = null) {
   const options = {credentials:'same-origin', headers:{}};
   if (data !== null) { options.method = 'POST'; options.headers = {'Content-Type':'application/json','X-Organizer-Token':target ? target.token : csrf}; options.body = JSON.stringify(data); }
   const response = await fetch('/api/' + action, options);
+  if (response.headers?.get('X-Studio-Console') === '/console') showStudioNavigation();
   const result = await response.json();
   if (!response.ok) { const error = new Error(result.error || '本地请求失败'); error.status = response.status; throw error; }
   return result;
@@ -244,23 +266,33 @@ function consumeUrlFocus() {
   }
   return parsed;
 }
+function showStudioNavigation() {
+  studioConsole = '/console';
+  if ($('studio-nav')) $('studio-nav').hidden = false;
+}
 function resolveFocusTarget(result, focus) {
   if (!focus || !result || !Array.isArray(result.items)) return null;
   const items = result.items.filter(r => !r.error);
-  const row = (focus.folder && items.find(r => r.folder_name === focus.folder))
-    || (focus.item_id && items.find(r => r.item_id === focus.item_id))
-    || (focus.folder ? items.find(r => r.folder_name.endsWith('_' + focus.folder) || r.folder_name === focus.item_id) : null)
-    || null;
-  const mod = focus.module && MODULES.includes(focus.module) ? focus.module : '';
-  return (row || mod) ? {row, module: mod} : null;
+  const byId = focus.item_id ? items.filter(r => r.item_id === focus.item_id) : [];
+  const row = items.find(r => focus.folder && r.folder_name === focus.folder &&
+    (!focus.item_id || !r.item_id || r.item_id === focus.item_id)) || (byId.length === 1 ? byId[0] : null);
+  const module = MODULES.includes(focus.module) ? focus.module : '';
+  const missing = !row && (focus.folder || focus.item_id);
+  return {row, module, missing, parent: focus.parent === '1'};
+}
+function showFocusedItem(focused) {
+  if (!focused) return;
+  if (focused.missing) {
+    message('未在当前素材根目录找到目标款（' + focused.missing + '），请检查目录结构或重名冲突。', true);
+  } else if (focused.module && current) {
+    const box = jumpToModule(focused.module, true);
+    highlightSkippedDetail(box, focused.module);
+  }
 }
 function applyState(result, selectName = current && current.folder_name) {
   drafts.clear(); histories.clear(); selections.clear(); if (!state || state.scope !== result.scope) views.clear();
   state = result; csrf = result.csrf_token;
-  if ($('studio-nav')) {
-    $('studio-nav').hidden = result.console_url !== '/console';
-    $('nav-console').textContent = '主控台';
-  }
+  if (result.console_url === '/console') showStudioNavigation();
   const focus = consumeUrlFocus() || result.initial_focus || null;
   const focused = resolveFocusTarget(result, focus);
   displayOrder = result.items.map(row => {
@@ -268,12 +300,11 @@ function applyState(result, selectName = current && current.folder_name) {
       MODULES.some(module => moduleVisualState(row, module) === 'warn') ? 2 : isItemReady(row) ? 3 : 4;
     return {folder: row.folder_name, priority};
   }).sort((a, b) => a.priority - b.priority).map(entry => entry.folder);
-  current = (focused && focused.row) || (selectName && result.items.find(r => r.folder_name === selectName && !r.error)) || result.items.find(r => !r.error) || null;
+  current = focused?.missing ? null : focused?.row ||
+    (selectName && result.items.find(r => r.folder_name === selectName && !r.error)) || result.items.find(r => !r.error) || null;
   renderHeader(); renderItems(); if (current) renderItem(true); else $('workspace').replaceChildren(el('div','从左侧选择一款，开始整理。','empty'));
-  if (focused && focused.module && current) {
-    const box = jumpToModule(focused.module, true);
-    highlightSkippedDetail(box, focused.module);
-  }
+  showFocusedItem(focused);
+  return focused;
 }
 async function refresh() {
   if (queue.length) throw new Error('请等待自动保存与导入完成后刷新。');
@@ -281,7 +312,9 @@ async function refresh() {
   refreshing = true;
   try {
     const result = await api('state?fast=1'); if (serial !== refreshSerial) return;
-    applyState(result); message(`已刷新 ${result.items.length} 款。调序自动保存，整理完成后同步任务。`);
+    const focused = applyState(result);
+    if (focused?.parent && !focused.missing) message('已切换到该款所在的上级目录：' + result.root);
+    else if (!focused?.missing) message(`已刷新 ${result.items.length} 款。调序自动保存，整理完成后同步任务。`);
   } finally { if (serial === refreshSerial) refreshing = false; }
 }
 function isItemReady(row) {
@@ -441,7 +474,7 @@ function placeWithOptimism(target, assignments) {
           if (a.replace_file) {
             const existing = Array.from(box.querySelectorAll('.slots [data-filename]')).find(n => n.dataset.filename === a.replace_file);
             const img = existing && existing.querySelector('img');
-            if (img && typeof info.url === 'string' && info.url.startsWith('/image?')) img.src = info.url + '&w=320';
+            if (img) setImageSource(img, info.url, 320);
           } else if (emptyIdx < empties.length) {
             empties[emptyIdx++].replaceChildren(image(info, 320, true));
           }
@@ -1548,7 +1581,7 @@ async function loadChartOcr(forceOcr) {
     $('chart-review-jin').checked = actualJin;
     session.appliedJinToKg = actualJin;
     session.unitDirty = false;
-    if (res.screenshot_url) $('chart-review-image').src = res.screenshot_url;
+    setImageSource($('chart-review-image'), res.screenshot_url);
     $('chart-review-selection').textContent = res.from_saved && res.approved
       ? '已加载上次审核通过的尺码表；可直接修改并重新保存，或点「重新识别」。'
       : session.suspectSet.size
@@ -1581,14 +1614,14 @@ function openChartReview(row) {
     dirty: false, busy: true, saving: false, stale: false,
     appliedJinToKg: false, unitDirty: false,
   };
-  $('chart-review-image').src = file.url || '';
+  setImageSource($('chart-review-image'), file.url);
   $('chart-review-table-wrap').replaceChildren();
   $('chart-review-error').textContent = '';
   syncChartDialogButtons();
   $('chart-review-dialog').showModal();
   return loadChartOcr(false);
 }
-function openLightbox(info) { dialogFocus.set('lightbox-dialog',document.activeElement); const n = $('lightbox-image'); n.src = info.url; n.alt = info.name; $('lightbox-dialog').showModal(); }
+function openLightbox(info) { dialogFocus.set('lightbox-dialog',document.activeElement); const n = $('lightbox-image'); setImageSource(n, info.url); n.alt = info.name; $('lightbox-dialog').showModal(); }
 let splitSession = null;
 function formatSplitMessage(res) {
   const s = (res && res.split_summary) || {};
@@ -1619,7 +1652,7 @@ async function openSplitPreview(target, filename) {
   $('split-confirm').disabled = true;
   image.onload = () => { if (splitSession?.preview === preview) $('split-confirm').disabled = false; };
   image.onerror = () => { if (splitSession?.preview === preview) status.textContent = '原图加载失败，请重新打开。'; };
-  image.src = preview.url;
+  setImageSource(image, preview.url);
   dialog.showModal();
 }
 $('split-confirm').addEventListener('click', () => run(async () => {
@@ -1640,7 +1673,7 @@ function openCrop(target, info) {
   const n = $('crop-image'); cropSession = {target:Object.freeze({...target,module:'size_chart'}),info,ready:false,start:null,box:null}; $('crop-full').disabled = true; $('crop-confirm').disabled = true; $('crop-selection').hidden = true; $('crop-hint').textContent = '正在加载原图…';
   n.onload = () => { if (!cropSession || cropSession.info !== info) return; cropSession.ready = n.naturalWidth >= 8 && n.naturalHeight >= 8; $('crop-full').disabled = !cropSession.ready; $('crop-hint').textContent = cropSession.ready ? '拖拽框选尺码区域。' : '图片尺寸太小，无法提取。'; };
   n.onerror = () => { if (cropSession) { cropSession.ready = false; $('crop-full').disabled = true; $('crop-confirm').disabled = true; $('crop-hint').textContent = '原图加载失败，请重新打开。'; } };
-  n.src = info.url; $('crop-dialog').showModal();
+  setImageSource(n, info.url); $('crop-dialog').showModal();
 }
 $('crop-full').addEventListener('click', () => run(async () => {
   if (!cropSession?.ready) return;
@@ -1960,12 +1993,12 @@ $('sync-live-skus').addEventListener('click',() => { closeHeaderMenus(); return 
 }); });
 $('catalog-sync').addEventListener('click',() => { closeHeaderMenus(); return run(async () => { const r = await globalWrite('catalog_sync'); message(`本店索引已同步 ${r.imported} 个宝贝。\n${(r.warnings || []).join('\n')}`); }); });
 if ($('nav-console')) $('nav-console').addEventListener('click', () => {
-  if (state?.console_url !== '/console') return;
+  if (!studioConsole) return;
   if (queue.length || syncingTasks || globalBusy) {
     message('请等待整理操作、保存和同步完成后返回主控台。', true);
     return;
   }
-  window.location.assign(state.console_url);
+  window.location.assign(studioConsole);
 });
 $('sync-tasks').addEventListener('click',() => { closeHeaderMenus(); return run(syncTasks); });
 $('clear-conflict').addEventListener('click',() => run(async () => { if (confirm('确认已逐项核对冲突路径、正式素材与 .originals/ 留底？解除锁定不会自动修复磁盘文件。')) { await globalWrite('clear_conflict'); errorVisible = false; message('已解除冲突锁定，请重新预检。'); } }));
@@ -1982,9 +2015,6 @@ window.addEventListener('hashchange', () => {
   if (focused.row && (!current || current.folder_name !== focused.row.folder_name)) {
     selectItem(focused.row);
   }
-  if (focused.module && current) {
-    const box = jumpToModule(focused.module, true);
-    highlightSkippedDetail(box, focused.module);
-  }
+  showFocusedItem(focused);
 });
 run(refresh);

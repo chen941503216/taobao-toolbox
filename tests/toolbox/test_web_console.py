@@ -1,11 +1,13 @@
 """Studio exercises the original service on loopback with isolated data and drivers."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 import json
 from pathlib import Path
+from threading import Event
 import time
 from unittest.mock import Mock
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 from zipfile import ZipFile
 
 import pytest
@@ -45,8 +47,9 @@ class Client:
         finally:
             connection.close()
 
-    def redeem(self):
-        status, headers, content = self.request("/console?" + urlencode({"token": self.studio.token}))
+    def redeem(self, url=None):
+        parts = urlsplit(url or self.studio.bootstrap_url)
+        status, headers, content = self.request(parts.path + "?" + parts.query)
         assert status == 302 and content == b""
         self.cookie = headers["Set-Cookie"].split(";", 1)[0]
         return headers
@@ -106,16 +109,24 @@ def material(tmp_path, item=ITEM, chart=False):
 def test_loopback_origin_session_and_one_use_bootstrap(factory):
     _, client = factory()
     token = client.studio.token
-    bootstrap = "/console?" + urlencode({"token": token})
+    first = client.studio.bootstrap_url
+    second = client.studio.mint_bootstrap_url("#organizer")
+    assert first != second and urlsplit(second).fragment == "organizer"
+    bootstrap = "/console?" + urlsplit(first).query
+    ticket = parse_qs(urlsplit(first).query)["token"][0]
+    assert ticket not in (token, client.studio.cookie)
     for header in ({"Host": "localhost:1"}, {"Origin": "https://example.invalid"},
                    {"Referer": "http://127.0.0.1:2/console"}, {"Sec-Fetch-Site": "same-site"},
                    {"Sec-Fetch-Site": "cross-site"}):
         assert client.request(bootstrap, headers=header)[0] == 403
+    assert client.request("/?token=" + ticket)[0] == 403
     assert client.request("/console?token=wrong")[0] == 403
+    assert client.request("/console?token=" + token)[0] == 403
     assert client.request("/console")[0] == 403
-    headers = client.redeem()
-    assert headers["Location"] == "/console" and token not in str(headers)
+    headers = client.redeem(first)
+    assert headers["Location"] == "/console" and token not in str(headers) and ticket not in str(headers)
     assert all(key in headers["Set-Cookie"] for key in (COOKIE, "HttpOnly", "SameSite=Strict", "Path=/"))
+    assert client.redeem(second)["Location"] == "/console"
     assert client.request(bootstrap)[0] == 403
     assert client.request("/console")[0] == 200
     for name, value in {"Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff",
@@ -128,33 +139,63 @@ def test_loopback_origin_session_and_one_use_bootstrap(factory):
         assert client.request(route, method="POST", payload={}, authenticated=False)[0] == 403
         assert client.request(route, method="POST", payload={}, headers={"X-Console-Token": "wrong"})[0] == 403
         assert client.request(route, method="POST", payload={}, headers={"Cookie": COOKIE + "=fake"})[0] == 403
+    for header in ("X-Console-Token", "X-Organizer-Token"):
+        for authenticated in (False, True):
+            assert client.request("/api/console/state", authenticated=authenticated, headers={header: ticket})[0] == 403
+            headers = {header: ticket}
+            if authenticated:
+                headers["Cookie"] = client.cookie
+            assert client.request("/api/console/pause", method="POST", payload={}, authenticated=False, headers=headers)[0] == 403
+        assert client.request("/api/console/pause", method="POST", payload={}, authenticated=False,
+                              headers={header: token})[0] == 403
     assert client.request("/api/console/pause", method="POST", payload={}, authenticated=False,
-                          headers={"X-Organizer-Token": token})[0] == 200
+                          headers={"Cookie": client.cookie})[0] == 403
+    assert client.request("/api/console/pause", method="POST", payload={},
+                          headers={"X-Organizer-Token": token})[0] == 403
+    assert client.request("/api/console/pause", method="POST", payload={}, authenticated=False,
+                          headers={"Cookie": client.cookie, "X-Organizer-Token": token})[0] == 200
     assert client.request("/console/runs/run-old/%2e%2e/%2e%2e/settings.json")[0] == 403
     assert client.request("/console/runs/run-old/%2e%2e%5csettings.json")[0] == 403
     assert client.request("/console/runs/run-old/arbitrary.html")[0] == 403
-    second = client.studio.bootstrap_url.split("?", 1)[1]
-    assert token not in second and client.request("/console?" + second)[0] == 302
+
+
+def test_bootstrap_tickets_are_bounded_expire_and_redeem_atomically(factory, monkeypatch):
+    from toolbox.gui import web_console
+
+    _, client = factory()
+    now = [100.0]
+    monkeypatch.setattr(web_console, "monotonic", lambda: now[0])
+    tickets = ["/console?" + urlsplit(client.studio.bootstrap_url).query for _ in range(33)]
+    assert len(set(tickets)) == 33
+    assert client.request(tickets[0])[0] == 403
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = pool.map(client.request, [tickets[1]] * 2)
+        assert sorted(result[0] for result in results) == [302, 403]
+    now[0] += 180
+    assert client.request(tickets[-1])[0] == 403
+    assert client.redeem()["Location"] == "/console"
 
 
 def test_organizer_single_origin_and_revision(web, tmp_path):
     service, client = web
     code, headers, _ = client.request("/")
     assert code == 302 and headers["Location"] == "/console#need-material-root"
-    assert "素材根目录" in client.request("/api/state")[2]["error"]
+    code, headers, error = client.request("/api/state")
+    assert code == 400 and headers["X-Studio-Console"] == "/console" and "素材根目录" in error["error"]
     root, folder = material(tmp_path)
     settings = client.post("settings_save", settings={"material_root": str(root)})
     assert settings["material_root"] == str(root)
+    client.post("add", item_id=ITEM, material_dir=str(folder))
     result = client.post("open_organizer", folder=folder.name, item_id=ITEM, module="images_11")
     assert result["url"].startswith("/#folder=") and "&module=images_11" in result["url"]
     assert service._organizer.port is None
     assert client.request("/")[0] == 200
     code, _, state = client.request("/api/state?fast=1")
     assert code == 200 and state["console_url"] == "/console" and state["csrf_token"] == client.studio.token
-    assert state["initial_focus"]["item_id"] == ITEM
+    assert "initial_focus" not in state  # Web focus belongs to the calling tab's fragment.
     row = state["items"][0]
     image_path = row["modules"]["images_11"]["files"][0]["relpath"]
-    query = urlencode({"path": folder.name + "/" + image_path, "w": 160, "v": "1"})
+    query = urlencode({"path": folder.name + "/" + image_path, "w": 160, "v": "1", "scope": state["scope"]})
     code, headers, data = client.request("/image?" + query)
     assert code == 200 and data and "immutable" in headers["Cache-Control"]
     assert client.request("/image?" + query.replace("w=160", "w=321"))[0] == 400
@@ -165,6 +206,131 @@ def test_organizer_single_origin_and_revision(web, tmp_path):
     assert client.request("/api/bind", method="POST", payload=dict(payload, expected_revision=row["revision"]))[0] == 200
     assert client.request("/api/sync_tasks", method="POST", payload={"scope": state["scope"]})[2]["imported"] == 1
     assert client.state()["tasks"][0]["note"] == "已修正"
+
+
+def test_organizer_get_mount_is_readonly_and_preserves_precheck(web, tmp_path):
+    service, client = web
+    root, folder = material(tmp_path)
+    other_root = tmp_path / "活动素材"
+    other_item = other_root / (OTHER + "_待归位")
+    scatter = other_item / "商品图"
+    scatter.mkdir(parents=True)
+    for index in range(1, 6):
+        Image.new("RGB", (300, 300), (index, 20, 200)).save(scatter / "{}.jpg".format(index))
+    client.post("scan", root=str(root))
+    assert client.request("/api/state")[0] == 200  # Mount a different root first.
+    client.post("settings_save", settings={"material_root": str(other_root)})
+    receipt = client.post("precheck", plan=plan())
+    precheck = service._precheck
+    before = {path.relative_to(other_root): path.read_bytes() for path in other_root.rglob("*") if path.is_file()}
+    settings = service.root_path / "settings.json"
+    settings_stat = settings.stat()
+    assert not (service.data_path / "catalog_cache.json").exists()
+
+    assert client.request("/")[0] == 200
+    code, _, state = client.request("/api/state?fast=1")
+    assert code == 200 and state["root"] == str(other_root)
+    image = "/image?" + urlencode({"path": other_item.name + "/商品图/1.jpg", "w": 160, "scope": state["scope"]})
+    assert client.request(image)[0] == 200
+    assert client.request("/api/batch_auto_organize")[0] == 400
+    assert {path.relative_to(other_root): path.read_bytes() for path in other_root.rglob("*") if path.is_file()} == before
+    assert not (other_item / "主图1x1").exists()
+    assert not (service.data_path / "catalog_cache.json").exists()
+    assert not (service.data_path / "thumb_cache").exists()
+    assert settings.stat().st_mtime_ns == settings_stat.st_mtime_ns
+    assert service._precheck is precheck and client.state()["precheck_token"] == receipt["token"]
+    assert (folder / "主图1x1" / "1.jpg").is_file()
+
+    client.post("open_organizer")
+    assert client.state()["precheck_token"] is None
+    assert (service.data_path / "catalog_cache.json").is_file()
+    assert (other_item / "主图1x1" / "1.jpg").is_file()
+
+
+def test_organizer_root_validation_and_nested_task_focus(web, tmp_path):
+    service, client = web
+    root, direct = material(tmp_path)
+    _, nested = material(root / "活动", OTHER)
+    client.post("settings_save", settings={"material_root": str(root)})
+    client.post("add", item_id=ITEM, material_dir=str(direct))
+    client.post("add", item_id=OTHER, material_dir=str(nested))
+    bad = str(direct / "..")
+    for action, args in (("settings_save", {"settings": {"material_root": bad}}),
+                         ("scan", {"root": bad}), ("open_organizer", {"root": bad})):
+        assert ".." in client.post(action, status=400, **args)["error"]
+    link = tmp_path / "素材链接"
+    link.symlink_to(root, target_is_directory=True)
+    for action, args in (("settings_save", {"settings": {"material_root": str(link)}}),
+                         ("scan", {"root": str(link)}), ("open_organizer", {"root": str(link)})):
+        assert "符号链接" in client.post(action, status=400, **args)["error"]
+    same = client.post("open_organizer", item_id=ITEM)
+    assert same["root"] == str(root) and not same["message"]
+    selected = client.post("open_organizer", item_id=OTHER, folder=direct.name, module="images_11")
+    focus = parse_qs(urlsplit(selected["url"]).fragment)
+    assert selected["root"] == str(nested.parent) and "上级目录" in selected["message"]
+    assert focus == {"folder": [nested.name], "item_id": [OTHER], "module": ["images_11"], "parent": ["1"]}
+    assert [row["folder_name"] for row in client.request("/api/state")[2]["items"]] == [nested.name]
+
+    nested.rename(nested.with_name("已移动"))
+    error = client.post("open_organizer", status=400, item_id=OTHER)["error"]
+    assert OTHER in error and str(nested) in error
+    client.post("settings_save", settings={"material_root": ""})
+    for route in ("/api/state", "/api/item?folder_name=missing"):
+        code, headers, body = client.request(route)
+        assert code == 400 and headers["X-Studio-Console"] == "/console" and "素材根目录" in body["error"]
+    assert service._organizer.workspace.root == nested.parent
+
+
+def test_store_switch_disposes_a_removed_organizer_root(web, tmp_path):
+    service, client = web
+    root, _ = material(tmp_path)
+    client.post("settings_save", settings={"material_root": str(root)})
+    assert client.request("/api/state")[0] == 200
+    organizer = service._organizer
+    root.rename(root.with_name("已移动"))
+    client.post("mode_switch", driver="real", confirmed=True)
+    assert service._organizer is None and organizer._closed
+    assert client.state()["mode_info"]["driver"] == "real"
+    status, headers, _ = client.request("/api/state")
+    assert status == 400 and headers["X-Studio-Console"] == "/console"
+
+
+def test_organizer_image_scope_blocks_same_name_after_switch(web, tmp_path):
+    _, client = web
+    root_a, folder_a = material(tmp_path / "a")
+    root_b, folder_b = material(tmp_path / "b")
+    source = folder_b / "主图1x1" / "1.jpg"
+    Image.new("RGB", (64, 64), "blue").save(source)
+    query = "/image?" + urlencode({"path": folder_a.name + "/主图1x1/1.jpg", "v": "1"})
+    client.post("settings_save", settings={"material_root": str(root_a)})
+    scope_a = client.request("/api/state")[2]["scope"]
+    assert client.request(query + "&scope=" + scope_a)[2] == (folder_a / "主图1x1" / "1.jpg").read_bytes()
+    client.post("settings_save", settings={"material_root": str(root_b)})
+    for route in (query, query + "&scope=" + scope_a):
+        code, _, result = client.request(route)
+        assert code == 409 and "切换" in result["error"]
+    scope_b = client.request("/api/state")[2]["scope"]
+    assert scope_b != scope_a and client.request(query + "&scope=" + scope_b)[2] == source.read_bytes()
+    code, headers, _ = client.request("/api/state?scope=" + scope_a)
+    assert code == 409 and headers["X-Studio-Console"] == "/console"
+
+    from toolbox.organizer.server import OrganizerServer
+    standalone = OrganizerServer(root_b, tmp_path / "standalone")
+    try:
+        connection = HTTPConnection("127.0.0.1", standalone.port, timeout=5)
+        try:
+            for suffix, code in (("", 200), ("&scope=" + standalone.scope, 200), ("&scope=" + scope_a, 409)):
+                connection.request("GET", query + suffix, headers={"X-Organizer-Token": standalone.token})
+                response = connection.getresponse()
+                assert response.status == code
+                if code == 200:
+                    assert response.read() == source.read_bytes()
+                else:
+                    assert "切换" in json.loads(response.read())["error"]
+        finally:
+            connection.close()
+    finally:
+        standalone.close()
 
 
 def test_mode_shop_history_and_real_pacing(web, tmp_path):
@@ -274,6 +440,7 @@ def test_attention_before_and_after_submission_and_reports(web, tmp_path):
             client.post("resolve", status=400, outcome="saved", source_run_id=row["source_run_id"], **args)
         else:
             assert row["unresolved"] and row["source_run_id"]
+            assert state["tasks"][0]["tag"] == "attention" and state["tasks"][0]["attention"]
             client.post("resolve", status=400, outcome="not_saved", **args)
             client.post("resolve", status=400, outcome="not_saved", source_run_id="wrong", **args)
             client.post("reset", status=400, modules=["images_11"], **args)
@@ -286,6 +453,141 @@ def test_attention_before_and_after_submission_and_reports(web, tmp_path):
             assert "attachment" in client.request(run["xlsx_url"])[1]["Content-Disposition"]
             client.post("mode_switch", driver="real", confirmed=True)
             assert client.request(run["url"].split("#", 1)[0])[0] == 400
+
+
+@pytest.mark.parametrize("driver", ["fake", "real"])
+def test_zero_runnable_receipt_is_rejected_before_acceptance(factory, tmp_path, driver):
+    service, client = factory()
+    client.redeem()
+    if driver == "real":
+        client.post("mode_switch", driver="real", confirmed=True)
+    _, folder = material(tmp_path)
+    (folder / "主图1x1" / "1.jpg").write_bytes(b"not an image")
+    client.post("add", item_id=ITEM, material_dir=str(folder))
+    chosen = plan()
+    receipt = client.post("precheck", plan=chosen)
+    assert receipt["summary"] == {"runnable": 0, "skipped": 0, "invalid": 1, "total": 1}
+    error = client.post("start", status=400, plan=chosen, precheck_token=receipt["token"])["error"]
+    assert "没有可运行链接" in error
+    state = client.state()
+    assert not service.is_running and not state["running"] and not state["latest_attention"]
+    assert not state["last_run_result"] and not state["runs"]
+    assert service._engine.driver.count("open") == 0
+    events = client.request("/api/console/events?since=0")[2]["events"]
+    assert not {"run_accepted", "selfcheck_confirmation", "attention"} & {event["type"] for event in events}
+
+
+@pytest.mark.parametrize("failure", ["summary", "excel"])
+def test_report_failure_preserves_committed_batch_and_can_export(web, tmp_path, monkeypatch, failure):
+    from toolbox.engine import runner
+    from toolbox.gui import service as service_module
+
+    service, client = web
+    _, folder = material(tmp_path)
+    client.post("add", item_id=ITEM, material_dir=str(folder))
+    chosen = plan("auto")
+    receipt = client.post("precheck", plan=chosen)
+
+    def fail(*args, **kwargs):
+        raise OSError("离线报告错误")
+
+    with monkeypatch.context() as patches:
+        if failure == "summary":
+            patches.setattr(service_module, "report_data", fail)
+        else:
+            patches.setattr(runner, "export_report", fail)
+        assert client.post("start", plan=chosen, precheck_token=receipt["token"], confirm_auto=True)["accepted"]
+        state = client.until(lambda value: not value["running"] and value["last_run_result"])
+    result = state["last_run_result"]
+    assert result["status"] == "completed" and result["items"][0]["status"] == "done"
+    assert ("批次汇总" if failure == "summary" else "Excel") in result["report_error"]
+    assert not state["latest_attention"] and not state["attention_message"] and not state["attention_rows"]
+    assert service._engine.driver.count("submit", ITEM) == 1
+    events = {event["type"] for event in client.request("/api/console/events?since=0")[2]["events"]}
+    assert {"run_finished", "report_warning"} <= events and "attention" not in events
+    with StateStore(service.db_path, readonly=True) as store:
+        assert store.get_run(result["run_id"])["status"] == "completed"
+        assert store.get_module(ITEM, "images_11")["status"] == "done"
+
+    if failure == "excel":
+        assert not state["runs"][0]["xlsx_url"]
+        export = client.post("export_report", run_id=result["run_id"], path=None)
+        assert Path(export["path"]) == service.data_path / "runs" / result["run_id"] / "report.xlsx"
+        refreshed = client.state()["runs"][0]
+        status, headers, data = client.request(refreshed["xlsx_url"])
+        assert status == 200 and "attachment" in headers["Content-Disposition"] and data.startswith(b"PK")
+        assert Path(service.submit("export").result(timeout=5)["path"]) == service.data_path / "reports" / (
+            result["run_id"] + ".xlsx")
+        assert client.post("export_report", path=str(tmp_path / "指定.xlsx"))["path"] == str(tmp_path / "指定.xlsx")
+
+
+def test_stop_releases_item_confirmation_and_does_not_open_next_item(web, tmp_path):
+    service, client = web
+    root, first = material(tmp_path)
+    _, second = material(tmp_path, OTHER)
+    client.post("scan", root=str(root))
+    chosen = plan("confirm")
+    receipt = client.post("precheck", plan=chosen)
+    assert client.post("start", plan=chosen, precheck_token=receipt["token"])["accepted"]
+    pending = client.until(lambda value: value["active_item_confirmation"])["active_item_confirmation"]
+    assert pending["evidence"]["item_id"] == ITEM
+    assert service._organizer is None
+    assert client.request("/api/state")[0] == 200  # First mount is safe while the batch owns the engine.
+    assert client.post("stop") == {"action": "stop"}
+    stopped = client.until(lambda value: not value["running"] and value["last_run_result"])
+    assert stopped["last_run_result"]["status"] == "stopped" and not stopped["active_item_confirmation"]
+    assert not stopped["latest_attention"] and not stopped["attention_message"]
+    assert service._engine.driver.count("submit") == 0 and service._engine.driver.count("open", OTHER) == 0
+    assert service._confirmation is None
+    assert first.is_dir() and second.is_dir()
+
+
+def test_all_runtime_scopes_use_the_engine_and_receipt(web, tmp_path):
+    service, client = web
+    third = "123456789003"
+    for item_id in (ITEM, OTHER, third):
+        _, folder = material(tmp_path, item_id)
+        client.post("add", item_id=item_id, material_dir=str(folder))
+    chosen = plan("auto")
+    selected = client.post("precheck", plan=chosen, scope="selected", selected_ids=[ITEM])
+    client.post("start", plan=chosen, scope="selected", selected_ids=[ITEM], precheck_token=selected["token"], confirm_auto=True)
+    completed = client.until(lambda value: not value["running"] and value["last_run_result"])["last_run_result"]
+    assert completed["items"][0]["status"] == "done"
+    rejected = client.post("precheck", plan=chosen, scope="selected", selected_ids=[ITEM])
+    assert rejected["summary"]["runnable"] == 0 and rejected["summary"]["skipped"] == 1
+    error = client.post("start", status=400, plan=chosen, scope="selected", selected_ids=[ITEM],
+                        precheck_token=rejected["token"], confirm_auto=True)["error"]
+    assert "没有可运行链接" in error and len(client.state()["runs"]) == 1
+    with StateStore(service.db_path) as store:
+        run = store.start_run(chosen, driver="fake")
+        store.record_item(run, third, "failed", submission_started=False)
+        store.finish_run(run, status="failed")
+    expected = {"all": [ITEM, OTHER, third], "unfinished": [OTHER, third], "failed": [third], "selected": [OTHER]}
+    for scope, ids in expected.items():
+        receipt = client.post("precheck", plan=chosen, scope=scope, selected_ids=[OTHER] if scope == "selected" else [])
+        assert receipt["scope"] == scope and [row["item_id"] for row in receipt["items"]] == ids
+    invalid = client.post("start", status=400, plan=chosen, scope="unfinished", precheck_token=receipt["token"], confirm_auto=True)
+    assert "重新预检" in invalid["error"]
+    for scope in ("failed", "unfinished"):
+        receipt = client.post("precheck", plan=chosen, scope=scope)
+        client.post("start", plan=chosen, scope=scope, precheck_token=receipt["token"], confirm_auto=True)
+        after = client.until(lambda value: not value["running"] and value["last_run_result"]
+                             and value["last_run_result"]["run_id"] != completed["run_id"])
+        completed = after["last_run_result"]
+        assert [row["item_id"] for row in completed["items"]] == ([third] if scope == "failed" else [OTHER])
+
+
+def test_legacy_unknown_stage_projects_the_attention_tag(web, tmp_path):
+    service, client = web
+    _, folder = material(tmp_path)
+    client.post("add", item_id=ITEM, material_dir=str(folder))
+    with StateStore(service.db_path) as store:
+        run = store.start_run(plan(), driver="fake")
+        store.record_item(run, ITEM, "attention", error_type="captcha")
+        store.finish_run(run, status="attention")
+    state = client.state()
+    assert state["attention_rows"][0]["stage_unknown"]
+    assert state["tasks"][0]["tag"] == "attention" and state["tasks"][0]["attention"]
 
 
 def test_ocr_import_settings_and_diagnostics(factory, tmp_path):
@@ -343,29 +645,45 @@ def test_desktop_entry_modes(monkeypatch):
     classic.assert_called_once_with(root, engine)
     assert app.main([]) == 0
     studio.assert_called_once_with(root, engine, open_browser=True)
+    studio.return_value.close.assert_called_once()
     assert app.main(["--no-browser"]) == 0
     assert studio.call_args.kwargs == {"open_browser": False}
+    root.mainloop.side_effect = RuntimeError("主循环中断")
+    with pytest.raises(RuntimeError, match="主循环中断"):
+        app.main([])
+    assert studio.return_value.close.call_count == 3
+    root.mainloop.side_effect = None
     monkeypatch.setenv("TOOLBOX_GUI_CLASSIC", "1")
     assert app.main([]) == 0 and classic.call_count == 2
 
 
-def test_launcher_opens_and_hands_off(monkeypatch, service_factory):
-    class Widget(Mock):
-        pass
-
+@pytest.fixture
+def launcher_widgets(monkeypatch):
     root = Mock()
     root.winfo_children.return_value = [Mock()]
-    opener = Mock(return_value=True)
     monkeypatch.setattr(app, "configure_display", Mock())
-    monkeypatch.setattr(app.tk, "StringVar", lambda **_: Widget())
+    monkeypatch.setattr(app.tk, "StringVar", lambda **_: Mock())
     for name in ("Frame", "Label", "Button"):
-        monkeypatch.setattr(app.ttk, name, lambda *_, **kw: Widget())
+        monkeypatch.setattr(app.ttk, name, lambda *_, **kw: Mock())
+    return root
+
+
+def test_launcher_opens_and_hands_off(monkeypatch, service_factory, launcher_widgets):
+    root = launcher_widgets
+    opener = Mock(return_value=True)
     classic = Mock()
     monkeypatch.setattr(app, "ToolboxApp", classic)
     service = service_factory()
     launcher = app.StudioLauncherApp(root, service, browser_opener=opener)
     launcher._poll()
-    assert opener.call_args.args[0].startswith(launcher.studio.base_url + "/console?token=")
+    first = opener.call_args.args[0]
+    assert first.startswith(launcher.studio.base_url + "/console?token=")
+    launcher.open_console("#organizer")
+    second = opener.call_args.args[0]
+    assert urlsplit(first).query != urlsplit(second).query and urlsplit(second).fragment == "organizer"
+    client = Client(launcher.studio)
+    client.redeem(first)
+    client.redeem(second)
     service.submit("mode_switch", driver="real", confirmed=True).result(timeout=5)
     launcher.request_classic()
     launcher.handoff.result(timeout=5)
@@ -373,3 +691,70 @@ def test_launcher_opens_and_hands_off(monkeypatch, service_factory):
     classic.assert_called_once_with(root, service, initial_ready=launcher.handoff)
     assert launcher.handoff.result()["driver"] == "real"
     assert launcher.studio._closed.is_set() and not service.is_closed
+
+
+@pytest.mark.parametrize("transition", ["request_close", "request_classic"])
+def test_picker_single_flight_and_transition_drains_http(monkeypatch, service_factory, launcher_widgets, transition):
+    root, service = launcher_widgets, service_factory()
+    monkeypatch.setattr(app, "ToolboxApp", Mock())
+    native = Mock(return_value="/选中的目录")
+    monkeypatch.setattr(app.filedialog, "askdirectory", native)
+    launcher = app.StudioLauncherApp(root, service, open_browser=False)
+    client = Client(launcher.studio)
+    queued = Event()
+    original_put = launcher.picker_queue.put
+
+    def enqueue(value):
+        original_put(value)
+        queued.set()
+
+    monkeypatch.setattr(launcher.picker_queue, "put", enqueue)
+    try:
+        client.redeem()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                first = pool.submit(client.post, "pick_path", kind="directory")
+                assert queued.wait(2)
+                assert "已有系统文件选择窗口" in client.post("pick_path", status=400, kind="directory")["error"]
+                launcher._service_picker()
+                assert first.result(timeout=2)["path"] == "/选中的目录"
+                native.assert_called_once_with(parent=root)
+                for call in ("deiconify", "lift", "update_idletasks"):
+                    getattr(root, call).assert_called_once_with()
+                assert [record.args for record in root.attributes.call_args_list] == [("-topmost", True), ("-topmost", False)]
+
+                queued.clear()
+                waiting = pool.submit(client.post, "pick_path", kind="directory")
+                assert queued.wait(2)
+                getattr(launcher, transition)()
+                assert waiting.result(timeout=2)["path"] == ""
+                assert launcher.picker_queue.empty() and launcher._picker_active is None
+                (launcher.shutdown or launcher.handoff).result(timeout=5)
+                launcher._poll()
+                assert launcher.studio._closed.is_set()
+                assert native.call_count == 1
+                if transition == "request_close":
+                    root.destroy.assert_called_once_with()
+                else:
+                    app.ToolboxApp.assert_called_once_with(root, service, initial_ready=launcher.handoff)
+            finally:
+                launcher.close()
+    finally:
+        launcher.close()
+
+
+def test_picker_timeout_clears_the_request(monkeypatch, service_factory, launcher_widgets):
+    launcher = app.StudioLauncherApp(launcher_widgets, service_factory(), open_browser=False)
+    monkeypatch.setattr(launcher, "PICKER_TIMEOUT", .05)
+    native = Mock()
+    monkeypatch.setattr(app.filedialog, "askdirectory", native)
+    try:
+        client = Client(launcher.studio)
+        client.redeem()
+        for _ in range(2):
+            assert "超时" in client.post("pick_path", status=400, kind="directory")["error"]
+            assert launcher.picker_queue.empty() and launcher._picker_active is None
+        launcher._service_picker()
+        native.assert_not_called()
+    finally:
+        launcher.close()

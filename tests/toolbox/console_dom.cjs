@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const root = path.join(__dirname, '../../toolbox/gui/static');
 const html = fs.readFileSync(path.join(root, 'console.html'), 'utf8');
 const css = fs.readFileSync(path.join(root, 'console.css'), 'utf8');
-const js = fs.readFileSync(path.join(root, 'console.js'), 'utf8');
+const js = fs.readFileSync(process.argv[2] || path.join(root, 'console.js'), 'utf8');
 assert.match(html, /<script src="\/console\.js" defer><\/script>/);
 assert.doesNotMatch(html, /<style\b|\son\w+\s*=|\sstyle\s*=|<script(?! src="\/console\.js")/i);
 assert.match(css, /#f5f4f1/i);
@@ -79,7 +79,8 @@ const state = {version: '0.7.8', mode_info: {driver: 'fake', identity: {title: '
   capabilities: {modules: Object.fromEntries(modules.map(key => [key, key === 'video' ? 'unavailable' : 'verified']))},
   module_order: modules, module_labels: labels, preset_names: ['预设'], plans: [], tasks: [], runs: [], attention_rows: [],
   plan_form: form, precheck_token: null};
-let precheckSerial = 0;
+let precheckSerial = 0, runnable = 1;
+const scopes = ["all", "unfinished", "failed", "selected"];
 
 function event(type, extra) {
   runtime.cursor++;
@@ -129,10 +130,11 @@ function respond(url, options) {
       assert.equal(body.form.modules.size_chart, true);
       state.precheck_token = 'receipt-' + ++precheckSerial;
       return reply({plan: {run_mode: body.form.run_mode}, scope: body.scope, selected_ids: body.selected_ids,
-        token: state.precheck_token, summary: {total: 1, runnable: 1, invalid: 0, skipped: 0},
+        token: state.precheck_token, summary: {total: 1, runnable, invalid: 1 - runnable, skipped: 0},
         groups: [{item_id: id, status: 'runnable', values: [hostile, '可以跑', ''], children: [{module: 'size_chart', text: '尺寸表', values: ['', '可做', hostile], tag: 'done'}]}]});
     case 'start':
       assert.equal(body.precheck_token, state.precheck_token);
+      assert.equal(body.scope, requests.filter(call => call.action === 'precheck').at(-1).body.scope);
       assert.equal(body.scenario, null);
       state.precheck_token = null;
       event('run_accepted', {running: true, status_text: '运行中', progress: {total: 1, processed: 0},
@@ -150,6 +152,16 @@ function respond(url, options) {
       event('run_finished', {running: false, stopped: true, active_item_confirmation: null,
         last_run_result: {text: '本批已结束', run_id: 'run-attention'}});
       return reply({decision: 'skip'});
+    case 'stop':
+      assert.ok(runtime.active_item_confirmation);
+      event('run_finished', {running: false, stopped: true, active_item_confirmation: null,
+        last_run_result: {text: '本批已停止', run_id: 'run-stopped'}});
+      return reply({action: 'stop'});
+    case 'export_report':
+      assert.equal(body.run_id, 'run-report');
+      assert.equal(body.path, null);
+      state.runs[0].xlsx_url = '/console/runs/run-report/report.xlsx';
+      return reply({path: '/real/runs/run-report/report.xlsx'});
     case 'resolve':
       assert.deepEqual([body.item_id, body.source_run_id, body.outcome, body.reason], [id, 'run-attention', 'not_saved', '已核对']);
       state.attention_rows = [];
@@ -213,6 +225,9 @@ async function input(view, id, value, event = 'input') {
 
 async function check(view, id, value = true) {
   const element = view.lookup(id);
+  if (id.startsWith('scope-') && value) {
+    for (const scope of scopes) view.lookup('scope-' + scope).checked = false;
+  }
   element.checked = value;
   await element.fire('change');
 }
@@ -259,6 +274,23 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.ok($('precheck-groups').textContent.includes(hostile));
   await check(view, 'precheck-seen');
   assert.equal($('next-run').disabled, false);
+  for (const scope of ['unfinished', 'failed', 'all', 'selected']) {
+    await check(view, 'scope-' + scope);
+    assert.ok($('next-run').disabled);
+    assert.equal($('precheck-seen').checked, false);
+    await $('precheck').click();
+    const payload = requests.at(-1).body;
+    assert.equal(payload.scope, scope);
+    assert.deepEqual(payload.selected_ids, scope === 'selected' ? [id] : []);
+    await check(view, 'precheck-seen');
+    assert.equal($('next-run').disabled, false);
+  }
+  runnable = 0;
+  await $('precheck').click();
+  await check(view, 'precheck-seen');
+  assert.ok($('next-run').disabled && $('start').disabled && !$('precheck-blocked').hidden);
+  assert.match($('precheck-blocked').textContent, /没有可运行链接/);
+  runnable = 1;
   await input(view, 'adv-gap_min', '91');
   assert.equal($('next-run').disabled, true);
   await $('precheck').click();
@@ -266,6 +298,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   await $('next-run').click();
   await $('start').click();
   assert.equal($('decision-dialog').open, true);
+  assert.equal($('decision-stop').hidden, true);
 
   view = mount();
   $ = view.lookup;
@@ -274,6 +307,12 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal($('decision-text').textContent, hostile);
   await $('decision-accept').click();
   assert.match($('decision-chart').textContent, /S \| 90-100/);
+  assert.equal($('decision-stop').hidden, false);
+  const requestsBeforeEsc = requests.length;
+  await $('decision-dialog').fire('cancel');
+  assert.equal(requests.length, requestsBeforeEsc);
+  assert.equal($('decision-dialog').open, true);
+  assert.match($('decision-error').textContent, /安全停止本批/);
   view = mount();
   $ = view.lookup;
   await flush();
@@ -299,11 +338,44 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal($('attention-resolve'), undefined);
   await view.button('dialog-actions', '回到预检').click();
 
+  event('confirmation', {running: true, stopped: false, last_run_result: null,
+    active_item_confirmation: {request_id: 'item-stop', text: '核对后提交'}});
+  await view.poll();
+  assert.ok($('decision-dialog').open && !$('decision-stop').hidden);
+  await $('decision-stop').click();
+  assert.equal(requests.at(-1).action, 'stop');
+  assert.equal($('decision-dialog').open, false);
+  assert.match($('result-text').textContent, /已停止/);
+
+  state.attention_rows = [];
+  state.runs = [{run_id: 'run-report', status: 'completed', xlsx_url: null}];
+  event('run_finished', {running: false, stopped: false, latest_attention: null, attention_message: '',
+    last_run_result: {text: '本批已结束', run_id: 'run-report', report_error: 'Excel 报告生成失败'}});
+  await view.poll();
+  assert.ok($('batch-alert').hidden && $('batch-attention').hidden && !$('report-warning').hidden);
+  assert.match($('report-warning').textContent, /Excel 报告生成失败/);
+  await view.button('result-actions', '导出 Excel').click();
+  await view.button('dialog-actions', '导出 Excel').click();
+  assert.match($('dialog-body').textContent, /下载 Excel/);
+  assert.match($('notice').textContent, /Excel 已导出/);
+  await $('dialog-close').click();
+
   await $('step-1').click();
   await view.button('tasks', '尺码审核').click();
   assert.equal($('review-cell-0-1').value, hostile);
   assert.equal($('review-cell-0-1').parentNode.className, 'suspect');
+  await input(view, 'review-cell-0-1', '手工确认值');
+  const ocrBefore = requests.filter(call => call.action === 'ocr').length;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await check(view, 'review-weight');
+    assert.match($('dialog-body').textContent, /未保存的表格编辑/);
+    await view.button('dialog-actions', '保留编辑').click();
+    assert.equal($('review-cell-0-1').value, '手工确认值');
+    assert.equal($('review-weight').checked, false);
+  }
+  assert.equal(requests.filter(call => call.action === 'ocr').length, ocrBefore);
   await check(view, 'review-weight');
+  await view.button('dialog-actions', '继续重算').click();
   await input(view, 'review-cell-0-1', '45-50');
   await view.button('dialog-body', '添加列').click();
   await view.button('dialog-body', '删除末列').click();

@@ -3,6 +3,7 @@
 const $ = id => document.getElementById(id);
 const API = '/api/console/';
 const FILTERS = ['all', 'unfinished', 'attention', 'failed'];
+const RUN_SCOPES = ['all', 'unfinished', 'failed', 'selected'];
 const SHORT = ['3:4', '1:1', '长图', '视频', '详情', 'SKU', '尺码'];
 const CAPABILITIES = {verified: '已验证', authorized: '已授权', dry: '仅演练', unavailable: '未接入'};
 const FIELD_IDS = {name: 'plan-name', run_mode: 'run-mode', no_entry: 'no-entry', smart_discount: 'smart-discount'};
@@ -138,7 +139,7 @@ function currentRoot() { return value('material-root').trim(); }
 function isReal() { return state?.mode_info.driver === 'real'; }
 function busy() { return Boolean(state?.running || runRequest || awaitingRun); }
 function canStart() {
-  return Boolean(receipt && receipt.summary.total && checked('precheck-seen') &&
+  return Boolean(receipt && receipt.summary.runnable && checked('precheck-seen') &&
     (value('run-mode') !== 'auto' || checked('confirm-auto')) && !busy() && !reviewing && !rootDirty);
 }
 
@@ -164,7 +165,7 @@ function syncControls() {
   disabled('pause', !state?.running || state.paused);
   disabled('resume', !state?.running || !state.paused);
   disabled('stop', !state?.running);
-  put('scope-selected-label', '已勾选 ' + selected.size + ' 项');
+  put('scope-selected-label', '仅已勾选 ' + selected.size + ' 项');
   put('selection-summary', '已勾选 ' + selected.size + ' 项');
   put('step-plan-summary', receipt ? '已预检 · 可运行 ' + receipt.summary.runnable + ' 项' : '检查素材和运行范围');
 }
@@ -299,6 +300,7 @@ function planChanged() {
 
 function invalidate() {
   receipt = null;
+  if (state) state.precheck_token = null;
   draftRevision++;
   $('precheck-seen').checked = false;
   renderPrecheck();
@@ -307,6 +309,11 @@ function invalidate() {
 
 function renderPrecheck() {
   visible('precheck-seen-label', Boolean(receipt));
+  const blocked = Boolean(receipt && !receipt.summary.runnable);
+  visible('precheck-blocked', blocked);
+  put('precheck-blocked', blocked ? (receipt.summary.total
+    ? '本次没有可运行链接（已全部完成或存在不合格项），请检查预检结果。'
+    : '所选范围没有任务。') : '');
   $('precheck-summary').replaceChildren();
   $('precheck-groups').replaceChildren();
   if (!receipt) {
@@ -376,6 +383,12 @@ function applyRuntime(runtime) {
   $('wait-progress').value = wait.remaining_seconds || 0;
   visible('batch-alert', Boolean(runtime.attention_message));
   put('batch-alert-text', runtime.attention_message);
+  const batchAttention = state.attention_rows.some(row => row.item_id === runtime.latest_attention?.item_id ||
+    (row.source_run_id === runtime.progress.run_id && (row.unresolved || row.stage_unknown)));
+  visible('batch-attention', Boolean(runtime.attention_message) && batchAttention);
+  const reportError = runtime.last_run_result?.report_error;
+  visible('report-warning', Boolean(reportError));
+  put('report-warning', reportError ? '报告提示：' + reportError : '');
   renderResult();
   syncControls();
   renderDecision();
@@ -488,6 +501,7 @@ function renderDecision() {
   if (pending?.request_id === currentDecision?.pending.request_id) return;
   if (!pending) {
     if ($('decision-dialog').open) $('decision-dialog').close();
+    visible('decision-stop', false);
     currentDecision = null;
     return;
   }
@@ -500,24 +514,27 @@ function renderDecision() {
   visible('decision-chart', Boolean(pending.chart_preview));
   put('decision-error', pending.chart_error || '');
   visible('decision-error', Boolean(pending.chart_error));
-  put('decision-reject', selfcheck ? '取消，不运行' : '跳过这款');
+  put('decision-reject', selfcheck ? '取消，不运行' : '跳过本链接');
   put('decision-accept', selfcheck ? '确认店铺，开始本批运行' : '确认提交');
   disabled('decision-accept', Boolean(pending.chart_error));
   disabled('decision-reject', false);
+  visible('decision-stop', !selfcheck);
+  disabled('decision-stop', false);
   if (!$('decision-dialog').open) $('decision-dialog').showModal();
 }
 
-async function answerDecision(accept) {
+async function answerDecision(decision) {
   if (!currentDecision || decisionSent) return;
   const {pending, selfcheck} = currentDecision;
-  if (accept && pending.chart_error) return;
+  if (decision === 'submit' && pending.chart_error) return;
   decisionSent = true;
   disabled('decision-accept', true);
   disabled('decision-reject', true);
+  disabled('decision-stop', true);
   try {
-    await (selfcheck
-      ? send('selfcheck_confirm', {request_id: pending.request_id, confirmed: accept})
-      : send('confirm', {request_id: pending.request_id, decision: accept ? 'submit' : 'skip'}));
+    if (selfcheck) await send('selfcheck_confirm', {request_id: pending.request_id, confirmed: decision === 'submit'});
+    else if (decision === 'stop') await send('stop');
+    else await send('confirm', {request_id: pending.request_id, decision});
     applyRuntime(await get('state?runtime=1'));
   } catch (error) {
     if (currentDecision?.pending.request_id !== pending.request_id) return;
@@ -526,6 +543,7 @@ async function answerDecision(accept) {
     visible('decision-error', true);
     disabled('decision-accept', Boolean(pending.chart_error));
     disabled('decision-reject', false);
+    disabled('decision-stop', false);
   }
 }
 
@@ -679,7 +697,7 @@ async function runPrecheck() {
   checkRequest = true;
   invalidate();
   const revision = draftRevision;
-  const scope = checked('scope-selected') ? 'selected' : 'all';
+  const scope = RUN_SCOPES.find(name => checked('scope-' + name)) || 'all';
   const selectedIds = scope === 'selected' ? Array.from(selected).sort() : [];
   try {
     if (scope === 'selected' && !selectedIds.length) throw new Error('请先勾选至少一个任务。');
@@ -689,7 +707,6 @@ async function runPrecheck() {
     state.precheck_token = result.token;
     put('plan-errors', '');
     renderPrecheck();
-    if (!result.summary.total) notice('所选范围没有任务。');
   } finally {
     checkRequest = false;
     syncControls();
@@ -820,7 +837,10 @@ async function loadReview(itemId, candidates, request = {}) {
 function showReview(draft, candidates) {
   const itemId = draft.item_id;
   const task = state.tasks.find(row => row.item_id === itemId);
-  const banner = node('p', draft.approved ? '已通过审核。编辑后请重新核对并保存。' : '逐格核对截图后，再审核通过。红底标记识别可疑项。', 'muted');
+  draft.edited ??= false;
+  draft.jinCheckbox ??= Boolean(draft.processing?.weight_jin_to_kg);
+  const banner = node('p', draft.edited ? '表格有修改，请逐格核对后保存。'
+    : draft.approved ? '已通过审核。编辑后请重新核对并保存。' : '逐格核对截图后，再审核通过。红底标记识别可疑项。', 'muted');
   const preview = node('img', undefined, 'review-image');
   preview.alt = '待核对的尺码截图';
   if (/^[A-Za-z0-9+/]+={0,2}$/.test(draft.preview_png || '')) preview.src = 'data:image/png;base64,' + draft.preview_png;
@@ -828,13 +848,12 @@ function showReview(draft, candidates) {
   const picker = node('select');
   options(picker, candidates.map(row => [row.item_id, row.item_id]), itemId);
   const weight = control('review-weight', '', 'checkbox');
-  weight.checked = Boolean(draft.processing?.weight_jin_to_kg);
+  weight.checked = draft.jinCheckbox;
   const switches = append(node('div', undefined, 'actions'),
     labelled('宝贝 ID', picker), append(node('label'), weight, node('span', '体重斤 ÷ 2 转 kg')));
-  let edited = false;
 
   function touch() {
-    edited = true;
+    draft.edited = true;
     banner.textContent = '表格有修改，请逐格核对后保存。';
   }
 
@@ -854,14 +873,14 @@ function showReview(draft, candidates) {
 
   function regenerate(request) {
     const go = () => loadReview(itemId, candidates, request);
-    if (edited) {
+    if (draft.edited) {
       popup('重新识别尺码表', [node('p', '继续会用截图重新计算，当前未保存的表格编辑将丢失。')],
         [button('保留编辑', () => showReview(draft, candidates)), button('继续重算', go, 'primary')]);
     } else return go();
   }
 
   picker.addEventListener('change', () => perform(async () => {
-    if (!edited || window.confirm('切换宝贝会丢失当前未保存的编辑，确认继续？')) await loadReview(picker.value, candidates);
+    if (!draft.edited || window.confirm('切换宝贝会丢失当前未保存的编辑，确认继续？')) await loadReview(picker.value, candidates);
     else picker.value = itemId;
   }));
   weight.addEventListener('change', () => perform(() => regenerate({
@@ -878,7 +897,7 @@ function showReview(draft, candidates) {
       force_ocr: true, weight_jin_to_kg: weight.checked, crop_box: draft.processing?.crop_box,
     })));
   if (task) tools.appendChild(button('去整理台选图、框选', () => {
-    if (!edited || window.confirm('打开整理台会离开当前页面，确认放弃未保存的编辑？')) return openOrganizer(task, 'size_chart');
+    if (!draft.edited || window.confirm('打开整理台会离开当前页面，确认放弃未保存的编辑？')) return openOrganizer(task, 'size_chart');
   }));
   const identity = {item_id: itemId, screenshot_sha256: draft.screenshot_sha256, review_identity: draft.review_identity};
   const actions = [];
@@ -954,6 +973,8 @@ async function exportReport(runId, url) {
     const result = await send('export_report', {run_id: runId, path: path.value.trim() || null});
     closeDialog();
     notice('Excel 已导出：' + result.path);
+    await refresh();
+    showReports();
   }, 'primary')]);
 }
 
@@ -1059,8 +1080,7 @@ function bindControls() {
     planChanged();
   });
   listen('plan-save', 'click', savePlan);
-  listen('scope-all', 'change', invalidate);
-  listen('scope-selected', 'change', invalidate);
+  for (const scope of RUN_SCOPES) listen('scope-' + scope, 'change', invalidate);
   listen('precheck', 'click', runPrecheck);
   listen('precheck-filter', 'change', renderPrecheck);
   listen('precheck-seen', 'change', syncControls);
@@ -1073,9 +1093,18 @@ function bindControls() {
   });
   listen('dialog-close', 'click', closeDialog);
   listen('dialog', 'cancel', e => { e.preventDefault(); closeDialog(); });
-  listen('decision-accept', 'click', () => answerDecision(true));
-  listen('decision-reject', 'click', () => answerDecision(false));
-  listen('decision-dialog', 'cancel', e => { e.preventDefault(); return answerDecision(false); });
+  listen('decision-accept', 'click', () => answerDecision('submit'));
+  listen('decision-reject', 'click', () => answerDecision('skip'));
+  listen('decision-stop', 'click', () => answerDecision('stop'));
+  listen('decision-dialog', 'cancel', e => {
+    e.preventDefault();
+    if (currentDecision?.selfcheck) return answerDecision('skip');
+    if (currentDecision && !decisionSent) {
+      const chartError = currentDecision.pending.chart_error;
+      put('decision-error', ['请选择「跳过本链接」「确认提交」或「安全停止本批」。', chartError].filter(Boolean).join(' '));
+      visible('decision-error', true);
+    }
+  });
   for (const id of ['attention', 'batch-attention']) listen(id, 'click', openAttention);
   for (const id of ['reports', 'run-reports']) listen(id, 'click', showReports);
   listen('settings', 'click', settingsDialog);

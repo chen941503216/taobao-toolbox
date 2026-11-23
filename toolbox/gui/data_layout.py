@@ -43,6 +43,22 @@ def checked_path(root, path, directory=False, recursive=False):
     return path
 
 
+def validated_material_root(value):
+    """按原始路径段验证素材目录，保留符号链接检查所需的路径。"""
+    if not isinstance(value, (str, Path)) or not str(value).strip():
+        raise ValueError("请先选择素材根目录")
+    try:
+        root = Path(value).expanduser().absolute()
+    except RuntimeError as exc:
+        raise ValueError("素材根目录无法展开：{}".format(exc)) from None
+    if ".." in root.parts:
+        raise ValueError("素材根目录不能包含 ..")
+    checked_path(root, root, directory=True)
+    if not root.is_dir():
+        raise ValueError("素材根目录不存在或不是普通目录")
+    return root
+
+
 def atomic_json(path, data):
     """同目录唯一临时文件 + 原子替换；拒绝已有目标或父级链接。"""
     path = Path(path).expanduser().absolute()

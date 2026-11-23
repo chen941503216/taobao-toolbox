@@ -2,10 +2,11 @@
 import argparse
 import ctypes
 import os
-from concurrent.futures import Future
+from concurrent.futures import Future, TimeoutError
 from pathlib import Path
 from queue import Empty, Queue
 import sys
+from threading import Lock
 import webbrowser
 import tkinter as tk
 from tkinter import filedialog, font, messagebox, simpledialog, ttk
@@ -2113,17 +2114,23 @@ class ToolboxApp:
 class StudioLauncherApp:
     """Tk 负责原生对话框和进程寿命，工作台负责 Web 状态与事件。"""
 
+    PICKER_TIMEOUT = 180
+    PICKER_BUSY = "已有系统文件选择窗口正在打开，请先完成选择"
+
     def __init__(self, root, service, *, open_browser=True, browser_opener=None):
         from toolbox.gui.web_console import StudioWebServer
 
         self.root, self.service = root, service
         self.browser_opener = browser_opener or webbrowser.open
         self.picker_queue = Queue()
+        self._picker_lock = Lock()
+        self._picker_active = None
+        self._picker_showing = False
+        self._picker_blocked = False
         self.closing = False
         self.handoff = None
         self.shutdown = None
         self.started = service.ready
-        self.studio = StudioWebServer(service, path_picker=self.pick_path)
         root.title("淘宝工具箱 · Studio")
         root.geometry("440x240")
         root.configure(background="#F5F4F1")
@@ -2140,12 +2147,13 @@ class StudioLauncherApp:
         ttk.Button(card, text="安全退出", command=self.request_close).pack(fill="x", pady=2)
         self.auto_open = open_browser
         self.root.after(40, self._poll)
+        self.studio = StudioWebServer(service, path_picker=self.pick_path)
 
     def open_console(self, fragment=""):
         if self.closing or self.handoff is not None:
             return
         try:
-            opened = self.browser_opener(self.studio.bootstrap_url + fragment)
+            opened = self.browser_opener(self.studio.mint_bootstrap_url(fragment))
         except Exception:
             opened = False
         if opened is False:
@@ -2153,31 +2161,94 @@ class StudioLauncherApp:
 
     def pick_path(self, kind, purpose=None):
         answer = Future()
-        if self.closing or self.handoff is not None:
-            return ""
-        self.picker_queue.put((kind, purpose, answer))
-        return answer.result()
+        with self._picker_lock:
+            if self._picker_blocked:
+                return ""
+            if self._picker_active is not None or self._picker_showing:
+                raise RuntimeError(self.PICKER_BUSY)
+            self._picker_active = answer
+            self.picker_queue.put((kind, purpose, answer))
+        try:
+            return answer.result(timeout=self.PICKER_TIMEOUT)
+        except TimeoutError:
+            with self._picker_lock:
+                if not answer.done():
+                    answer.set_exception(RuntimeError("等待系统文件选择超时，请关闭选择窗口后重试"))
+                    self._clear_picker_queue()
+            return answer.result()
+        finally:
+            with self._picker_lock:
+                if self._picker_active is answer:
+                    self._picker_active = None
+
+    def _clear_picker_queue(self):
+        while True:
+            try:
+                _, _, answer = self.picker_queue.get_nowait()
+            except Empty:
+                return
+            if not answer.done():
+                answer.set_result("")
+
+    def _drain_pickers(self):
+        with self._picker_lock:
+            self._picker_blocked = True
+            answer, self._picker_active = self._picker_active, None
+            if answer is not None and not answer.done():
+                answer.set_result("")
+            self._clear_picker_queue()
+
+    def _resume_commands(self):
+        self.studio.resume_commands()
+        with self._picker_lock:
+            self._picker_blocked = False
+
+    def close(self):
+        self._drain_pickers()
+        self.studio.close()
 
     def _service_picker(self):
-        try:
-            kind, purpose, answer = self.picker_queue.get_nowait()
-        except Empty:
-            return
-        if self.closing or self.handoff is not None:
-            answer.set_result("")
-            return
+        with self._picker_lock:
+            try:
+                kind, purpose, answer = self.picker_queue.get_nowait()
+            except Empty:
+                return
+            if answer.done():
+                return
+            self._picker_showing = True
         options = {"parent": self.root}
         if kind == "open":
             options["filetypes"] = [("任务表", "*.csv *.xlsx")]
         if kind == "save":
             suffix = ".zip" if purpose == "diagnostics" else ".xlsx"
             options.update(defaultextension=suffix, filetypes=[("导出文件", "*" + suffix)])
-        picker = {"directory": filedialog.askdirectory, "open": filedialog.askopenfilename,
-                  "save": filedialog.asksaveasfilename}[kind]
+        value, error = "", None
         try:
-            answer.set_result(picker(**options) or "")
+            try:
+                self.root.deiconify()
+                self.root.lift()
+                self.root.attributes("-topmost", True)
+                self.root.update_idletasks()
+            except tk.TclError:
+                pass
+            if not answer.done():
+                picker = {"directory": filedialog.askdirectory, "open": filedialog.askopenfilename,
+                          "save": filedialog.asksaveasfilename}[kind]
+                value = picker(**options) or ""
         except Exception as exc:
-            answer.set_exception(exc)
+            error = exc
+        finally:
+            try:
+                self.root.attributes("-topmost", False)
+            except tk.TclError:
+                pass
+            with self._picker_lock:
+                self._picker_showing = False
+                if not answer.done():
+                    if error is None:
+                        answer.set_result(value)
+                    else:
+                        answer.set_exception(error)
 
     def _poll(self):
         self._service_picker()
@@ -2195,11 +2266,11 @@ class StudioLauncherApp:
             try:
                 self.handoff.result()
             except Exception as exc:
-                self.studio.resume_commands()
                 self.handoff = None
+                self._resume_commands()
                 self.status.set(str(exc))
             else:
-                self.studio.close()
+                self.close()
                 for widget in self.root.winfo_children():
                     widget.destroy()
                 ToolboxApp(self.root, self.service, initial_ready=self.handoff)
@@ -2210,10 +2281,10 @@ class StudioLauncherApp:
             except Exception as exc:
                 self.shutdown = None
                 self.closing = False
-                self.studio.resume_commands()
+                self._resume_commands()
                 self.status.set("安全退出失败，请重试：" + str(exc))
             else:
-                self.studio.close()
+                self.close()
                 self.root.destroy()
                 return
         self.root.after(60, self._poll)
@@ -2225,6 +2296,7 @@ class StudioLauncherApp:
             self.status.set("请等待批次安全结束后再切换。")
             return
         self.studio.suspend_commands()
+        self._drain_pickers()
         self.handoff = self.service.submit("studio_handoff")
 
     def request_close(self):
@@ -2236,6 +2308,7 @@ class StudioLauncherApp:
             return
         self.closing = True
         self.studio.suspend_commands()
+        self._drain_pickers()
         self.status.set("正在等待后台安全退出…")
         self.shutdown = self.service.close()
 
@@ -2257,15 +2330,20 @@ def main(argv=None):
         print("无法启动图形界面，请在有桌面显示的环境运行：{}".format(exc), file=sys.stderr)
         return 1
     service = ToolboxService()
+    launcher = None
     try:
         if classic:
             ToolboxApp(root, service)
         else:
-            StudioLauncherApp(root, service, open_browser=not args.no_browser)
+            launcher = StudioLauncherApp(root, service, open_browser=not args.no_browser)
         root.mainloop()
     finally:
-        if not service.is_closed:
-            service.close().result()
+        try:
+            if launcher is not None:
+                launcher.close()
+        finally:
+            if not service.is_closed:
+                service.close().result()
     return 0
 
 

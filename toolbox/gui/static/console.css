@@ -161,3 +161,8 @@ td.suspect, td.suspect input { background: var(--red-bg) !important; }
   .step-tab small { display: none; }
   .controls-grid, .advanced-body { grid-template-columns: 1fr; }
 }
+
+.capability { display: inline-block; border-radius: 4px; padding: 2px 5px; }
+.capability.verified { color: #146438; background: #e6f4e9; }
+.capability.authorized { color: #88420b; background: #fff1d6; }
+.run-hint { color: #41434b; margin-block: 12px; }

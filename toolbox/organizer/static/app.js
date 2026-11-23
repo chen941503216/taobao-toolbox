@@ -140,7 +140,7 @@ function enqueueWrite({target, action, buildBody = () => ({}), execute = null, o
   try { assertWritable(frozen); } catch (error) { return Promise.reject(error); }
   const task = {target:frozen, action, buildBody, execute, onSuccess, opId:uniqueId(), expectedRevision};
   Object.assign(task, Promise.withResolvers());
-  queue.push(task); message('自动保存已排队…'); pump(); return task.promise;
+  queue.push(task); updateUnloadGuard(); message('自动保存已排队…'); pump(); return task.promise;
 }
 async function pump() {
   if (pumping) return;
@@ -158,7 +158,7 @@ async function pump() {
       const result = task.execute ? await task.execute(send, task) : await send(task.action, await task.buildBody());
       updateItem(target, result);
       const customMessage = task.onSuccess ? task.onSuccess(result) : null;
-      queue.shift();
+      queue.shift(); updateUnloadGuard();
       if (!hasPending(target)) for (const k of drafts.keys()) { const [scope, folder] = JSON.parse(k); if (scope === target.scope && folder === target.folder_name && !drafts.get(k).untracked.length) drafts.delete(k); }
       if (sameTarget(target)) {
         renderItems();
@@ -179,7 +179,7 @@ async function pump() {
       recovering.add(identity(target.scope, target.folder_name)); cancelWaiting(target); clearItemMemory(target);
       try { if (sameTarget(target)) await recoverItem(target); } catch (refreshError) { error.message += '；回读失败：' + refreshError.message; }
       message((error.status === 409 ? '版本或写锁冲突：' : '') + error.message + ' 后续排队操作已取消，请核对最新状态。', true);
-      recovering.delete(identity(target.scope, target.folder_name)); queue.shift(); task.reject(error);
+      recovering.delete(identity(target.scope, target.folder_name)); queue.shift(); updateUnloadGuard(); task.reject(error);
     }
   }
   pumping = false;
@@ -190,7 +190,7 @@ async function globalWrite(action, body = {}, expected = null, hooks = null) {
   if (expected && (!state || state.scope !== expected.scope || csrf !== expected.token)) {
     throw new Error('店铺空间或素材目录已切换，后续操作已停止。');
   }
-  globalBusy = true;
+  globalBusy = true; updateUnloadGuard();
   const scope = expected ? expected.scope : state.scope, token = expected ? expected.token : csrf;
   try {
     const result = await api(action, {...body, scope, op_id:uniqueId(), fast:true}, {token});
@@ -199,7 +199,7 @@ async function globalWrite(action, body = {}, expected = null, hooks = null) {
     return result;
   }
   catch (error) { if (error.status === 409) await refresh(); throw error; }
-  finally { globalBusy = false; }
+  finally { globalBusy = false; updateUnloadGuard(); }
 }
 async function syncTasks() {
   const control = $('sync-tasks');
@@ -210,7 +210,7 @@ async function syncTasks() {
   }
   lastSyncError = '';
   const scope = state.scope, token = csrf;
-  syncingTasks = true;
+  syncingTasks = true; updateUnloadGuard();
   control.disabled = true;
   try {
     while (queue.length) {
@@ -241,7 +241,7 @@ async function syncTasks() {
     lastSyncError = error.message;
     throw error;
   } finally {
-    syncingTasks = false;
+    syncingTasks = false; updateUnloadGuard();
     control.textContent = syncTasksLabel();
     control.disabled = false;
   }
@@ -2041,7 +2041,14 @@ if ($('nav-console')) $('nav-console').addEventListener('click', () => {
 $('sync-tasks').addEventListener('click',() => { closeHeaderMenus(); return run(syncTasks); });
 $('clear-conflict').addEventListener('click',() => run(async () => { if (confirm('确认已逐项核对冲突路径、正式素材与 .originals/ 留底？解除锁定不会自动修复磁盘文件。')) { await globalWrite('clear_conflict'); errorVisible = false; message('已解除冲突锁定，请重新预检。'); } }));
 $('catalog-file').addEventListener('change',() => { closeHeaderMenus(); return run(async () => { const file = $('catalog-file').files[0]; if (!file) return; if (file.size > 16 * 1024 * 1024) throw new Error('商品表不能超过 16MB'); const content = await readBase64(file); const r = await globalWrite('catalog_import',{filename:file.name,content_base64:content}); message(`已导入 ${r.imported} 条商品索引，可点顶栏「一键智能整理」自动匹配绑 ID。\n${(r.warnings || []).join('\n')}`); $('catalog-file').value = ''; }); });
-window.addEventListener('beforeunload',event => { if (queue.length) { event.preventDefault(); event.returnValue = ''; } });
+function protectWrite(event) {
+  event.preventDefault();
+  event.returnValue = '';
+}
+function updateUnloadGuard() {
+  if (queue.length || syncingTasks || globalBusy) window.addEventListener('beforeunload', protectWrite);
+  else window.removeEventListener('beforeunload', protectWrite);
+}
 window.addEventListener('dragend', () => { draggingModule = ''; });
 window.addEventListener('dragover',event => { if (isExternal(event)) { event.preventDefault(); event.dataTransfer.dropEffect = 'none'; } });
 window.addEventListener('drop',event => { draggingModule = ''; if (isExternal(event)) { event.preventDefault(); message('请将图片拖入具体模块槽位、卡片或追加区（主图视频与只读色槽不支持拖入）。',true); } });

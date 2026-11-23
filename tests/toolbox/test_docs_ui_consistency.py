@@ -1,0 +1,16 @@
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+WEB_BUTTONS = ("选择目录", "应用目录", "扫描目录", "打开整理台", "完成整理，同步到桌面",
+               "检查素材", "开始运行", "开始运行（先只读自检）", "暂停", "继续", "安全停止", "查看历史报告")
+
+
+def test_daily_workflow_uses_web_button_labels():
+    manual = (ROOT / "docs/toolbox/使用说明.md").read_text(encoding="utf-8")
+    section = manual.split("日常主流程", 1)[1].split("\n## ", 1)[0]
+    assets = "\n".join((ROOT / path).read_text(encoding="utf-8") for path in (
+        "toolbox/gui/static/console.html", "toolbox/gui/static/console.js",
+        "toolbox/organizer/static/index.html", "toolbox/organizer/static/app.js"))
+    for label in WEB_BUTTONS:
+        assert "「" + label + "」" in section, label
+        assert label in assets, label

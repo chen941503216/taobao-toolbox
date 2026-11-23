@@ -13,6 +13,7 @@ class Element {
   appendChild(child) { this.children.push(child); child.parentNode = this; return child; }
   replaceChildren(...children) { this.children = []; this._text = ''; children.forEach(child => this.appendChild(child)); }
   addEventListener(name, fn) { (this.listeners[name] ||= []).push(fn); }
+  removeEventListener(name, fn) { this.listeners[name] = (this.listeners[name] || []).filter(listener => listener !== fn); }
   setAttribute(name, value) { this[name] = value; }
   removeAttribute(name) { delete this[name]; }
   get classList() { const self = this; return {add:(...names) => { self.className = [...new Set([...self.className.split(' ').filter(Boolean), ...names])].join(' '); },remove:(...names) => { self.className = self.className.split(' ').filter(n => !names.includes(n)).join(' '); },contains:name => self.className.split(' ').includes(name)}; }
@@ -346,6 +347,14 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.deepEqual(phoneNames(),['a.jpg','b.jpg','c.jpg']);
   assert.ok(moduleBox('detail').textContent.includes('启用 4 张 · 预检通过 3 张 · 跳过超长 1 张'));
   const mode = find(moduleBox('detail'),e => e.tagName === 'SELECT'); mode.value = 'skipped'; await mode.fire('change'); assert.ok(byClass(moduleBox('detail'),'phone').textContent.includes('超长不上传')); mode.value = 'accepted'; await mode.fire('change');
+  for (const flag of ['globalBusy', 'syncingTasks']) {
+    evaluate(flag + ' = true; updateUnloadGuard()');
+    let blocked = false;
+    await windows.fire('beforeunload', {preventDefault(){blocked = true;}});
+    assert.ok(blocked);
+    evaluate(flag + ' = false; updateUnloadGuard()');
+    assert.equal(windows.listeners.beforeunload.length, 0);
+  }
   // Delay first write: range drag then first-image enqueue, switch to B in flight.
   await card('b.jpg').fire('click'); await card('c.jpg').fire('click',{shiftKey:true});
   assert.ok(card('b.jpg').classList.contains('selected')); assert.ok(card('c.jpg').classList.contains('selected'));

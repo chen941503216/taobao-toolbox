@@ -5,7 +5,7 @@ const API = '/api/console/';
 const FILTERS = ['all', 'unfinished', 'attention', 'failed'];
 const RUN_SCOPES = ['all', 'unfinished', 'failed', 'selected'];
 const SHORT = ['3:4', '1:1', '长图', '视频', '详情', 'SKU', '尺码'];
-const CAPABILITIES = {verified: '已验证', authorized: '已授权', dry: '仅演练', unavailable: '未接入'};
+const CAPABILITIES = {verified: '已实店验证', authorized: '可运行 · 未实店验证', dry: '仅可演练', unavailable: '未接入'};
 const FIELD_IDS = {name: 'plan-name', run_mode: 'run-mode', no_entry: 'no-entry', smart_discount: 'smart-discount'};
 const ADVANCED = {
   gap_min: '链接最小间隔（秒）', gap_max: '链接最大间隔（秒）',
@@ -116,7 +116,22 @@ async function get(path) {
   return body;
 }
 
+let pendingWrites = 0;
+function protectWrite(event) {
+  event.preventDefault();
+  event.returnValue = '';
+}
+
 async function send(action, payload = {}) {
+  const protectedWrite = ['save_review', 'invalidate_review', 'start', 'resolve', 'reset', 'note'].includes(action);
+  if (protectedWrite && ++pendingWrites === 1) window.addEventListener('beforeunload', protectWrite);
+  try { return await post(action, payload); }
+  finally {
+    if (protectedWrite && --pendingWrites === 0) window.removeEventListener('beforeunload', protectWrite);
+  }
+}
+
+async function post(action, payload = {}) {
   if (!state) throw new Error('主控台正在连接本地后台，请稍候。');
   const result = await fetch(API + action, {
     method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json', 'X-Console-Token': state.csrf_token},
@@ -239,6 +254,8 @@ function renderHeader(resetRoot) {
   visible('real-shop', isReal());
   visible('simulation', !isReal());
   visible('scenario-area', !isReal());
+  put('dry-option', isReal() ? '演练（会预传素材、可能留草稿，不提交商品）' : '演练（不提交）');
+  put('start', isReal() ? '开始运行（先只读自检）' : '开始运行');
   put('simulation', info.identity.banner);
   toggleActive('mode-fake', !isReal());
   toggleActive('mode-real', isReal());
@@ -254,6 +271,16 @@ function renderHeader(resetRoot) {
   options($('plans'), [['', '已保存方案'], ...state.plans.map(name => [name, name])]);
 }
 
+function capabilityBadge(key) {
+  const status = state.capabilities.modules[key] || 'unavailable';
+  const badge = node('small', isReal() ? CAPABILITIES[status] : '模拟可用',
+    'capability ' + (isReal() ? status : 'fake'));
+  if (isReal() && status === 'authorized') {
+    badge.title = '已允许提交，但尚无真实保存与回读证据，建议先逐品确认小批试跑';
+  }
+  return badge;
+}
+
 function renderPlan(form) {
   for (const [key, id] of Object.entries(FIELD_IDS)) $(id).value = form[key] ?? '';
   for (const key of Object.keys(ADVANCED)) $('adv-' + key).value = form[key] ?? '';
@@ -265,7 +292,7 @@ function renderPlan(form) {
     input.disabled = isReal() && status === 'unavailable';
     input.addEventListener('change', planChanged);
     return append(label, input, node('strong', state.module_labels[key]),
-      node('small', isReal() ? CAPABILITIES[status] : '模拟可用'));
+      capabilityBadge(key));
   }));
   $('confirm-auto').checked = false;
   updatePlanHints();
@@ -426,6 +453,7 @@ function applyState(next) {
     for (const filter of FILTERS) toggleActive('filter-' + filter, filter === 'all');
     rootDirty = false;
     invalidate();
+    for (const scope of RUN_SCOPES) $('scope-' + scope).checked = scope === 'unfinished';
     renderPlan(state.plan_form);
     if (!first) {
       closeDialog();
@@ -697,7 +725,7 @@ async function runPrecheck() {
   checkRequest = true;
   invalidate();
   const revision = draftRevision;
-  const scope = RUN_SCOPES.find(name => checked('scope-' + name)) || 'all';
+  const scope = RUN_SCOPES.find(name => checked('scope-' + name)) || 'unfinished';
   const selectedIds = scope === 'selected' ? Array.from(selected).sort() : [];
   try {
     if (scope === 'selected' && !selectedIds.length) throw new Error('请先勾选至少一个任务。');

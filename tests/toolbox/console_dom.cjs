@@ -37,6 +37,7 @@ class Element {
   get firstChild() { return this.children[0]; }
   remove() { this.parentNode.children = this.parentNode.children.filter(node => node !== this); }
   addEventListener(name, callback) { (this.listeners[name] ||= []).push(callback); }
+  removeEventListener(name, fn) { this.listeners[name] = (this.listeners[name] || []).filter(listener => listener !== fn); }
   setAttribute(key, value) { this[key] = value; }
   showModal() { this.open = true; }
   close() { this.open = false; }
@@ -208,13 +209,13 @@ function mount() {
   const location = {hash: '', assign(url) { this.destination = url; }, replace(url) { this.destination = url; }};
   const context = vm.createContext({
     document: {getElementById: lookup, createElement: tag => new Element(tag)},
-    location, window: {confirm: () => true}, fetch: async (url, options = {}) => respond(url, options),
+    location, window: Object.assign(new Element('window'), {confirm: () => true}), fetch: async (url, options = {}) => respond(url, options),
     setTimeout: () => 0, clearTimeout() {}, setInterval() {},
   });
   vm.runInContext(js, context, {filename: 'console.js'});
   const poll = () => vm.runInContext('poll()', context);
   const refresh = () => vm.runInContext('refresh()', context);
-  return {lookup, button, poll, refresh, location};
+  return {lookup, button, poll, refresh, location, context};
 }
 
 async function input(view, id, value, event = 'input') {
@@ -238,6 +239,21 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   let view = mount();
   let $ = view.lookup;
   await flush();
+  assert.ok($('scope-unfinished').checked);
+  for (const action of ['save_review', 'start', 'resolve', 'reset', 'note']) {
+    const guarded = vm.runInContext(`(async () => {
+      const saved = fetch;
+      let finish;
+      fetch = () => new Promise(resolve => { finish = resolve; });
+      const request = send('${action}');
+      const during = window.listeners.beforeunload.length;
+      finish({ok:true, json:async () => ({})});
+      await request;
+      fetch = saved;
+      return during === 1 && window.listeners.beforeunload.length === 0;
+    })()`, view.context);
+    assert.ok(await guarded, action);
+  }
   assert.equal($('task-identity').textContent, hostile);
   assert.ok($('panel-3').hidden);
   await $('pick-root').click();
@@ -304,6 +320,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   $ = view.lookup;
   await flush();
   assert.equal($('decision-dialog').open, true);
+  assert.equal(view.context.window.listeners.beforeunload?.length || 0, 0);
   assert.equal($('decision-text').textContent, hostile);
   await $('decision-accept').click();
   assert.match($('decision-chart').textContent, /S \| 90-100/);

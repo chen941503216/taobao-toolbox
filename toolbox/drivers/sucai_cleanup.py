@@ -8,6 +8,8 @@ import re
 from toolbox.core.lock import SingleInstanceLock
 from toolbox.core.paths import default_lock_path
 from toolbox.core.validation import validate_min_item_id_digits
+from toolbox.engine.driver import DriverError
+from toolbox.gui.data_layout import checked_path
 from toolbox.materials import precheck_task
 from .canary import check_shop
 from .image_search import QueryEvidence
@@ -115,9 +117,21 @@ def _collect_baseline_keys(value, out):
                 out.add(k)
 
 
-def _safe_regular_json(path):
-    if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
-        return None
+def _safe_regular_json(path, root=None):
+    cur = path
+    while True:
+        if cur.is_symlink():
+            return None
+        if root is not None:
+            if cur == root:
+                break
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        else:
+            if path.parent.is_symlink() or path.parent.parent.is_symlink():
+                return None
+            break
     if not path.is_file() or path.stat().st_nlink > 1:
         return None
     try:
@@ -126,66 +140,156 @@ def _safe_regular_json(path):
         return None
 
 
-def _load_sku_readback_keys(store, item_id, source_run_id):
+def _candidate_run_dirs(store, run_dir=None):
+    shop_dir = Path(store.path).expanduser().absolute().parent
+    candidates = []
+    if run_dir is not None:
+        rd = Path(run_dir).expanduser().absolute()
+        own_data_path(rd)
+        if rd.is_symlink():
+            raise DriverError('unsafe_ledger_path', '运行目录不能是符号链接：' + str(rd))
+        if len(shop_dir.parts) >= 3 and shop_dir.parent.name == 'shops' and shop_dir.parent.parent.name == 'real':
+            checked_path(shop_dir, rd, directory=True)
+        candidates.append(rd)
+        if rd.name == 'real' and rd.parent != shop_dir:
+            candidates.append(rd.parent)
+    candidates.append(shop_dir / 'runs')
+    dirs = []
+    seen = set()
+    for base in candidates:
+        if base in seen or base.is_symlink() or not base.is_dir():
+            continue
+        seen.add(base)
+        dirs.append(base)
+    return dirs
+
+
+def _run_driver(conn, run_id):
+    if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
+        return None
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone() is None:
+        return None
+    row = conn.execute("SELECT fields FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    if row is None:
+        return None
+    try:
+        fields = json.loads(row['fields'] or '{}')
+    except ValueError:
+        return 'invalid'
+    if not isinstance(fields, dict):
+        return 'invalid'
+    return fields.get('driver') or 'unknown'
+
+
+def _valid_sku_images_snapshot(images):
+    if isinstance(images, list):
+        entries = images
+    elif isinstance(images, dict):
+        entries = list(images.values())
+    else:
+        return None
+    if not entries:
+        return None
+    keys = set()
+    for entry in entries:
+        if isinstance(entry, dict):
+            raw_key, raw_url = entry.get('key'), entry.get('url')
+            if raw_key in (None, '') and raw_url in (None, ''):
+                continue
+            fk = image_file_key(raw_key) if raw_key not in (None, '') else image_file_key(raw_url)
+            if not fk or (raw_url not in (None, '') and image_file_key(raw_url) != fk):
+                return None
+            keys.add(fk)
+        elif isinstance(entry, str):
+            if not entry:
+                continue
+            fk = image_file_key(entry)
+            if not fk:
+                return None
+            keys.add(fk)
+        elif entry is not None:
+            return None
+    return keys if keys else None
+
+
+def _load_sku_readback_keys(store, item_id, source_run_id, *, run_dir=None):
     if not isinstance(source_run_id, str) or not _RUN_ID_RE.fullmatch(source_run_id):
         return None
-    runs_dir = Path(store.path).parent / 'runs'
-    if not runs_dir.is_dir() or runs_dir.is_symlink():
-        return None
-    for base in (runs_dir / source_run_id, runs_dir / 'real' / source_run_id):
-        if base.is_symlink():
-            continue
-        after_path = base / 'proofs' / item_id / 'after.json'
-        payload = _safe_regular_json(after_path)
-        if not isinstance(payload, dict):
-            continue
-        if payload.get('stage') != 'readback' or payload.get('item_id') != item_id or payload.get('warnings'):
-            continue
-        modules = payload.get('modules')
-        sku = modules.get('sku_images') if isinstance(modules, dict) else None
-        images = sku.get('images') if isinstance(sku, dict) else None
-        if not isinstance(images, (list, dict)) or not images:
-            return None
-        keys = set()
-        _collect_baseline_keys(images, keys)
-        return keys
+    for runs_dir in _candidate_run_dirs(store, run_dir):
+        for base in (runs_dir / source_run_id, runs_dir / 'real' / source_run_id):
+            if base.is_symlink():
+                continue
+            after_path = base / 'proofs' / item_id / 'after.json'
+            payload = _safe_regular_json(after_path, root=runs_dir)
+            if not isinstance(payload, dict) or payload.get('simulated'):
+                continue
+            if payload.get('stage') != 'readback' or payload.get('item_id') != item_id or payload.get('warnings'):
+                continue
+            modules = payload.get('modules')
+            sku = modules.get('sku_images') if isinstance(modules, dict) else None
+            images = sku.get('images') if isinstance(sku, dict) else None
+            keys = _valid_sku_images_snapshot(images)
+            if keys:
+                return keys
     return None
 
 
-def _load_baseline_keys_by_module(store):
+def _load_baseline_keys_by_module(store, *, run_dir=None):
     keys_by_module = defaultdict(set)
-    runs_dir = Path(store.path).parent / 'runs'
-    if not runs_dir.is_dir() or runs_dir.is_symlink():
-        return keys_by_module
-    for pattern in ('baselines/*/*.json', '*/baselines/*/*.json', '*/*/baselines/*/*.json'):
-        for path in runs_dir.glob(pattern):
-            payload = _safe_regular_json(path)
-            item_id = path.parent.name
-            module = path.stem.split('-', 1)[0]
-            if isinstance(payload, dict) and 'data' in payload:
-                _collect_baseline_keys(payload['data'], keys_by_module[(item_id, module)])
+    for runs_dir in _candidate_run_dirs(store, run_dir):
+        for pattern in ('baselines/*/*.json', '*/baselines/*/*.json', '*/*/baselines/*/*.json'):
+            for path in runs_dir.glob(pattern):
+                payload = _safe_regular_json(path, root=runs_dir)
+                item_id = path.parent.name
+                module = path.stem.split('-', 1)[0]
+                if isinstance(payload, dict) and 'data' in payload:
+                    _collect_baseline_keys(payload['data'], keys_by_module[(item_id, module)])
     return keys_by_module
 
 
-def _authoritative_sku_readback_keys(store, item_id, row):
+def _authoritative_sku_readback_keys(store, item_id, row, *, run_dir=None):
     if row.get('action') == 'resolve':
         return None
     run_id = row.get('source_run_id')
     if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
         return None
     conn = store.connection
-    has_table = lambda name: conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    src_driver = _run_driver(conn, run_id)
+    if src_driver is not None and src_driver != 'real':
+        return None
+    has_run_modules = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_modules'"
     ).fetchone() is not None
-    if has_table('run_modules'):
+    if has_run_modules:
         rows = conn.execute(
-            "SELECT run_id, status FROM run_modules WHERE item_id=? AND module='sku_images' ORDER BY rowid DESC",
+            "SELECT run_id, status, fields FROM run_modules WHERE item_id=? AND module='sku_images' ORDER BY rowid DESC",
             (item_id,),
         ).fetchall()
         active_rows = [r for r in rows if r['status'] in ('done', 'unknown', 'attention')]
-        if active_rows and (active_rows[0]['run_id'] != run_id or active_rows[0]['status'] != 'done'):
-            return None
-    if has_table('submission_resolutions') and has_table('runs'):
+        if active_rows:
+            found_source = False
+            for r in active_rows:
+                try:
+                    r_fields = json.loads(r['fields'] or '{}')
+                except ValueError:
+                    return None
+                if not isinstance(r_fields, dict):
+                    return None
+                eff_run_id = r_fields.get('source_run_id') or r['run_id']
+                if r['status'] != 'done' or r_fields.get('action') == 'resolve' or eff_run_id != run_id:
+                    return None
+                if r['run_id'] == run_id:
+                    found_source = True
+                    break
+            if not found_source:
+                return None
+    has_res = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='submission_resolutions'"
+    ).fetchone() is not None
+    has_runs = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'"
+    ).fetchone() is not None
+    if has_res and has_runs:
         later_saved = conn.execute(
             "SELECT sr.run_id, r.rowid AS run_rowid FROM submission_resolutions sr "
             "LEFT JOIN runs r ON r.run_id = sr.run_id "
@@ -194,9 +298,27 @@ def _authoritative_sku_readback_keys(store, item_id, row):
         ).fetchall()
         if later_saved:
             src_run = conn.execute("SELECT rowid FROM runs WHERE run_id=?", (run_id,)).fetchone()
-            if src_run is None or any(r['run_rowid'] is None or r['run_rowid'] >= src_run['run_rowid'] for r in later_saved):
+            remaining = []
+            for sr in later_saved:
+                if has_run_modules:
+                    rm = conn.execute(
+                        "SELECT status, fields FROM run_modules WHERE run_id=? AND item_id=? AND module='sku_images'",
+                        (sr['run_id'], item_id),
+                    ).fetchone()
+                    if rm is not None and rm['status'] == 'done':
+                        try:
+                            rm_fields = json.loads(rm['fields'] or '{}')
+                        except ValueError:
+                            rm_fields = {}
+                        if (isinstance(rm_fields, dict) and rm_fields.get('action') != 'resolve'
+                                and rm_fields.get('source_run_id') == run_id):
+                            continue
+                remaining.append(sr)
+            if remaining and (src_run is None or any(
+                r['run_rowid'] is None or r['run_rowid'] >= src_run['run_rowid'] for r in remaining
+            )):
                 return None
-    return _load_sku_readback_keys(store, item_id, run_id)
+    return _load_sku_readback_keys(store, item_id, run_id, run_dir=run_dir)
 
 
 def _record_assets(copies):
@@ -211,8 +333,9 @@ def _record_assets(copies):
     return keys, fids
 
 
-def plan_sucai_cleanup(store, ledger_path, *, keep_days=7, now_dt=None, min_item_id_digits=9):
+def plan_sucai_cleanup(store, ledger_path, *, keep_days=7, now_dt=None, min_item_id_digits=9, run_dir=None):
     path = own_data_path(ledger_path)
+    _candidate_run_dirs(store, run_dir)
     validate_min_item_id_digits(min_item_id_digits)
     if type(keep_days) is not int or keep_days < 0:
         raise ValueError('保留天数必须为非负整数')
@@ -248,18 +371,21 @@ def plan_sucai_cleanup(store, ledger_path, *, keep_days=7, now_dt=None, min_item
         local_fp = ready_modules.get((item_id, module), '')
         if status == 'done':
             if module in _FULL_REPLACE_MODULES:
-                if fp and _HEX64_RE.fullmatch(fp) and local_fp and fp == local_fp and item_id not in protected:
+                src_driver = _run_driver(store.connection, row.get('source_run_id'))
+                is_real_source = src_driver is None or src_driver == 'real'
+                if is_real_source and fp and _HEX64_RE.fullmatch(fp) and local_fp and fp == local_fp and item_id not in protected:
                     confirmed_replaced.add((item_id, module))
-                elif not fp:
-                    unknown_ref_modules.add((item_id, module))
                 else:
-                    if len(fp) >= 6:
-                        live_batches.add((item_id, module, fp[:6]))
-                    live_file8_modules.add((item_id, module))
+                    if not is_real_source or not fp:
+                        unknown_ref_modules.add((item_id, module))
+                    if fp:
+                        if len(fp) >= 6:
+                            live_batches.add((item_id, module, fp[:6]))
+                        live_file8_modules.add((item_id, module))
             elif module == 'sku_images':
                 readback_keys = None
                 if fp and _HEX64_RE.fullmatch(fp) and local_fp and fp == local_fp and item_id not in protected:
-                    readback_keys = _authoritative_sku_readback_keys(store, item_id, row)
+                    readback_keys = _authoritative_sku_readback_keys(store, item_id, row, run_dir=run_dir)
                 if readback_keys is not None:
                     sku_readback_verified.add(item_id)
                     protected_file_keys.update(readback_keys)
@@ -285,7 +411,7 @@ def plan_sucai_cleanup(store, ledger_path, *, keep_days=7, now_dt=None, min_item
                     live_batches.add((row['item_id'], row['module'], fp[:6]))
                 live_file8_modules.add(key)
 
-    for (item_id, module), keys in _load_baseline_keys_by_module(store).items():
+    for (item_id, module), keys in _load_baseline_keys_by_module(store, run_dir=run_dir).items():
         if (item_id, module) not in confirmed_replaced and not (module == 'sku_images' and item_id in sku_readback_verified):
             protected_file_keys.update(keys)
 
@@ -390,11 +516,12 @@ async def verify_cleanup_online(session, candidates, *, expected_shop_name):
 
 
 def mark_candidates_purged(store, ledger_path, names, *, keep_days=7,
-                           reason='人工在千牛图片空间清理后核销', min_item_id_digits=9):
+                           reason='人工在千牛图片空间清理后核销', min_item_id_digits=9, run_dir=None):
     path = own_data_path(ledger_path)
     names = list(dict.fromkeys(names))
     with SingleInstanceLock(default_lock_path()):
-        report = plan_sucai_cleanup(store, path, keep_days=keep_days, min_item_id_digits=min_item_id_digits)
+        report = plan_sucai_cleanup(store, path, keep_days=keep_days,
+                                    min_item_id_digits=min_item_id_digits, run_dir=run_dir)
         rejected = set(names) - set(report['stale_candidates'])
         if rejected:
             raise ValueError('拒绝核销非候选文件：' + '、'.join(sorted(rejected)))

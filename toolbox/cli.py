@@ -161,10 +161,11 @@ def _maintenance(args):
     from .gui.data_layout import checked_path
     shop_dir = args.db.parent
     roots = [shop_dir / 'uploads', shop_dir / 'runs/real']
+    custom_run_dir = None
     if args.run_dir:
-        root = checked_path(shop_dir, args.run_dir.expanduser().absolute(), directory=True)
-        own_data_path(root)
-        roots = [root, root / 'real']
+        custom_run_dir = checked_path(shop_dir, args.run_dir.expanduser().absolute(), directory=True)
+        own_data_path(custom_run_dir)
+        roots = [custom_run_dir, custom_run_dir / 'real']
     ledgers = []
     for base in roots:
         checked_path(shop_dir, base, directory=True)
@@ -177,7 +178,7 @@ def _maintenance(args):
     if not found:
         raise ValueError('所选目录未找到预传台账 preupload_ledger.jsonl')
     ledger = found[0]
-    options = dict(keep_days=args.keep_days, min_item_id_digits=args.min_item_id_digits)
+    options = dict(keep_days=args.keep_days, min_item_id_digits=args.min_item_id_digits, run_dir=custom_run_dir)
     out_stream = None
     out_abs = None
     purged_done = False
@@ -304,6 +305,15 @@ def execute(args):
                                 template_path=args.size_chart_template,
                                 status_callback=lambda message: _events({"type": "browser_status", "message": message}))
         else:
+            if args.db is not None and args.db.is_file():
+                with StateStore(args.db, readonly=True, min_item_id_digits=args.min_item_id_digits) as check_store:
+                    has_runs = check_store.connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'"
+                    ).fetchone()
+                    if has_runs and check_store.connection.execute(
+                        "SELECT 1 FROM runs WHERE json_extract(fields, '$.driver') = 'real' LIMIT 1"
+                    ).fetchone() is not None:
+                        raise ValueError("该状态库包含真实店铺运行记录，禁止使用假驱动混写")
             driver = FakeDriver(**scenario)
         with StateStore(args.db, min_item_id_digits=args.min_item_id_digits) as store:
             engine = Engine(driver, store, event_callback=_events,
@@ -369,8 +379,19 @@ def execute(args):
     return 0
 
 
+def _is_real_workspace_db(path):
+    for candidate in (path.expanduser().absolute(), path.expanduser().resolve(strict=False)):
+        parts = candidate.parts
+        for idx, part in enumerate(parts[:-1]):
+            if part == "real" and (idx == len(parts) - 2 or parts[idx + 1] == "shops"):
+                return True
+    return False
+
+
 def _validate_database(args):
     if args.command not in ("canary", "cleanup-images") and (args.command != "run" or args.driver != "real"):
+        if args.command == "run" and args.db is not None and _is_real_workspace_db(args.db):
+            raise ValueError("真实店铺状态库禁止使用假驱动运行；请添加 --driver real 或改用模拟状态库")
         if args.db is None:
             args.db = data_dir() / "fake" / "state.sqlite3"
         return
@@ -400,6 +421,11 @@ def _validate_database(args):
         shop = profiles.get(shop_id)
         if shop['bound_shop_name'] and args.expected_shop_name != shop['bound_shop_name']:
             raise ValueError("--expected-shop-name 与空间绑定店铺名不一致")
+    if getattr(args, "run_dir", None) is not None:
+        from .drivers.image_adapter import own_data_path
+        run_dir_abs = checked_path(shop_dir, args.run_dir.expanduser().absolute(), directory=True)
+        own_data_path(run_dir_abs)
+        args.run_dir = run_dir_abs
     args.db = path
 
 

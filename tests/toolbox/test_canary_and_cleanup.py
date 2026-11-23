@@ -566,7 +566,7 @@ def test_sku_manual_resolve_saved_never_uses_older_run_readback(tmp_path, monkey
         for rid in ('run-1', 'run-2', 'run-3'):
             store.connection.execute(
                 "INSERT INTO runs VALUES(?,?,?,?,?,?)",
-                (rid, '2026-11-23T00:00:00+08:00', '2026-11-23T00:01:00+08:00', 'finished', '{}', '{}'),
+                (rid, '2026-11-23T00:00:00+08:00', '2026-11-23T00:01:00+08:00', 'finished', '{}', '{"driver":"real"}'),
             )
         store.set_module(ITEM, 'sku_images', 'done', run_id='run-1', fingerprint=fp_red,
                          source_run_id='run-1', action='readback')
@@ -591,3 +591,191 @@ def test_sku_manual_resolve_saved_never_uses_older_run_readback(tmp_path, monkey
         plan_legacy = cleanup.plan_sucai_cleanup(store, ledger, keep_days=0)
         assert black_name not in plan_legacy['stale_candidates']
         assert old_white not in plan_legacy['stale_candidates']
+
+
+def test_fake_run_blocked_on_real_db_and_simulated_proof_rejected(tmp_path, monkeypatch):
+    import asyncio
+    from toolbox.engine import Engine, FakeDriver
+    from toolbox.engine.plan import default_plan
+
+    monkeypatch.setattr(cleanup, 'default_lock_path', lambda: tmp_path / 'cleanup.lock')
+    shop_db = tmp_path / 'real/shops/one/state.sqlite3'
+    with pytest.raises(SystemExit) as exc:
+        cli.main(['--db', str(shop_db), 'run', '--mode', 'dry'])
+    assert exc.value.code == 2
+    assert not shop_db.exists()
+
+    mixed_db = tmp_path / 'mixed/state.sqlite3'
+    with StateStore(mixed_db) as store:
+        store.connection.execute(
+            "INSERT INTO runs VALUES(?,?,?,?,?,?)",
+            ('run-real-0', '2026-11-23T00:00:00+08:00', '2026-11-23T00:01:00+08:00', 'completed', '{}', '{"driver":"real"}'),
+        )
+        store.connection.commit()
+    assert cli.main(['--db', str(mixed_db), 'run', '--mode', 'dry']) == 2
+
+    task = Task(ITEM, tmp_path / 'materials')
+    sku_dir = task.material_dir / 'SKU图'
+    sku_dir.mkdir(parents=True)
+    Image.new('RGB', (80, 80), color=(220, 40, 40)).save(sku_dir / '红色.jpg')
+    fp_red = precheck_task(task)['sku_images'].fingerprint
+    fp_old = '111111' if fp_red[:6] != '111111' else '222222'
+    old_black = f'{ITEM}_{fp_old}_sku_01.jpg'
+    old_red = f'{ITEM}_{fp_old}_sku_02.jpg'
+    new_red = f'{ITEM}_{fp_red[:6]}_sku_01.jpg'
+    ledger = tmp_path / 'ledger.jsonl'
+    append_ledger(dict(type='file', status='ok', name=old_black, url='https://img.alicdn.com/imgextra/i1/1/O1CN01BLACK_!!1.jpg', fileId=801, ts='2020-01-01'), ledger)
+    append_ledger(dict(type='file', status='ok', name=old_red, url='https://img.alicdn.com/imgextra/i1/1/O1CN01OLDRED_!!1.jpg', fileId=802, ts='2020-01-01'), ledger)
+    append_ledger(dict(type='file', status='ok', name=new_red, url='https://img.alicdn.com/imgextra/i1/1/O1CN01NEWRED_!!1.jpg', fileId=803, ts='2020-01-01'), ledger)
+
+    plan = default_plan()
+    plan['run_mode'] = 'auto'
+    plan['modules']['sku_images']['enabled'] = True
+    with StateStore(tmp_path / 'sim/state.sqlite3') as store:
+        store.upsert_task(task)
+        engine = Engine(FakeDriver(), store, lock_path=tmp_path / 'run.lock', run_dir=tmp_path / 'sim/runs')
+        outcome = asyncio.run(engine.run_batch(plan=plan))
+        fake_run_id = outcome['run_id']
+        assert cleanup.plan_sucai_cleanup(store, ledger, keep_days=0)['stale_candidates'] == []
+
+        # 即使人工篡改 runs.fields 为 real，带 simulated 或假 URL 的 after.json 也必须被拒绝。
+        with store.connection:
+            store.connection.execute(
+                "UPDATE runs SET fields=? WHERE run_id=?",
+                ('{"driver":"real"}', fake_run_id),
+            )
+        assert cleanup.plan_sucai_cleanup(store, ledger, keep_days=0)['stale_candidates'] == []
+
+
+def test_unchanged_material_rerun_preserves_valid_sku_readback(tmp_path, monkeypatch):
+    import asyncio
+    from toolbox.engine import Engine, FakeDriver
+    from toolbox.engine.plan import default_plan
+
+    monkeypatch.setattr(cleanup, 'default_lock_path', lambda: tmp_path / 'cleanup.lock')
+
+    class StubRealDriver(FakeDriver):
+        is_fake = False
+        implemented_modules = frozenset(('sku_images',))
+        shop_name = SHOP
+
+    task1 = Task(ITEM, tmp_path / 'materials1')
+    sku1 = task1.material_dir / 'SKU图'
+    sku1.mkdir(parents=True)
+    Image.new('RGB', (80, 80), color=(220, 40, 40)).save(sku1 / '红色.jpg')
+    fp_red = precheck_task(task1)['sku_images'].fingerprint
+    fp_old = '111111' if fp_red[:6] != '111111' else '222222'
+    old_black = f'{ITEM}_{fp_old}_sku_01.jpg'
+    old_red = f'{ITEM}_{fp_old}_sku_02.jpg'
+    new_red = f'{ITEM}_{fp_red[:6]}_sku_01.jpg'
+
+    task2 = Task('9876543210987', tmp_path / 'materials2')
+    task2.material_dir.mkdir(parents=True)
+
+    ledger = tmp_path / 'ledger.jsonl'
+    append_ledger(dict(type='file', status='ok', name=old_black, url='https://img.alicdn.com/imgextra/i1/1/O1CN01BLACK_!!1.jpg', fileId=811, ts='2020-01-01'), ledger)
+    append_ledger(dict(type='file', status='ok', name=old_red, url='https://img.alicdn.com/imgextra/i1/1/O1CN01OLDRED_!!1.jpg', fileId=812, ts='2020-01-01'), ledger)
+    append_ledger(dict(type='file', status='ok', name=new_red, url='https://img.alicdn.com/imgextra/i1/1/O1CN01NEWRED_!!1.jpg', fileId=813, ts='2020-01-01'), ledger)
+
+    proof_dir = tmp_path / 'runs/run-real-1/proofs' / ITEM
+    proof_dir.mkdir(parents=True)
+    (proof_dir / 'after.json').write_text(json.dumps({
+        'stage': 'readback', 'item_id': ITEM, 'warnings': [],
+        'modules': {'sku_images': {'images': [
+            {'color': '黑色', 'key': 'O1CN01BLACK_!!1.jpg'},
+            {'color': '红色', 'key': 'O1CN01NEWRED_!!1.jpg'},
+        ]}},
+    }), encoding='utf-8')
+
+    plan = default_plan()
+    plan['run_mode'] = 'auto'
+    for m in MODULE_ORDER:
+        plan['modules'][m]['enabled'] = (m == 'sku_images')
+
+    with StateStore(tmp_path / 'state.db') as store:
+        store.upsert_task(task1)
+        store.upsert_task(task2)
+        with store.connection:
+            store.connection.execute(
+                "INSERT INTO runs VALUES(?,?,?,?,?,?)",
+                ('run-real-1', '2026-11-23T00:00:00+08:00', '2026-11-23T00:01:00+08:00',
+                 'completed', '{}', '{"driver":"real"}'),
+            )
+        for m in MODULE_ORDER:
+            store.set_module(
+                ITEM, m, 'done' if m == 'sku_images' else 'skipped',
+                **({'run_id': 'run-real-1', 'fingerprint': fp_red, 'source_run_id': 'run-real-1', 'action': 'readback'}
+                   if m == 'sku_images' else {}),
+            )
+
+        # 重跑无变化：ITEM 被引擎跳过，record_item 把 run-real-1 的快照复制到 run-2。
+        engine = Engine(StubRealDriver(), store, lock_path=tmp_path / 'run.lock',
+                        run_dir=tmp_path / 'runs')
+        res = asyncio.run(engine.run_batch(plan=plan))
+        assert res['items'][0]['item_id'] == ITEM and res['items'][0]['status'] == 'skipped'
+
+        cleanup_plan = cleanup.plan_sucai_cleanup(store, ledger, keep_days=0)
+        assert cleanup_plan['stale_candidates'] == [old_red]
+        assert old_black not in cleanup_plan['stale_candidates']
+
+
+def test_custom_run_dir_reads_sku_proofs_and_reconciles_mark_purged(tmp_path, monkeypatch):
+    monkeypatch.setattr(cleanup, 'default_lock_path', lambda: tmp_path / 'cleanup.lock')
+    profiles = ShopProfiles(tmp_path)
+    profiles.create('测试', 'one')
+    profiles.bind('one', SHOP)
+    shop_dir = profiles.directory('one')
+    db = shop_dir / 'state.sqlite3'
+
+    task = Task(ITEM, tmp_path / 'materials')
+    sku_dir = task.material_dir / 'SKU图'
+    sku_dir.mkdir(parents=True)
+    Image.new('RGB', (80, 80), color=(220, 40, 40)).save(sku_dir / '红色.jpg')
+    fp_red = precheck_task(task)['sku_images'].fingerprint
+    fp_old = '111111' if fp_red[:6] != '111111' else '222222'
+    old_black = f'{ITEM}_{fp_old}_sku_01.jpg'
+    old_red = f'{ITEM}_{fp_old}_sku_02.jpg'
+    new_red = f'{ITEM}_{fp_red[:6]}_sku_01.jpg'
+
+    custom_runs = shop_dir / 'custom_runs'
+    ledger = custom_runs / 'real/preupload_ledger.jsonl'
+    append_ledger(dict(type='file', status='ok', name=old_black, url='https://img.alicdn.com/imgextra/i1/1/O1CN01BLACK_!!1.jpg', fileId=821, ts='2020-01-01'), ledger)
+    append_ledger(dict(type='file', status='ok', name=old_red, url='https://img.alicdn.com/imgextra/i1/1/O1CN01OLDRED_!!1.jpg', fileId=822, ts='2020-01-01'), ledger)
+    append_ledger(dict(type='file', status='ok', name=new_red, url='https://img.alicdn.com/imgextra/i1/1/O1CN01NEWRED_!!1.jpg', fileId=823, ts='2020-01-01'), ledger)
+
+    proof_dir = custom_runs / 'run-sku1/proofs' / ITEM
+    proof_dir.mkdir(parents=True)
+    (proof_dir / 'after.json').write_text(json.dumps({
+        'stage': 'readback', 'item_id': ITEM, 'warnings': [],
+        'modules': {'sku_images': {'images': [
+            {'color': '黑色', 'key': 'O1CN01BLACK_!!1.jpg'},
+            {'color': '红色', 'key': 'O1CN01NEWRED_!!1.jpg'},
+        ]}},
+    }), encoding='utf-8')
+
+    with StateStore(db) as store:
+        store.upsert_task(task)
+        with store.connection:
+            store.connection.execute(
+                "INSERT INTO runs VALUES(?,?,?,?,?,?)",
+                ('run-sku1', '2026-11-23T00:00:00+08:00', '2026-11-23T00:01:00+08:00',
+                 'completed', '{}', '{"driver":"real"}'),
+            )
+        for m in MODULE_ORDER:
+            store.set_module(
+                ITEM, m, 'done' if m == 'sku_images' else 'skipped',
+                **({'run_id': 'run-sku1', 'fingerprint': fp_red, 'source_run_id': 'run-sku1', 'action': 'readback'}
+                   if m == 'sku_images' else {}),
+            )
+
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    with pytest.raises(SystemExit) as exc:
+        cli.main(['--db', str(db), 'cleanup-images', '--expected-shop-name', SHOP,
+                  '--run-dir', str(outside), '--keep-days', '0'])
+    assert exc.value.code == 2
+
+    assert cli.main(['--db', str(db), 'cleanup-images', '--expected-shop-name', SHOP,
+                     '--run-dir', str(custom_runs), '--keep-days', '0', '--mark-purged', old_red, '--json']) == 0
+    remaining = load_ledger(ledger)
+    assert old_red not in remaining and old_black in remaining and new_red in remaining

@@ -1,4 +1,5 @@
 """千牛编辑页及素材中心的只读契约巡检。"""
+import time
 from types import SimpleNamespace
 
 from toolbox.compat import sanitize
@@ -17,11 +18,26 @@ async def check_shop(page, expected_shop_name, timeout_ms=15000):
     if await risk_widget_visible(page):
         raise DriverError('captcha', '页面出现验证码或风控')
     shop = page.locator('[class*="UserArea_shopName"]')
-    try:
-        await shop.first.wait_for(state='visible', timeout=timeout_ms)
-        name = (await shop.inner_text(timeout=timeout_ms)).strip() if await shop.count() == 1 else ''
-    except Exception:
-        name = ''
+    name = ''
+    if timeout_ms > 0:
+        try:
+            started = time.monotonic()
+            deadline = started + timeout_ms / 1000
+            await shop.first.wait_for(state='visible', timeout=timeout_ms)
+            for _ in range((timeout_ms + 199) // 200 + 1):
+                remaining = timeout_ms - int((time.monotonic() - started) * 1000)
+                if remaining <= 0 or await shop.count() != 1:
+                    break
+                text = (await shop.first.inner_text(timeout=min(2000, remaining)) or '').strip()
+                if text:
+                    name = text
+                    break
+                remaining = int((deadline - time.monotonic()) * 1000)
+                if remaining <= 0:
+                    break
+                await page.wait_for_timeout(min(200, remaining))
+        except Exception:
+            name = ''
     if not name or name != expected_shop_name:
         raise DriverError('account_mismatch', '无法核对唯一店铺名或店铺与预期不一致')
     return name

@@ -42,6 +42,7 @@ class Page:
         self.frames = [self]
         self.close = AsyncMock()
         self.wait_for_load_state = AsyncMock()
+        self.wait_for_timeout = AsyncMock()
         self.title = AsyncMock(return_value='')
         self.element = MagicMock()
         self.element.first = self.element
@@ -188,11 +189,15 @@ def test_offline_cli_uses_gui_ledger_and_exports_new_file(tmp_path, capsys):
     assert json.loads(report.read_text())['stale_candidates'] == [first]
 
 
+@pytest.mark.parametrize('filename,expected_prefix', [
+    (ITEM + '_m11_01_aaaaaaaa.jpg', ITEM + '_m11_'),
+    (ITEM + '_c77523_m11_01.jpg', ITEM + '_c77523_m11_'),
+])
 @pytest.mark.parametrize('wrong_shop', [False, True])
-async def test_verify_online_reads_only_bound_folder_and_search(monkeypatch, wrong_shop):
-    filename = ITEM + '_m11_01_aaaaaaaa.jpg'
+async def test_verify_online_reads_only_bound_folder_and_search(monkeypatch, filename, expected_prefix, wrong_shop):
     page = Page('shop' if wrong_shop else '')
     page.main_frame = page
+    page.get_by_text = MagicMock(return_value=page.element)
     page.element.is_visible = AsyncMock(return_value=True)
     page.element.nth.return_value = page.element
     page.element.get_by_text.return_value = page.element
@@ -213,12 +218,58 @@ async def test_verify_online_reads_only_bound_folder_and_search(monkeypatch, wro
     else:
         report = await cleanup.verify_cleanup_online(session, [filename], expected_shop_name=SHOP)
         assert report == {filename: {'visible_copies': 1, 'status': 'visible'}}
-        up.click.assert_awaited_once_with(page.element)
-        page.element.get_by_text.assert_any_call('自动上架', exact=True)
-        up.search_names.assert_awaited_once_with(ITEM + '_m11_', close_dialogs=False)
+        up.click.assert_not_awaited()
+        page.get_by_text.assert_any_call('自动上架', exact=True)
+        page.element.get_by_text.assert_any_call(filename, exact=True)
+        up.search_names.assert_awaited_once_with(expected_prefix, close_dialogs=False)
         up.upload_round.assert_not_called()
     up.detach.assert_called_once()
     page.close.assert_awaited_once()
+
+
+async def test_check_shop_polls_until_non_empty():
+    page = Page()
+    page.element.inner_text = AsyncMock(side_effect=['', '  ', SHOP])
+    assert await canary.check_shop(page, SHOP, timeout_ms=2000) == SHOP
+    assert page.wait_for_timeout.await_count == 2
+
+
+def test_cleanup_supports_6hex_batch_shrunk_slot_detail3_and_unregistered(tmp_path, monkeypatch):
+    monkeypatch.setattr(cleanup, 'default_lock_path', lambda: tmp_path / 'cleanup.lock')
+    task = Task(ITEM, tmp_path / 'materials')
+    images = task.material_dir / '主图1x1'
+    images.mkdir(parents=True)
+    for i in range(1, 4):
+        Image.new('RGB', (80, 80), color=i * 40).save(images / f'{i}.jpg')
+    fp_now = precheck_task(task)['images_11'].fingerprint[:6]
+    fp_old = '111111' if fp_now != '111111' else '222222'
+    other_item = '9876543210987'
+    path = tmp_path / 'ledger.jsonl'
+    current_batch = [f'{ITEM}_{fp_now}_m11_{i:02d}.jpg' for i in range(1, 4)]
+    old_batch = [f'{ITEM}_{fp_old}_m11_{i:02d}.jpg' for i in range(1, 6)]
+    detail_old = [f'{other_item}_aaaaaa_detail_{i:03d}.jpg' for i in range(1, 3)]
+    detail_latest = [f'{other_item}_bbbbbb_detail_{i:03d}.jpg' for i in range(1, 2)]
+    for name in old_batch + current_batch + detail_old + detail_latest:
+        write_file(path, name)
+    with StateStore(tmp_path / 'state.db') as store:
+        store.upsert_task(task)
+        for m in MODULE_ORDER:
+            store.set_module(ITEM, m, 'done')
+        plan = cleanup.plan_sucai_cleanup(store, path, keep_days=0)
+        assert set(plan['stale_candidates']) == set(old_batch + detail_old)
+        assert set(plan['groups'][f'{ITEM}_{fp_old}_m11_']) == set(old_batch)
+        assert set(plan['groups'][f'{other_item}_aaaaaa_detail_']) == set(detail_old)
+        assert plan['protected_summary'] == {'current': 3, 'last_slot_version': 1}
+        with pytest.raises(ValueError, match='拒绝核销'):
+            cleanup.mark_candidates_purged(store, path, [old_batch[0], current_batch[0]], keep_days=0)
+        with pytest.raises(ValueError, match='拒绝核销'):
+            cleanup.mark_candidates_purged(store, path, [detail_latest[0]], keep_days=0)
+        purged = old_batch + [detail_old[0]]
+        assert cleanup.mark_candidates_purged(store, path, purged, keep_days=0) == purged
+        ledger = load_ledger(path)
+        for name in purged:
+            assert name not in ledger
+        assert current_batch[0] in ledger and detail_latest[0] in ledger
 
 
 def test_corrupt_ledger_blocks_cleanup_and_mark(tmp_path):

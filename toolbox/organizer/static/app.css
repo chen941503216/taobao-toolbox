@@ -321,3 +321,12 @@ header button:hover,header .button:hover,header summary:hover{background:var(--s
   button:active:not(:disabled){transform:none}
   .card.skip-highlight{animation-timing-function:steps(1,end)}
 }
+
+.detail-split-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.detail-split-bar[hidden] { display: none; }
+.detail-split-notice { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; flex-basis: 100%; color: #854d0e; background: #fffbeb; padding: 8px; border-radius: 6px; }
+#split-preview-scroll { max-height: 55vh; overflow: auto; }
+#split-preview-stage { position: relative; width: fit-content; margin: auto; }
+#split-preview-image { display: block; max-width: 100%; height: auto; }
+#split-preview-lines { position: absolute; inset: 0; pointer-events: none; }
+.split-preview-line { position: absolute; left: 0; right: 0; border-top: 2px dashed #b45309; box-shadow: 0 1px 0 #FFFFFF; }

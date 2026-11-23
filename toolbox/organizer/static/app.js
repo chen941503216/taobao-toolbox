@@ -101,10 +101,10 @@ function assertWritable(target) {
   if (refreshing || globalBusy) throw new Error('正在刷新或同步工作区，请稍候再整理。');
   if (state.write_locked || (state.rollback_conflicts || []).some(c => c.folder_name === target.folder_name) || recovering.has(identity(target.scope, target.folder_name))) throw new Error('当前工作区已锁定或正在恢复，请等待或核对磁盘文件后解除锁定。');
 }
-function enqueueWrite({target, action, buildBody = () => ({}), execute = null, onSuccess = null}) {
+function enqueueWrite({target, action, buildBody = () => ({}), execute = null, onSuccess = null, expectedRevision = null}) {
   const frozen = Object.freeze({...target});
   try { assertWritable(frozen); } catch (error) { return Promise.reject(error); }
-  const task = {target:frozen, action, buildBody, execute, onSuccess, opId:uniqueId(), expectedRevision:null};
+  const task = {target:frozen, action, buildBody, execute, onSuccess, opId:uniqueId(), expectedRevision};
   Object.assign(task, Promise.withResolvers());
   queue.push(task); message('自动保存已排队…'); pump(); return task.promise;
 }
@@ -457,7 +457,7 @@ function moduleSig(row, module) {
   const base = [value.status, value.reasons, value.warnings, value.files, value.ordered_files, value.disabled_files, value.untracked_files, value.accepted_files, value.over_99_limit];
   if (module === 'images_34' || module === 'images_11') base.push(pool[module] || []);
   else if (module === 'long_image') base.push(pool.long_image || []);
-  else if (module === 'detail') base.push(pool.detail_groups || []);
+  else if (module === 'detail') base.push(pool.detail_groups || [], value.undoable_splits || [], value.stale_split_count || 0, row.split_summary || null);
   else if (module === 'sku_images') base.push(value.colors, value.catalog_colors, value.has_custom_targets, (row.catalog_match || {}).colors || []);
   else if (module === 'size_chart') base.push(value.review_status, value.chart_summary || null, (row.loose_files || []).map(f => f.relpath), ((row.modules || {}).detail || {}).files || []);
   return base;
@@ -849,6 +849,27 @@ function renderOrdered(row, module, parent) {
   }
   const undoButton = button('撤销', () => { if (!history.length) return; assertWritable(target); const previous = history.pop(); return save(previous,false); });
   append(box._actions, picker(box,target), undoButton, clearButton(row,module));
+  const splitBar = el('div', undefined, 'detail-split-bar');
+  if (detail) box.appendChild(splitBar);
+  function drawSplitBar() {
+    if (!detail) return;
+    splitBar.replaceChildren();
+    const tall = local.ordered.some(name => (infos.get(name) || {}).too_tall);
+    const undoable = value.undoable_splits || [];
+    splitBar.hidden = !!(local.untracked.length || (value.warnings || []).length ||
+      !(tall || undoable.length || value.stale_split_count));
+    if (splitBar.hidden) return;
+    if (tall) append(splitBar, busyButton('一键白边智能切段', () => mutate(target, 'detail/split-tall'), 'primary'));
+    if (undoable.length) append(splitBar, busyButton('撤销切段', () => mutate(target, 'detail/undo-split', {split_id:undoable[undoable.length - 1].split_id})));
+    else if (value.stale_split_count) append(splitBar, el('p', '切段记录已失效，原图备份在 .originals/。', 'hint'));
+    for (const entry of (currentRow.split_summary || {}).unsplit_files || []) {
+      if (!local.ordered.includes(entry.name)) continue;
+      const notice = el('div', undefined, 'warning detail-split-notice');
+      append(notice, el('span', entry.name + ' · ' + entry.reason),
+        button('预览切线并确认切段', () => openSplitPreview(target, entry.name)));
+      splitBar.appendChild(notice);
+    }
+  }
   const body = el('div',undefined,detail ? 'detail-split' : ''), left = el('div'), batchBar = el('div',undefined,'batch-bar'), enabled = el('div',undefined,detail ? 'grid' : 'slots'), reserve = el('div',undefined,'reserve');
   append(left,batchBar,enabled); body.appendChild(left); box.appendChild(body);
   const more = el('details',undefined,'more'), moreSummary = el('summary','更多操作 / 已禁用图片恢复区'); more.open = !!view(row).more[module]; more.addEventListener('toggle',() => { view(row).more[module] = more.open; }); append(more,moreSummary);
@@ -1010,6 +1031,7 @@ function renderOrdered(row, module, parent) {
       const actions = [button('首图',() => save({...local,ordered:[name,...local.ordered.filter(n => n !== name)]})),button('禁用',() => { selected.delete(name); return save({...local,ordered:local.ordered.filter(n => n !== name),disabled:[...local.disabled,name]}); })];
       if (detail) {
         actions.push(button('放大',() => openLightbox(info)));
+        if (info.too_tall) actions.push(button('切段', () => openSplitPreview(target, name)));
         const cropBtn = button('框选',() => openCrop(target,info)); cropBtn.title = '从该切片框选提取尺码图'; actions.push(cropBtn);
         const setChartBtn = button('设尺码',() => mutate(frozenTarget(currentRow,'size_chart'),'size-chart/extract',{source_relpath:info.relpath})); setChartBtn.title = '直接将此切片整张设为尺码表截图'; actions.push(setChartBtn);
       }
@@ -1036,6 +1058,7 @@ function renderOrdered(row, module, parent) {
     enabled.replaceChildren(); reserve.replaceChildren(); unconfirmed.replaceChildren(); unconfirmedGrid.replaceChildren(); batchBar.replaceChildren(); batchBar.hidden = !detail || !selected.size; undoButton.disabled = !history.length;
     moreSummary.textContent = local.disabled.length ? `更多操作 / 已禁用图片恢复区 (${local.disabled.length})` : '更多操作 / 已禁用图片恢复区';
     refreshHeaderStatus();
+    drawSplitBar();
     if (detail && selected.size) append(batchBar,el('span',`已选 ${selected.size} 张`),button('移到最前',() => save({...local,ordered:[...local.ordered.filter(n => selected.has(n)),...local.ordered.filter(n => !selected.has(n))]})),button('移到末尾',() => save({...local,ordered:reorder(local.ordered,selected,null)})),button('批量禁用',() => { const moving = local.ordered.filter(n => selected.has(n)); choose([]); return save({...local,ordered:local.ordered.filter(n => !moving.includes(n)),disabled:[...local.disabled,...moving]}); }),button('取消选择',() => { choose([]); draw(); }));
     const shown = detail ? local.ordered : local.ordered.slice(0,5);
     shown.forEach((name,index) => {
@@ -1059,6 +1082,7 @@ function renderOrdered(row, module, parent) {
     if (!detail && (itemPool(nextRow)[module] || []).length > 0 && ((nextRow.modules[module].ordered_files.length < 5) !== initialCanPlaceMain)) return false;
     currentRow = nextRow; value = nextRow.modules[module];
     refreshHeaderStatus();
+    drawSplitBar();
     const ws = $('workspace');
     if (ws && ws._syncTodo) ws._syncTodo(nextRow);
     if (detail) drawPhone();
@@ -1483,6 +1507,44 @@ function openChartReview(row) {
   return loadChartOcr(false);
 }
 function openLightbox(info) { dialogFocus.set('lightbox-dialog',document.activeElement); const n = $('lightbox-image'); n.src = info.url; n.alt = info.name; $('lightbox-dialog').showModal(); }
+let splitSession = null;
+async function openSplitPreview(target, filename) {
+  const row = getRow(target.folder_name), dialog = $('split-preview-dialog');
+  const previous = document.activeElement;
+  const preview = await api('detail/split-preview', {scope:target.scope, folder_name:target.folder_name, target_file:filename}, target);
+  if (!sameTarget(target) || getRow(target.folder_name)?.revision !== row.revision || dialog.open) return;
+  if (!preview.too_tall) throw new Error('当前图片无需切段。');
+  splitSession = {target, filename, cuts:preview.cuts, revision:row.revision, preview};
+  dialogFocus.set('split-preview-dialog', previous);
+  const status = $('split-preview-status'), lines = $('split-preview-lines'), image = $('split-preview-image');
+  status.textContent = preview.can_auto_split ? '已识别白边安全切缝' : '未检出通栏白边 · 需人工确认均匀切线';
+  status.className = preview.can_auto_split ? 'badge ready' : 'badge warning';
+  $('split-preview-heights').textContent = preview.segment_heights.join(' / ') + ' px';
+  lines.replaceChildren();
+  for (const cut of preview.cuts) {
+    const line = el('div', undefined, 'split-preview-line');
+    line.style.top = (cut / preview.height * 100) + '%';
+    lines.appendChild(line);
+  }
+  $('split-confirm').disabled = true;
+  image.onload = () => { if (splitSession?.preview === preview) $('split-confirm').disabled = false; };
+  image.onerror = () => { if (splitSession?.preview === preview) status.textContent = '原图加载失败，请重新打开。'; };
+  image.src = preview.url;
+  dialog.showModal();
+}
+$('split-confirm').addEventListener('click', () => run(async () => {
+  if (!splitSession || $('split-confirm').disabled) return;
+  const {target, filename, cuts, revision} = splitSession;
+  $('split-preview-dialog').close();
+  await enqueueWrite({target, action:'detail/split-tall', expectedRevision:revision,
+    buildBody:() => ({files:[filename], allow_fallback:true, custom_cuts:cuts})});
+}));
+$('split-preview-dialog').addEventListener('close', () => {
+  splitSession = null;
+  $('split-preview-image').onload = null;
+  $('split-preview-image').onerror = null;
+});
+
 function openCrop(target, info) {
   dialogFocus.set('crop-dialog',document.activeElement);
   const n = $('crop-image'); cropSession = {target:Object.freeze({...target,module:'size_chart'}),info,ready:false,start:null,box:null}; $('crop-confirm').disabled = true; $('crop-selection').hidden = true; $('crop-hint').textContent = '正在加载原图…';
@@ -1671,6 +1733,7 @@ $('chart-review-approve').addEventListener('click', () => {
   });
 });
 if (typeof HTMLButtonElement === 'undefined' || !('commandForElement' in HTMLButtonElement.prototype)) {
+  $('split-cancel').addEventListener('click', () => $('split-preview-dialog').close());
   $('crop-cancel').addEventListener('click', () => $('crop-dialog').close());
   $('chart-review-cancel').addEventListener('click', () => {
     if (chartSession && chartSession.saving) return;
@@ -1698,8 +1761,8 @@ if (typeof HTMLDialogElement === 'undefined' || !('closedBy' in HTMLDialogElemen
     $('lightbox-dialog').close();
   });
 }
-['crop-dialog','chart-review-dialog','lightbox-dialog'].forEach(id => $(id).addEventListener('close',() => {
-  if (id !== 'chart-review-dialog') $(id === 'crop-dialog' ? 'crop-image' : 'lightbox-image').removeAttribute('src');
+['split-preview-dialog','crop-dialog','chart-review-dialog','lightbox-dialog'].forEach(id => $(id).addEventListener('close',() => {
+  if (id !== 'chart-review-dialog') $(id === 'crop-dialog' ? 'crop-image' : id === 'split-preview-dialog' ? 'split-preview-image' : 'lightbox-image').removeAttribute('src');
   const previous = dialogFocus.get(id), target = previous && previous.isConnected ? previous : $('workspace');
   if (target && target.focus) target.focus({preventScroll:true}); dialogFocus.delete(id);
 }));

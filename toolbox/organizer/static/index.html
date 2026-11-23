@@ -31,6 +31,12 @@
 <div class="notice"><p id="message" role="status" aria-live="polite">正在加载本地工作区…</p><button id="dismiss-message" type="button" aria-label="清除通知">清除通知</button></div>
 <div class="layout"><aside><div class="side-controls"><input id="search" type="search" aria-label="查找款文件夹" placeholder="搜索目录 / ID / 标题"><div class="side-row"><select id="filter" aria-label="状态筛选"><option value="all">全部</option><option value="draft">待绑 ID</option><option value="invalid">需处理</option><option value="ready">本地检查通过</option></select><button id="next-pending" type="button">下一待处理款</button></div><p id="next-pending-status" class="hint side-hint" role="status" hidden></p></div><p class="hint side-hint">↑/↓ 切款 · 点圆点直达模块 · 红色需处理，橙色有提醒</p><nav id="items" aria-label="款目录列表"></nav></aside><main id="workspace" tabindex="-1"><div class="empty">从左侧选择一款，开始整理。</div></main></div>
 <footer>来源原图保留在原位 · 槽位旧文件可在备选或 .originals/ 找到 · 整理与尺码审核完成后点右上角按钮同步桌面</footer>
+<dialog id="split-preview-dialog" aria-labelledby="split-preview-title">
+<h2 id="split-preview-title">预览详情图切线</h2>
+<p id="split-preview-status" class="badge"></p><p id="split-preview-heights" class="hint"></p>
+<div id="split-preview-scroll"><div id="split-preview-stage"><img id="split-preview-image" alt="待切段详情图"><div id="split-preview-lines" aria-hidden="true"></div></div></div>
+<div class="bar"><button id="split-confirm" type="button" class="primary" disabled>确认切段</button><button id="split-cancel" type="button" commandfor="split-preview-dialog" command="close">取消</button></div>
+</dialog>
 <dialog id="crop-dialog" aria-labelledby="crop-title"><h2 id="crop-title">框选提取尺码图</h2><p class="hint">原图加载后拖拽选框，按自然尺寸提取；宽高至少 8 像素。</p><div id="crop-stage"><img id="crop-image" alt="待框选原图"><div id="crop-selection" hidden></div></div><p id="crop-hint" role="status"></p><div class="bar"><button id="crop-confirm" type="button" disabled>确认提取尺码图</button><button id="crop-cancel" type="button" commandfor="crop-dialog" command="close">取消</button></div></dialog>
 <dialog id="chart-review-dialog" aria-labelledby="chart-review-title">
   <h2 id="chart-review-title">尺码表识别与核对</h2>

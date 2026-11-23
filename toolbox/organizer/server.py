@@ -30,12 +30,15 @@ ASSETS = Path(__file__).parent / 'static'
 CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'"
 MAX_BODY = 24 * 1024 * 1024
 ACTION_ALIASES = {
+    'detail/split-preview': 'detail_split_preview',
+    'detail/split-tall': 'detail_split_tall',
+    'detail/undo-split': 'detail_undo_split',
     'size-chart/candidates': 'candidates',
     'size-chart/extract': 'extract',
     'size-chart/ocr': 'chart_ocr',
     'size-chart/approve': 'chart_approve',
 }
-SINGLE_ITEM_WRITE_ACTIONS = {'bind', 'convert', 'route', 'order', 'renumber', 'sku', 'sku_targets', 'place', 'auto_organize', 'extract', 'chart_approve', 'clear', 'upload'}
+SINGLE_ITEM_WRITE_ACTIONS = {'detail_split_tall', 'detail_undo_split', 'bind', 'convert', 'route', 'order', 'renumber', 'sku', 'sku_targets', 'place', 'auto_organize', 'extract', 'chart_approve', 'clear', 'upload'}
 WRITE_ACTIONS = SINGLE_ITEM_WRITE_ACTIONS | {'batch_auto_organize', 'batch_bind', 'batch_convert_pngs', 'upload_abort', 'clear_conflict', 'catalog_import', 'catalog_sync', 'sync_tasks', 'sync_live_skus'}
 
 
@@ -380,7 +383,7 @@ class OrganizerServer:
 
     def request(self, action, data, readonly=False):
         action = ACTION_ALIASES.get(action, action)
-        if readonly and (action in WRITE_ACTIONS or action == 'chart_ocr'):
+        if readonly and (action in WRITE_ACTIONS or action in {'chart_ocr', 'detail_split_preview'}):
             raise ValueError('该操作必须使用 POST')
         if self.request_handler is not None:
             return self.request_handler(action, data, readonly)
@@ -393,7 +396,7 @@ class OrganizerServer:
         with self._lock:
             if self._closed:
                 raise OrganizerConflict('整理台已关闭')
-            if readonly and (action in WRITE_ACTIONS or action == 'chart_ocr'):
+            if readonly and (action in WRITE_ACTIONS or action in {'chart_ocr', 'detail_split_preview'}):
                 raise ValueError('该操作必须使用 POST')
             if data.get('scope') is not None and data['scope'] != self.scope:
                 raise OrganizerConflict('店铺空间或素材目录已切换，请刷新后操作')
@@ -455,6 +458,8 @@ class OrganizerServer:
                     return search_catalog(entries, data.get('query', ''), 20)
                 if action == 'candidates':
                     return ws.scan_size_chart_candidates(folder)
+                if action == 'detail_split_preview':
+                    return ws.preview_detail_split(folder, data['target_file'])
                 if action == 'chart_ocr':
                     return ws.recognize_size_chart(
                         folder,
@@ -557,17 +562,27 @@ class OrganizerServer:
                             processing=data.get('processing'),
                             expected_review_identity=expected_review_identity,
                         )
+                    elif action == 'detail_split_tall':
+                        result = ws.split_tall_details(folder, files=data.get('files'),
+                                                       allow_fallback=data.get('allow_fallback') is True,
+                                                       custom_cuts=data.get('custom_cuts'))
+                    elif action == 'detail_undo_split':
+                        result = ws.undo_detail_split(folder, split_id=data.get('split_id'))
                     elif action == 'clear':
                         result = ws.clear_module(folder, data['module'])
                     elif action == 'upload':
                         result = self._upload(data)
                     else:
                         raise ValueError('未知整理台操作')
-                    if action in WRITE_ACTIONS and not (isinstance(result, dict) and result.get('staged')):
+                    if (action in WRITE_ACTIONS and not (isinstance(result, dict) and result.get('staged'))
+                            and (action != 'detail_split_tall' or ws.mutation_serial != serial)):
                         committed = True
                         self.on_mutated()
                     if folder and isinstance(result, dict) and 'folder_name' in result:
+                        summary = result.get('split_summary')
                         result = ws.inspect_item(folder, load_catalog(self.space_path))
+                        if summary is not None:
+                            result['split_summary'] = summary
                     self._remember(key, action, digest, result)
                     return result
                 except OrganizerRollbackError as exc:

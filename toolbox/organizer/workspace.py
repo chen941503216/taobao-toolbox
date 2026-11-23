@@ -257,6 +257,12 @@ class _Transaction:
             raise OrganizerRollbackError('{}；部分文件回滚冲突：{}'.format(cause or '', conflicts), conflicts) from cause
 
 
+def is_item_ready(item):
+    statuses = [module.get("status") for module in item.get("modules", {}).values()]
+    return bool(item.get("bound") and item.get("item_id") and not item.get("error")
+                and not item.get("untracked_count") and "invalid" not in statuses and "ready" in statuses)
+
+
 class MaterialWorkspace:
     def __init__(self, material_root, *, settings=None, cleanup=True):
         self.root = validated_material_root(material_root)
@@ -917,6 +923,7 @@ class MaterialWorkspace:
             for info in sku_mod['files']:
                 info.update(color_name=Path(info['name']).stem,
                             color_matches=Path(info['name']).stem in effective_colors)
+        view["is_ready"] = is_item_ready(view)
         return view
 
     def _revision(self, item):
@@ -973,7 +980,7 @@ class MaterialWorkspace:
             try:
                 return self.inspect_item(folder.name, catalog_entries, fast=use_fast)
             except (OSError, ValueError) as exc:
-                return {'folder_name': folder.name, 'bound': False, 'item_id': '', 'note': '',
+                return {'folder_name': folder.name, 'is_ready': False, 'bound': False, 'item_id': '', 'note': '',
                         'error': str(exc), 'modules': {m: {'status': 'invalid', 'reasons': [str(exc)]} for m in MODULE_ORDER},
                         'candidates': [], 'loose_count': 0, 'png_count': 0, 'untracked_count': 0, 'cleared_modules': [],
                         'candidate_pool': {'images_34': [], 'images_11': [], 'long_image': [], 'detail_groups': [], 'other': []}}
@@ -983,7 +990,9 @@ class MaterialWorkspace:
         with ThreadPoolExecutor(max_workers=min(8, len(folders)), thread_name_prefix='organizer-scan') as pool:
             return list(pool.map(inspect_one, folders))
 
-    def scan_bound_tasks(self):
+    def scan_bound_tasks(self, *, only_ready=False):
+        if type(only_ready) is not bool:
+            raise ValueError("only_ready 必须为布尔值")
         scan, groups = ScanResult(), {}
         if self.single_item_mode:
             folders = [self.root] if not system_file(self.root) else []
@@ -1009,6 +1018,13 @@ class MaterialWorkspace:
         for item_id, tasks in groups.items():
             if len(tasks) != 1:
                 scan.errors.append('重复宝贝ID {}，相关目录均未导入'.format(item_id))
+            elif only_ready:
+                task = tasks[0]
+                try:
+                    if self.inspect_item(task.material_dir.name, fast=False)["is_ready"]:
+                        scan.tasks.append(task)
+                except (ValueError, OSError) as exc:
+                    scan.errors.append(str(exc))
             else:
                 scan.tasks.extend(tasks)
         return scan

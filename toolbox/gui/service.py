@@ -407,11 +407,11 @@ class ToolboxService:
         self._precheck = None
         self.events.put({"type": "organizer_mutated", "driver": self.driver_mode})
 
-    def _organizer_sync_tasks(self):
+    def _organizer_sync_tasks(self, *, only_ready=False):
         self._idle()
         if self._organizer is None:
             raise ValueError("请先打开素材整理台")
-        scan = self._organizer.workspace.scan_bound_tasks()
+        scan = self._organizer.workspace.scan_bound_tasks(only_ready=only_ready)
         # 调用者持有机器锁；数据库始终在唯一引擎线程访问。图像解码校验交由桌面后台扫描，不阻塞服务线程。
         result = {"imported": register_tasks(self._store, scan.tasks), "errors": scan.errors,
                   "unrecognized": scan.unrecognized, "pending_reviews_deferred": True}
@@ -1182,7 +1182,10 @@ class ToolboxService:
         self._running.set()
         phase = "selfcheck" if self.driver_mode == "real" else "run"
         if studio_mode:
-            self.events.put({"type": "run_accepted", "driver": self.driver_mode, "total": len(current["items"])})
+            self.events.put({"type": "run_accepted", "driver": self.driver_mode, "total": len(current["items"]),
+                             "plan": plan, "scope": current["scope"], "selected_ids": current["selected_ids"],
+                             "runnable_ids": [row["item_id"] for row in current["items"] if row["status"] == "runnable"],
+                             "timing": args.get("_timing")})
             accepted()
         try:
             if self.driver_mode == "real":

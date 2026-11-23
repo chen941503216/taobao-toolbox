@@ -1,8 +1,8 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-WEB_BUTTONS = ("选择目录", "应用目录", "扫描目录", "打开整理台", "完成整理，同步到桌面",
-               "检查素材", "开始运行", "开始运行（先只读自检）", "暂停", "继续", "安全停止", "查看历史报告")
+WEB_BUTTONS = ("选择目录", "应用目录", "扫描目录", "打开整理台", "完成整理，去检查方案",
+               "检查素材", "确认并开始", "确认并开始（先只读自检）", "暂停", "继续", "安全停止", "查看历史报告")
 
 
 def test_daily_workflow_uses_web_button_labels():

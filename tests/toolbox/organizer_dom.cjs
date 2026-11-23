@@ -81,6 +81,7 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
     if (url.includes('catalog_search')) return response([]);
     if (url === '/api/size-chart/candidates') return response([info('b.jpg','detail',{hit_words:['尺码']})]);
     if (url === '/api/clear_conflict') { backend.rollback_conflicts = []; return response({cleared:['款A']}); }
+    if (url === '/api/console/pending_reviews') return response({item_ids:['123456789001']});
     if (!body) throw new Error('Unexpected GET ' + url);
     assert.equal(body.scope,'scope-a'); assert.equal(options.headers['X-Organizer-Token'],'csrf');
     if (url === '/api/batch_auto_organize') return response({organized_count:1,total_count:2,organized_folders:['款B']});
@@ -912,6 +913,24 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   stateError = 0;
   backend.console_url = '/console';
   await ids.refresh.click();
+  assert.equal(ids['sync-tasks'].textContent, '完成整理，去检查方案');
+  assert.ok(ids['sync-ready'].disabled);
+  backend.items[0].modules.size_chart.status = 'ready';
+  backend.items[0].is_ready = true;
+  await ids.refresh.click();
+  let syncDestination = '';
+  windows.location.assign = url => { syncDestination = url; };
+  await ids['sync-ready'].click();
+  assert.equal(syncRequests().at(-1).body.only_ready, true);
+  assert.match(syncDestination, /^\/console#synced=\d+&pending=1$/);
+  const originalFetch = context.fetch;
+  syncDestination = '';
+  context.fetch = (url, opts) => url === '/api/sync_tasks' ? response({imported:0,errors:['重复宝贝ID']}) : originalFetch(url, opts);
+  await ids['sync-tasks'].click();
+  assert.equal(syncDestination, '');
+  assert.match(ids.message.textContent, /重复宝贝ID/);
+  assert.ok(ids.message.classList.contains('error'));
+  context.fetch = originalFetch;
   const workspaceImage = () => find(ids.workspace, n => n.tagName === 'IMG' && n.src?.startsWith('/image?'));
   await ids['dismiss-message'].click();
   imageError = '素材文件不存在';

@@ -143,7 +143,7 @@ async function post(action, payload = {}) {
 }
 
 function changeStep(step) {
-  if (step === 3 && !canStart() && !state?.running && !state?.last_run_result && !state?.latest_attention) return;
+  if (step === 3 && !canStart() && !busy() && !state?.last_run_result && !state?.latest_attention) return;
   for (let index = 1; index <= 3; index++) {
     toggleActive('step-' + index, index === step);
     visible('panel-' + index, index === step);
@@ -175,7 +175,6 @@ function syncControls() {
   disabled('pending-review-open', offline || running);
   disabled('precheck', offline || running || checkRequest || rootDirty || reviewing);
   disabled('start', !receiptReady);
-  disabled('next-run', !receiptReady);
   disabled('step-3', !receiptReady && !running && !state?.last_run_result && !state?.latest_attention);
   disabled('pause', !state?.running || state.paused);
   disabled('resume', !state?.running || !state.paused);
@@ -255,7 +254,7 @@ function renderHeader(resetRoot) {
   visible('simulation', !isReal());
   visible('scenario-area', !isReal());
   put('dry-option', isReal() ? '演练（会预传素材、可能留草稿，不提交商品）' : '演练（不提交）');
-  put('start', isReal() ? '开始运行（先只读自检）' : '开始运行');
+  put('start', isReal() ? '确认并开始（先只读自检）' : '确认并开始');
   put('simulation', info.identity.banner);
   toggleActive('mode-fake', !isReal());
   toggleActive('mode-real', isReal());
@@ -273,9 +272,8 @@ function renderHeader(resetRoot) {
 
 function capabilityBadge(key) {
   const status = state.capabilities.modules[key] || 'unavailable';
-  const badge = node('small', isReal() ? CAPABILITIES[status] : '模拟可用',
-    'capability ' + (isReal() ? status : 'fake'));
-  if (isReal() && status === 'authorized') {
+  const badge = node('small', CAPABILITIES[status], 'capability ' + status);
+  if (status === 'authorized') {
     badge.title = '已允许提交，但尚无真实保存与回读证据，建议先逐品确认小批试跑';
   }
   return badge;
@@ -330,11 +328,40 @@ function invalidate() {
   if (state) state.precheck_token = null;
   draftRevision++;
   $('precheck-seen').checked = false;
+  $('confirm-auto').checked = false;
   renderPrecheck();
   syncControls();
 }
 
+function duration(seconds) {
+  const value = Math.ceil(seconds);
+  if (value < 60) return value + ' 秒';
+  return Math.floor(value / 60) + ' 分 ' + (value % 60) + ' 秒';
+}
+
+function renderStartCard() {
+  // Badges describe real-store evidence in both modes; the simulation banner names the active driver.
+  const info = state.mode_info;
+  const mode = {confirm: '逐品确认（推荐）', dry: isReal() ? '演练（会预传素材、可能留草稿，不提交商品）' : '演练（不提交）', auto: '自动（无人值守提交）'};
+  const summary = receipt.summary;
+  $('start-context').replaceChildren(
+    node('p', (isReal() ? '真实店铺' : '模拟练习') + ' · ' + (info.shop?.display_name || info.active_shop_id) +
+      ' · ' + (info.shop?.bound_shop_name || '首次自检后绑定')),
+    node('p', '可运行 ' + summary.runnable + ' · 会跳过 ' + summary.skipped + ' · 不合格 ' + summary.invalid),
+    node('p', mode[value('run-mode')] + ' · 店铺智能优惠：' + (value('smart-discount') === 'enable' ? '开启智能优惠' : '放弃机会')));
+  $('start-modules').replaceChildren(...state.module_order.filter(key => checked('module-' + key)).map(key =>
+    append(node('span', state.module_labels[key] + ' '), capabilityBadge(key))));
+  const e = receipt.estimate;
+  if (!e) { put('estimate-text', '暂无耗时估算'); return; }
+  const basis = e.estimated ? '按启用模块数估算' : '按同类历史 ' + e.sample_count + ' 项的处理时长中位数';
+  put('estimate-text', (isReal() ? '' : '模拟模式极速运行，以下为按当前节奏换算的真实参考耗时。') +
+    '预计耗时 ' + e.seconds.map(duration).join(' 至 ') + '（' + basis + '，每品 ' + e.per_item_range.join('–') + ' 秒）。' +
+    (e.truncated ? '将在达到每日上限（' + e.daily_limit + '）后暂停。' : ''));
+}
+
 function renderPrecheck() {
+  visible('start-card', Boolean(receipt));
+  if (receipt) renderStartCard();
   visible('precheck-seen-label', Boolean(receipt));
   const blocked = Boolean(receipt && !receipt.summary.runnable);
   visible('precheck-blocked', blocked);
@@ -403,6 +430,13 @@ function applyRuntime(runtime) {
   $('run-progress').value = runtime.last_run_result && !runtime.stopped ? progress.total : progress.processed;
   put('progress-count', progress.total ? progress.processed + ' / ' + progress.total : '');
   put('progress-label', [progress.item_id, progress.module].filter(Boolean).join(' · ') || runtime.status_text);
+  const remaining = progress.remaining_seconds;
+  if (remaining) {
+    const now = Date.now();
+    const local = seconds => new Date(now + seconds * 1000).toLocaleTimeString();
+    put('run-eta', (isReal() ? '' : '按真实节奏换算 · ') + '预计剩余 ' + remaining.map(duration).join(' 至 ') +
+      (runtime.running ? ' · 预计完成时间（本机时间）' + remaining.map(local).join(' 至 ') : ' · 本批已结束'));
+  } else put('run-eta', '预计剩余 / 预计完成时间（本机时间）将在开始后显示');
   const wait = runtime.wait_state;
   visible('wait-area', wait.active);
   put('wait-label', wait.action_label + (wait.remaining_seconds == null ? '' : ' · ' + Math.ceil(wait.remaining_seconds) + ' 秒'));
@@ -441,7 +475,7 @@ function applyState(next) {
   const spaceChanged = first || next.space_key.join('|') !== state.space_key.join('|');
   const nextRuntime = Object.fromEntries(['running', 'paused', 'stopped', 'wait_state',
     'active_selfcheck_confirmation', 'active_item_confirmation', 'latest_attention',
-    'attention_message', 'last_run_result', 'status_text', 'progress', 'cursor', 'runtime_space_key'].map(key => [key, next[key]]));
+    'attention_message', 'last_run_result', 'status_text', 'batch', 'progress', 'cursor', 'runtime_space_key'].map(key => [key, next[key]]));
   if (first) state = {...next, running: false};
   else {
     for (const [key, value] of Object.entries(next)) if (!(key in nextRuntime)) state[key] = value;
@@ -454,6 +488,10 @@ function applyState(next) {
     rootDirty = false;
     invalidate();
     for (const scope of RUN_SCOPES) $('scope-' + scope).checked = scope === 'unfinished';
+    if (next.running && next.batch) {
+      for (const scope of RUN_SCOPES) $('scope-' + scope).checked = scope === next.batch.scope;
+      for (const id of next.batch.selected_ids) selected.add(id);
+    }
     renderPlan(state.plan_form);
     if (!first) {
       closeDialog();
@@ -468,6 +506,14 @@ function applyState(next) {
   applyRuntime(nextRuntime);
   renderTasks();
   renderPending();
+  if (first) {
+    const sync = /^#synced=(\d+)&pending=(\d+)$/.exec(location.hash);
+    if (sync) {
+      changeStep(2);
+      notice('已同步 ' + sync[1] + ' 个任务。待审尺码表 ' + sync[2] + ' 个。');
+      window.history.replaceState(null, '', '/console');
+    }
+  }
   if (spaceChanged || first) perform(refreshPending);
 }
 
@@ -537,6 +583,14 @@ function renderDecision() {
   decisionSent = false;
   put('decision-title', selfcheck ? '真实模式 · 确认店铺及只读自检' :
     (isReal() ? '逐品确认 · 真实店铺' : '逐品确认 · 模拟练习'));
+  const evidence = pending.evidence || {};
+  const skipped = (evidence.modules || []).filter(row => row.entry === false).map(row => state.module_labels[row.module]);
+  const highlights = [];
+  if (selfcheck && evidence.shop && !evidence.shop.bound_shop_name)
+    highlights.push('首次绑定店铺提醒：确认后将本空间绑定到「' + evidence.shop_name + '」。');
+  if (selfcheck && skipped.length) highlights.push('自检发现以下模块没有入口，将跳过：' + skipped.join('、'));
+  put('selfcheck-highlights', highlights.join('\n'));
+  visible('selfcheck-highlights', Boolean(highlights.length));
   put('decision-text', pending.text);
   put('decision-chart', pending.chart_preview || '');
   visible('decision-chart', Boolean(pending.chart_preview));
@@ -750,6 +804,7 @@ async function startRun() {
   try {
     await send('start', args);
     awaitingRun = true;
+    changeStep(3);
     $('confirm-auto').checked = false;
     invalidate();
     await poll();
@@ -1051,7 +1106,6 @@ function bindControls() {
   listen('next-plan', 'click', () => changeStep(2));
   listen('back-tasks', 'click', () => changeStep(1));
   listen('back-plan', 'click', () => changeStep(2));
-  listen('next-run', 'click', () => changeStep(3));
   listen('search', 'input', renderTasks);
   listen('select-all', 'change', () => {
     const on = checked('select-all');

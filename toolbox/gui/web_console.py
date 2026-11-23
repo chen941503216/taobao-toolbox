@@ -189,7 +189,7 @@ class StudioWebServer:
     @staticmethod
     def _new_runtime():
         return {
-            "running": False, "paused": False, "stopped": False,
+            "running": False, "paused": False, "stopped": False, "batch": None,
             "wait_state": dict(EMPTY_WAIT), "active_selfcheck_confirmation": None,
             "active_item_confirmation": None, "latest_attention": None, "attention_message": "",
             "last_run_result": None, "status_text": "已准备好，请添加任务并预检。",
@@ -243,6 +243,11 @@ class StudioWebServer:
         status = view.run_status_text(event)
         if kind == "run_accepted":
             runtime["running"] = True
+            batch = {key: event[key] for key in ("plan", "scope", "selected_ids", "runnable_ids") if key in event}
+            runtime["batch"] = batch
+            if event.get("timing"):
+                batch["estimate"] = self._estimate(batch["plan"], len(batch["runnable_ids"]), driver, event["timing"])
+                progress["remaining_seconds"] = batch["estimate"]["seconds"]
             progress["total"] = event["total"]
             status = "正在进行真实模式只读自检…" if driver == "real" else "正在启动本批模拟运行…"
         elif kind == "run_started":
@@ -255,6 +260,13 @@ class StudioWebServer:
             progress["item_id"] = event.get("item_id", "")
             if progress["item_id"] in self._run_ids:
                 progress["processed"] = self._run_ids.index(progress["item_id"]) + 1
+            batch = runtime.get("batch") or {}
+            estimate = batch.get("estimate")
+            if estimate and progress["item_id"] in batch["runnable_ids"]:
+                done = batch["runnable_ids"].index(progress["item_id"])
+                prefix = view.estimate_run_seconds(min(done, estimate["effective_count"]), batch["plan"]["pacing"],
+                                                   estimate["per_item_range"], driver)
+                progress["remaining_seconds"] = [a - b for a, b in zip(estimate["seconds"], prefix["seconds"])]
         elif kind == "module_start":
             progress["module"] = MODULE_LABELS.get(event.get("module"), "")
         elif kind in ("paused", "resumed"):
@@ -280,6 +292,7 @@ class StudioWebServer:
         self._apply_confirmation(event, kind, confirmation)
         if kind == "run_finished":
             result = event["result"]
+            progress["remaining_seconds"] = [0, 0]
             runtime["last_run_result"] = dict(result, text=view.batch_result_text(result))
             runtime["stopped"] = result.get("status") in ("attention", "stopped")
             progress["run_id"] = result.get("run_id")
@@ -352,6 +365,7 @@ class StudioWebServer:
         reader = self._reader(context)
         try:
             snapshot, runs = reader.snapshot(), reader.runs()
+            daily_count = reader.daily_count()
         finally:
             reader.close()
         tasks, modules, latest = snapshot["tasks"], snapshot["modules"], snapshot["latest"]
@@ -381,7 +395,7 @@ class StudioWebServer:
                 run.update(self._report_info(context, run["run_id"]))
             except ValueError:
                 run.update(has_visual_report=False, has_report_xlsx=False, visual_url=None, xlsx_url=None)
-        return dict(context, **self.runtime(context["space_key"]), tasks=rows, attention_rows=self._attention(snapshot), runs=runs,
+        return dict(context, **self.runtime(context["space_key"]), tasks=rows, daily_count=daily_count, attention_rows=self._attention(snapshot), runs=runs,
                     csrf_token=self.token, version=VERSION, module_order=MODULE_ORDER,
                     module_labels=MODULE_LABELS, preset_names=list(PRESETS),
                     plan_form=self._plan_form(context["settings"]["plan"], context))
@@ -390,6 +404,22 @@ class StudioWebServer:
         if context["mode_info"]["driver"] == "real":
             plan, _ = policy.filter_real_plan(checked_plan(plan), context["capabilities"]["modules"])
         return view.plan_to_form(plan)
+
+    def _timing(self, context, plan):
+        reader = self._reader(context)
+        try:
+            per_item, samples = reader.processing_range(plan)
+            return {"per_item": per_item, "samples": samples, "daily_count": reader.daily_count()}
+        finally:
+            reader.close()
+
+    @staticmethod
+    def _estimate(plan, n, driver, timing):
+        pacing = plan["pacing"]
+        estimate = view.estimate_run_seconds(n, pacing, timing["per_item"], driver,
+                                             daily_remaining=pacing["daily_limit"] - timing["daily_count"])
+        return dict(estimate, estimated=not timing["samples"], sample_count=timing["samples"],
+                    daily_count=timing["daily_count"], daily_limit=pacing["daily_limit"])
 
     def _validate_plan(self, data, context):
         form = data.get("form")
@@ -468,7 +498,7 @@ class StudioWebServer:
 
         response = organizer.request(action, data, readonly=readonly, dispatch=dispatch)
         if action == "state":
-            response = dict(response, console_url="/console", csrf_token=self.token)
+            response = dict(response, console_url="/console", csrf_token=self.token, space_key=args["_expected_space"])
         return response
 
     def organizer_image(self, query):
@@ -590,13 +620,18 @@ class StudioWebServer:
             _, error = _confirmation_chart(pending["evidence"])
             if error:
                 raise ValueError(error)
-        elif action == "start" and context["mode_info"]["driver"] == "fake" and data.get("scenario") is None:
-            args["scenario"] = "success"
+        elif action == "start":
+            args["_timing"] = self._timing(context, checked_plan(args["plan"]))
+            if context["mode_info"]["driver"] == "fake" and data.get("scenario") is None:
+                args["scenario"] = "success"
         elif action == "export_report":
             args["studio"] = True
         result = self._submit(ALIASES.get(action, action), **args)
         if action == "precheck":
             result["groups"] = view.precheck_groups(result)
+            plan = result["plan"]
+            result["estimate"] = self._estimate(plan, result["summary"]["runnable"], context["mode_info"]["driver"],
+                                                self._timing(context, plan))
         elif action == "ocr":
             for key in ("preview_png", "source_preview_png"):
                 if isinstance(result.get(key), bytes):

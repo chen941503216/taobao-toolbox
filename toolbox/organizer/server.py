@@ -534,7 +534,10 @@ class OrganizerServer:
                             raise OrganizerConflict('存在分批导入或回滚冲突，请等待完成或确认解除')
                         if self.sync_tasks is None:
                             raise ValueError('请从桌面工具箱打开整理台后同步任务')
-                        result = self.sync_tasks()
+                        only_ready = data.get('only_ready', False)
+                        if type(only_ready) is not bool:
+                            raise ValueError('only_ready 必须为布尔值')
+                        result = self.sync_tasks(only_ready=True) if only_ready else self.sync_tasks()
                         committed = True
                     elif action == 'upload_abort':
                         session = self._upload_sessions.get(data['batch_id'])

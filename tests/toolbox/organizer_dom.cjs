@@ -89,6 +89,11 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
       }
       return response({mode:'batch',shop_name:'测试店',synced_count:1,skipped_count:1,total_bound:2,synced:[{folder_name:'款B',item_id:'款B',title:'live',colors:['香槟金','星空灰']}],warnings:[],stopped_error:'',already_complete:false});
     }
+    if (url === '/api/detail/split-preview') {
+      assert.equal(body.target_file, 'tall.jpg');
+      return response({filename:'tall.jpg', url:'/image?path=tall.jpg', width:100, height:300,
+        too_tall:true, can_auto_split:false, mode:'uniform_fallback', cuts:[150], segment_heights:[150,150]});
+    }
     if (url === '/api/size-chart/ocr') {
       const r = currentBackend(body);
       const fromSaved = !!r._savedProcessing && !body.force_ocr;
@@ -149,6 +154,17 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
     } else if (url === '/api/bind') { row.item_id = body.item_id; row.note = body.note; row.bound = true; }
     else if (url === '/api/convert') { row.png_count = 0; }
     else if (url === '/api/auto_organize') { /* mock keeps row */ }
+    else if (url === '/api/detail/split-tall') {
+      if (!body.allow_fallback) return response({...row, split_summary:{split_count:0, generated_count:0,
+        split_files:[], unsplit_files:[{name:'tall.jpg', reason:'未检出可用通栏白边'}]}});
+      assert.deepEqual(body.files, ['tall.jpg']);
+      assert.deepEqual(body.custom_cuts, [150]);
+      row.modules.detail = {...row.modules.detail, undoable_splits:[{split_id:'split-1'}]};
+    }
+    else if (url === '/api/detail/undo-split') {
+      assert.equal(body.split_id, 'split-1');
+      row.modules.detail.undoable_splits = [];
+    }
     else if (url === '/api/size-chart/extract') { row.modules.size_chart.files = [info('尺码表.png')]; row.modules.size_chart.status = 'invalid'; row.modules.size_chart.review_status = '待审核尺码表'; row.modules.size_chart.chart_summary = null; }
     else if (url === '/api/size-chart/approve') {
       if (approveGate) { const gate = approveGate; approveGate = null; await gate; }
@@ -196,6 +212,68 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   await tick(); assert.equal(requests[0].url,'/api/state?fast=1');
   assert.equal(ids.space.textContent,attack); assert.equal(ids['catalog-count'].textContent,'商品索引 12 条'); assert.ok(ids.items.textContent.includes(attack));
   assert.equal(evaluate('current.folder_name'),'款A');
+  const cleanRow = clone(backend.items[0]);
+  await btn(moduleBox('detail'), '一键白边智能切段').click(); await idle();
+  assert.match(byClass(moduleBox('detail'), 'detail-split-notice').textContent, /tall.jpg/);
+  await btn(moduleBox('detail'), '预览切线并确认切段').click(); await idle();
+  assert.equal(ids['split-preview-dialog'].open, true);
+  assert.equal(ids['split-preview-lines'].children[0].style.top, '50%');
+  await ids['split-cancel'].click();
+  assert.equal(ids['split-preview-dialog'].open, false);
+  assert.equal(ids['split-preview-image'].src, undefined);
+  await btn(card('tall.jpg'), '切段').click(); await idle();
+  assert.equal(ids['split-confirm'].disabled, true);
+  ids['split-preview-image'].onload();
+  await ids['split-confirm'].click(); await idle();
+  assert.equal(ids['split-preview-dialog'].open, false);
+  await btn(moduleBox('detail'), '撤销切段').click(); await idle();
+
+  assert.equal(btn(card('a.jpg'), '放大').parentNode.classList.contains('detail-hover-bar'), true);
+  const drag = {types:['application/x-organizer-cards'],setData(type,value){this.payload = value;},getData(){return this.payload;}};
+  await card('a.jpg').querySelector('img').click();
+  await card('b.jpg').querySelector('img').fire('click', {ctrlKey:true});
+  let chartBox = moduleBox('size_chart');
+  const countExtract = () => requests.filter(r => r.url === '/api/size-chart/extract').length;
+  let extracts = countExtract();
+  await card('a.jpg').fire('dragstart', {dataTransfer:drag});
+  await drop(byClass(chartBox,'single-thumb'),drag);
+  assert.equal(countExtract(), extracts);
+  assert.match(ids.message.textContent,/一次只能拖入单张/);
+  ids['lightbox-dialog'].showModal();
+  await windows.fire('keydown',{key:'Escape'});
+  assert.equal(byClass(moduleBox('detail'),'batch-bar').hidden, false);
+  await ids['lightbox-dialog'].close();
+  const beforeEscape = card('a.jpg');
+  await windows.fire('keydown',{key:'Escape'});
+  assert.equal(byClass(moduleBox('detail'),'batch-bar').hidden, true);
+  assert.equal(card('a.jpg'), beforeEscape);
+  assert.equal(moduleBox('size_chart'), chartBox);
+  await card('a.jpg').fire('dragstart', {dataTransfer:drag});
+  await drop(byClass(chartBox,'single-thumb'),drag);
+  assert.equal(countExtract(), ++extracts);
+  assert.equal(requests.filter(r => r.url === '/api/size-chart/extract').at(-1).body.source_relpath, '详情图/a.jpg');
+
+  await btn(moduleBox('size_chart'),'扫描候选').click(); await idle();
+  await btn(moduleBox('size_chart'),'采用并去 OCR 核对').click(); await idle();
+  assert.equal(countExtract(), ++extracts);
+  assert.equal(ids['chart-review-dialog'].open, true);
+  await ids['chart-review-dialog'].close();
+  await btn(moduleBox('size_chart'),'框选提取').click();
+  assert.equal(ids['crop-full'].disabled, true);
+  Object.assign(ids['crop-image'], {naturalWidth:100, naturalHeight:150});
+  ids['crop-image'].onload();
+  assert.equal(ids['crop-full'].disabled, false);
+  await ids['crop-full'].click(); await idle();
+  assert.equal(countExtract(), ++extracts);
+  assert.equal(requests.filter(r => r.url === '/api/size-chart/extract').at(-1).body.crop_box, undefined);
+  assert.equal(ids['crop-dialog'].open, false);
+  assert.equal(ids['chart-review-dialog'].open, true);
+  await ids['chart-review-dialog'].close();
+  backend.items[0] = cleanRow;
+  rev = 1;
+  requests.splice(1);
+  await ids.refresh.click();
+
   const side0 = sidebarRow('款A'), side1 = sidebarRow('款B');
   await selectSidebar(side1); assert.equal(ids.items.children[1],side1,'sidebar node preserved across switch'); assert.ok(side1.classList.contains('active')); assert.ok(!side0.classList.contains('active'));
   await selectSidebar(side0); assert.equal(ids.items.children[0],side0,'sidebar node preserved on switch back');
@@ -731,10 +809,10 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.doesNotMatch(openingTag('crop-dialog'),/\sclosedby(?:\s|=|>)/);
   assert.doesNotMatch(openingTag('chart-review-dialog'),/\sclosedby(?:\s|=|>)/);
   assert.equal([...html.matchAll(/\sclosedby(?:\s|=|>)/gi)].length,1);
-  for (const id of ['crop-confirm','crop-cancel','chart-review-approve','chart-review-cancel','chart-review-reload','lightbox-close']) {
+  for (const id of ['crop-full','split-confirm','split-cancel','crop-confirm','crop-cancel','chart-review-approve','chart-review-cancel','chart-review-reload','lightbox-close']) {
     assert.match(openingTag(id),/\stype="button"(?:\s|>)/);
   }
-  for (const [id,dialog] of [['crop-cancel','crop-dialog'],['chart-review-cancel','chart-review-dialog'],['lightbox-close','lightbox-dialog']]) {
+  for (const [id,dialog] of [['split-cancel','split-preview-dialog'],['crop-cancel','crop-dialog'],['chart-review-cancel','chart-review-dialog'],['lightbox-close','lightbox-dialog']]) {
     assert.match(openingTag(id),new RegExp(`\\scommandfor="${dialog}"(?:\\s|>)`));
     assert.match(openingTag(id),/\scommand="close"(?:\s|>)/);
   }

@@ -1036,6 +1036,7 @@ function renderOrdered(row, module, parent) {
         const setChartBtn = button('设尺码',() => mutate(frozenTarget(currentRow,'size_chart'),'size-chart/extract',{source_relpath:info.relpath})); setChartBtn.title = '直接将此切片整张设为尺码表截图'; actions.push(setChartBtn);
       }
       bar(card,...actions);
+      if (detail) card.querySelector('.bar').classList.add('detail-hover-bar');
       if (!detail) pickCards.push({card, relpath: info.relpath});
       syncPickButton(card, info.relpath);
       let unit = card;
@@ -1078,6 +1079,15 @@ function renderOrdered(row, module, parent) {
     if (local.untracked.length) bar(unconfirmed,button('确认全部新图并启用',() => save({...local,ordered:[...local.ordered,...local.untracked],untracked:[]})));
     if (detail) { drawPhone(); phone.scrollTop = phoneScroll; }
   }
+  if (detail) box._clearSelection = () => {
+    if (!selected.size) return;
+    choose([]); anchor = null;
+    slotCards.forEach(({card}) => card.classList.remove('selected','located'));
+    batchBar.replaceChildren(); batchBar.hidden = true;
+    const phoneScroll = phone.scrollTop;
+    drawPhone();
+    phone.scrollTop = phoneScroll;
+  };
   box._syncOrderResult = nextRow => {
     if (!detail && (itemPool(nextRow)[module] || []).length > 0 && ((nextRow.modules[module].ordered_files.length < 5) !== initialCanPlaceMain)) return false;
     currentRow = nextRow; value = nextRow.modules[module];
@@ -1326,6 +1336,11 @@ function renderSKU(row, parent) {
     box.appendChild(more);
   }
 }
+async function extractAndReview(target, info) {
+  await mutate(target, 'size-chart/extract', {source_relpath:info.relpath});
+  const fresh = sameTarget(target) && getRow(target.folder_name);
+  if (fresh) return openChartReview(fresh);
+}
 function renderChart(row, parent) {
   const box = panel('尺码表 · 提取与审核', parent, 'size_chart'), value = row.modules.size_chart, target = frozenTarget(row, 'size_chart'); status(box, row, 'size_chart');
   const sources = [...row.modules.detail.files, ...(row.loose_files || [])], candidates = el('div', undefined, 'candidates-grid'), source = el('select'); source.setAttribute('aria-label', '框选原图');
@@ -1333,13 +1348,24 @@ function renderChart(row, parent) {
   append(box._actions, button('扫描候选', async () => {
     message('正在离线扫描尺码候选…'); const results = await api('size-chart/candidates', {scope: target.scope, folder_name: target.folder_name}, target); candidates.replaceChildren();
     if (!results.length) append(candidates, el('p', '未发现候选，请选择详情原图框选。', 'hint'));
-    results.forEach(info => { const card = mediaCard(info); append(card, el('p', (info.hit_words || []).join('/') + ' ' + (info.text_preview || info.error || ''), 'hint card-meta')); bar(card, button('框选此候选', () => openCrop(target, info))); candidates.appendChild(card); }); message('扫描完成，请核对候选并框选提取。');
+    results.forEach((info, idx) => {
+      const card = mediaCard(info);
+      append(card, el('p', (info.hit_words || []).join('/') + ' ' + (info.text_preview || info.error || ''), 'hint card-meta'));
+      bar(card, busyButton(idx === 0 ? '采用并去 OCR 核对' : '采用并核对', () => extractAndReview(target, info), idx === 0 ? 'primary' : ''),
+        button('框选此候选', () => openCrop(target, info)));
+      candidates.appendChild(card);
+    }); message('扫描完成，请核对候选。');
   }), picker(box, target, '导入截图', {single: true}), clearButton(row, 'size_chart'));
   const body = el('div', undefined, 'single-body'), file = value.files[0];
   const thumb = el('div', undefined, 'single-thumb' + (file ? '' : ' empty-slot')), infoBox = el('div', undefined, 'single-info'), pickBar = el('div', undefined, 'chart-select-bar');
   if (file) { const n = image(file, 320, true); n.addEventListener('click', () => openLightbox(file)); thumb.appendChild(n); }
   else thumb.textContent = '无截图\n拖入';
-  dropArea(thumb, target, {single: true});
+  dropArea(thumb, target, {single: true}, null, 'drop-replace', payload => {
+    if (payload.module !== 'detail') return;
+    if ((payload.files || []).length > 1) throw new Error('一次只能拖入单张详情切片设为尺码表。');
+    if (payload.relpaths?.length !== 1) return;
+    return mutate(target, 'size-chart/extract', {source_relpath:payload.relpaths[0]});
+  });
   append(pickBar, source, button('框选提取', () => { const info = sources.find(v => v.relpath === source.value); if (!info) throw new Error('请先导入详情原图或扫描候选。'); openCrop(target, info); }));
   append(infoBox, el('p', '审核状态：' + value.review_status, 'chart-status'));
   if (file) {
@@ -1547,11 +1573,17 @@ $('split-preview-dialog').addEventListener('close', () => {
 
 function openCrop(target, info) {
   dialogFocus.set('crop-dialog',document.activeElement);
-  const n = $('crop-image'); cropSession = {target:Object.freeze({...target,module:'size_chart'}),info,ready:false,start:null,box:null}; $('crop-confirm').disabled = true; $('crop-selection').hidden = true; $('crop-hint').textContent = '正在加载原图…';
-  n.onload = () => { if (!cropSession || cropSession.info !== info) return; cropSession.ready = n.naturalWidth >= 8 && n.naturalHeight >= 8; $('crop-hint').textContent = cropSession.ready ? '拖拽框选尺码区域。' : '图片尺寸太小，无法提取。'; };
-  n.onerror = () => { if (cropSession) { cropSession.ready = false; $('crop-confirm').disabled = true; $('crop-hint').textContent = '原图加载失败，请重新打开。'; } };
+  const n = $('crop-image'); cropSession = {target:Object.freeze({...target,module:'size_chart'}),info,ready:false,start:null,box:null}; $('crop-full').disabled = true; $('crop-confirm').disabled = true; $('crop-selection').hidden = true; $('crop-hint').textContent = '正在加载原图…';
+  n.onload = () => { if (!cropSession || cropSession.info !== info) return; cropSession.ready = n.naturalWidth >= 8 && n.naturalHeight >= 8; $('crop-full').disabled = !cropSession.ready; $('crop-hint').textContent = cropSession.ready ? '拖拽框选尺码区域。' : '图片尺寸太小，无法提取。'; };
+  n.onerror = () => { if (cropSession) { cropSession.ready = false; $('crop-full').disabled = true; $('crop-confirm').disabled = true; $('crop-hint').textContent = '原图加载失败，请重新打开。'; } };
   n.src = info.url; $('crop-dialog').showModal();
 }
+$('crop-full').addEventListener('click', () => run(async () => {
+  if (!cropSession?.ready) return;
+  const {target, info} = cropSession;
+  $('crop-dialog').close();
+  await extractAndReview(target, info);
+}));
 function cropPoint(event) { const rect = $('crop-image').getBoundingClientRect(); return [Math.max(0,Math.min(rect.width,event.clientX - rect.left)),Math.max(0,Math.min(rect.height,event.clientY - rect.top))]; }
 function drawCrop(event) {
   if (!cropSession || !cropSession.ready || !cropSession.start) return;
@@ -1780,6 +1812,11 @@ $('next-pending').addEventListener('click',() => {
   setNextPendingStatus('当前筛选范围内没有下一待处理款。');
 });
 window.addEventListener('keydown',event => {
+  if (event.key === 'Escape' && !document.querySelector('dialog[open]')) {
+    closeHeaderMenus();
+    $('module-detail')?._clearSelection?.();
+    return;
+  }
   if (!state || !['ArrowUp','ArrowDown'].includes(event.key) || document.querySelector('dialog[open]') || event.target && (['INPUT','SELECT','TEXTAREA'].includes(event.target.tagName) || event.target.isContentEditable)) return;
   const rows = visibleItems().filter(r => !r.error), at = rows.findIndex(r => current && r.folder_name === current.folder_name), next = at < 0 ? 0 : at + (event.key === 'ArrowDown' ? 1 : -1); if (rows[next]) { event.preventDefault(); selectItem(rows[next]); }
 });

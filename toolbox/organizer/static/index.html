@@ -37,7 +37,7 @@
 <div id="split-preview-scroll"><div id="split-preview-stage"><img id="split-preview-image" alt="待切段详情图"><div id="split-preview-lines" aria-hidden="true"></div></div></div>
 <div class="bar"><button id="split-confirm" type="button" class="primary" disabled>确认切段</button><button id="split-cancel" type="button" commandfor="split-preview-dialog" command="close">取消</button></div>
 </dialog>
-<dialog id="crop-dialog" aria-labelledby="crop-title"><h2 id="crop-title">框选提取尺码图</h2><p class="hint">原图加载后拖拽选框，按自然尺寸提取；宽高至少 8 像素。</p><div id="crop-stage"><img id="crop-image" alt="待框选原图"><div id="crop-selection" hidden></div></div><p id="crop-hint" role="status"></p><div class="bar"><button id="crop-confirm" type="button" disabled>确认提取尺码图</button><button id="crop-cancel" type="button" commandfor="crop-dialog" command="close">取消</button></div></dialog>
+<dialog id="crop-dialog" aria-labelledby="crop-title"><h2 id="crop-title">框选提取尺码图</h2><p class="hint">原图加载后拖拽选框，按自然尺寸提取；宽高至少 8 像素。</p><div id="crop-stage"><img id="crop-image" alt="待框选原图"><div id="crop-selection" hidden></div></div><p id="crop-hint" role="status"></p><div class="bar"><button id="crop-confirm" type="button" disabled>确认提取尺码图</button><button id="crop-full" type="button" disabled>整张直接采用</button><button id="crop-cancel" type="button" commandfor="crop-dialog" command="close">取消</button></div></dialog>
 <dialog id="chart-review-dialog" aria-labelledby="chart-review-title">
   <h2 id="chart-review-title">尺码表识别与核对</h2>
   <p class="hint">第 1 列头须为「尺寸」，其余列头为 1~4 个汉字且不重复，尺码列不能为空或重复；红底格为 OCR 不确定项，请对照截图修改。</p>

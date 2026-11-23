@@ -10,7 +10,7 @@ from toolbox.drivers import preupload_adapter
 from toolbox.drivers.image_adapter import validate_image_names
 from toolbox.drivers.preupload_adapter import DUPLICATE_IMAGES_JS
 from toolbox.engine.driver import DriverError
-from task_runner.executors import taobao_list_real as listing
+from toolbox.drivers import page_ops as listing
 from tests.toolbox.test_image_adapter import ITEM, REAL_KEY, REAL_URL, material
 from tests.toolbox.test_preupload_adapter import Page, uploader
 

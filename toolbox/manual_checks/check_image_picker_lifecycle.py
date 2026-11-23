@@ -16,12 +16,10 @@ from urllib.parse import parse_qs, urlsplit
 
 from PIL import Image
 from playwright.async_api import async_playwright,Keyboard
-from toolbox.compat import setup_legacy_paths
-setup_legacy_paths()
 from toolbox.drivers.image_adapter import ImagePublisherAdapter, append_ledger, md5_of
 from toolbox.materials.naming import fingerprint_files
 from toolbox.models import Precheck
-from task_runner.executors import taobao_list_real as listing
+from toolbox.drivers import page_ops as listing
 
 MAIN=r'''<style>
 body {margin:40px;font-family:sans-serif;}

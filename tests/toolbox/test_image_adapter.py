@@ -16,7 +16,8 @@ from toolbox.drivers.image_adapter import (
 from toolbox.engine.driver import DriverError
 from toolbox.materials.naming import fingerprint_files
 from toolbox.models import Precheck
-from task_runner.executors import taobao_list_real as legacy
+from toolbox.materials import media_meta
+from toolbox.drivers import page_ops as legacy
 
 
 ITEM = '1099264469298'
@@ -60,9 +61,9 @@ def test_names_use_original_function_and_group_fingerprint(tmp_path, module):
     mat = material(tmp_path, module)
     names = validate_image_names(ITEM, module, mat)
     info = {'merchant_code': ITEM + '_' + mat.fingerprint[:6]}
-    assert legacy.image_code(info) == info['merchant_code']
-    assert re.fullmatch('[A-Za-z0-9_-]+', legacy.image_code(info))
-    assert names == [legacy.image_name(info, IMAGE_CARDS[module][1], index)
+    assert media_meta.image_code(info) == info['merchant_code']
+    assert re.fullmatch('[A-Za-z0-9_-]+', media_meta.image_code(info))
+    assert names == [media_meta.image_name(info, IMAGE_CARDS[module][1], index)
                      for index in range(1, len(mat.files) + 1)]
     assert all(len(name.rsplit('.', 1)[0]) <= 32 for name in names)
     Image.new('RGB', (30, 40), 'white').save(mat.files[0], 'JPEG')
@@ -96,11 +97,11 @@ def test_detail_limit_and_filter_match_original_rule(tmp_path):
         validate_image_names('1234567890', 'detail', mat)
     mat.files = mat.files[:1]
     Image.new('RGB', (30, 61)).save(mat.files[0], 'JPEG')
-    assert legacy.detail_too_tall(mat.files[0])
+    assert media_meta.detail_too_tall(mat.files[0])
     with pytest.raises(DriverError, match='高/宽 > 2'):
         validate_image_names('1234567890', 'detail', mat)
     Image.new('RGB', (30, 60)).save(mat.files[0], 'JPEG')
-    assert not legacy.detail_too_tall(mat.files[0])
+    assert not media_meta.detail_too_tall(mat.files[0])
     assert validate_image_names('1234567890', 'detail', mat)
 
 
@@ -299,9 +300,6 @@ def virtual_sleep(monkeypatch):
 
 
 def test_native_adapter_does_not_inherit_legacy_publisher_or_create_dirs(tmp_path, monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError('must not read 商品信息.json or inspect old material folders')
-    monkeypatch.setattr(legacy.RealPublisher, '__init__', forbidden)
     adapter = ImagePublisherAdapter(Page(), ITEM, 'images_34', output_dir=tmp_path)
     assert ImagePublisherAdapter.__bases__ == (object,)
     for name in ('_card_tile_srcs', '_clear_card', '_upload_card_images', 'fill_detail'):
@@ -506,12 +504,10 @@ def test_selector_missing_names_never_falls_back_to_local_upload(tmp_path, virtu
     adapter = ImagePublisherAdapter(Page(), ITEM, module, material(tmp_path, module), output_dir=tmp_path / 'data')
     record_preuploaded(adapter)
     adapter.page.library = []
-    original_find = legacy.find_preuploaded_in_selector
     with pytest.raises(DriverError, match='搜索未确认') as caught:
         asyncio.run(adapter.upload())
     assert caught.value.kind == 'timeout'
     assert adapter.page.uploads == []
-    assert legacy.find_preuploaded_in_selector is original_find
 
 
 @pytest.mark.parametrize('dialog,reason', [(legacy.LONG_SPLIT_JS, '长图分割'), (legacy.IMG_CROP_JS, '图片裁剪')])

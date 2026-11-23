@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_version_cli_and_diagnostic_manifest_agree(tmp_path, capsys):
     from toolbox.cli import main
-    assert VERSION == toolbox.__version__ == '0.7.6'
+    assert VERSION == toolbox.__version__ == '0.7.7'
     with pytest.raises(SystemExit) as done:
         main(['--version'])
     assert done.value.code == 0 and VERSION in capsys.readouterr().out
@@ -304,7 +304,7 @@ def test_batch_and_powershell_entrypoints_use_portable_runtime_and_checks():
 
 def test_all_live_document_relative_links_exist():
     from urllib.parse import unquote
-    for relative in ['README.md', 'CHANGELOG.md', 'AGENTS.md', 'docs/跑批说明.md'] + [str(p.relative_to(ROOT)) for p in (ROOT / 'docs/toolbox').glob('*.md')]:
+    for relative in ['README.md', 'CHANGELOG.md', 'AGENTS.md', 'docs/archive/autolist/跑批说明.md'] + [str(p.relative_to(ROOT)) for p in (ROOT / 'docs/toolbox').glob('*.md')]:
         path = ROOT / relative
         text = path.read_text()
         for link in re.findall(r'\]\(([^)]+)\)', text):

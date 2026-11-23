@@ -83,7 +83,7 @@ def prepared_adapter(tmp_path, monkeypatch):
     page = Page()
     driver = VideoAdapter(page, task.item_id, guard=AsyncMock(), output_dir=tmp_path / 'uploads',
                           ledger_path=tmp_path / 'ledger.jsonl')
-    monkeypatch.setattr(adapter.legacy, '_nap', AsyncMock())
+    monkeypatch.setattr(adapter.page_ops, '_nap', AsyncMock())
     driver.prepare(prepared)
     return driver, prepared
 
@@ -147,11 +147,11 @@ async def test_read_uses_current_model_and_crosschecks_dom(tmp_path, monkeypatch
     root.count.return_value = 1
     driver.page.locator = lambda value: root
     monkeypatch.setattr(adapter, 'read_current_field', AsyncMock(return_value=[{'videoInfo': {'videoId': int(CID)}, 'videoType': '宝贝讲解'}]))
-    monkeypatch.setattr(adapter.legacy, 'block_state', AsyncMock(return_value={'slots': 5, 'filled': 1}))
+    monkeypatch.setattr(adapter.page_ops, 'block_state', AsyncMock(return_value={'slots': 5, 'filled': 1}))
     result = await driver.read()
     assert result['videos'] == [CID]
     assert result['types'] == ['宝贝讲解']
-    adapter.legacy.block_state.return_value['filled'] = 0
+    adapter.page_ops.block_state.return_value['filled'] = 0
     with pytest.raises(DriverError, match='数量不符'):
         await driver.read()
 
@@ -237,11 +237,11 @@ async def test_add_reuses_receipt_searches_stem_and_never_uploads_again(tmp_path
     driver._assert_selector = AsyncMock()
     driver._upload = AsyncMock(side_effect=AssertionError('must not reupload'))
     search = AsyncMock()
-    driver._guarded_legacy = lambda *args: search
+    driver._search_selector = search
     driver._choose = AsyncMock()
     got = await driver.add()
     assert got['contentId'] == CID
-    search.assert_awaited_once_with(driver.page, selector, prepared['name'].rsplit('.', 1)[0])
+    search.assert_awaited_once_with(selector, selector.url, prepared['name'].rsplit('.', 1)[0])
     driver._choose.assert_awaited_once_with(selector, selector.url, CID)
     driver._upload.assert_not_called()
 
@@ -336,7 +336,7 @@ class UploadFrame:
     async def set_input_files(self, path):
         self.uploads.append(path)
         response = type('Response', (), {})()
-        response.url = 'https://h5api.m.taobao.com/h5/' + adapter.legacy.PUBLISH_API + '/1.0/'
+        response.url = 'https://h5api.m.taobao.com/h5/' + adapter.page_ops.PUBLISH_API + '/1.0/'
         response.request = type('Request', (), {'frame': object() if self.foreign_frame else self})()
         response.json = AsyncMock(return_value=self.body)
         response.text = AsyncMock(return_value=json.dumps(self.body))
@@ -357,12 +357,11 @@ async def test_real_legacy_upload_is_bound_to_frame_and_explicit_success(tmp_pat
         body['data'] = {}
     frame = UploadFrame(driver.page, body, foreign_frame=mode == 'foreign_frame')
     driver.page.frames = [frame]
-    from task_runner.executors import taobao_list_real
-    monkeypatch.setattr(taobao_list_real, '_sleep', AsyncMock())
+    monkeypatch.setattr(adapter.page_ops, '_sleep', AsyncMock())
     risk = AsyncMock()
     if mode == 'risk':
         risk.side_effect = DriverError('captcha', 'risk appeared')
-    monkeypatch.setattr(adapter.legacy, '_risk_stop', risk)
+    monkeypatch.setattr(adapter.page_ops, '_risk_stop', risk)
     if mode == 'success':
         record = await driver._upload(frame, frame.url)
         assert record['contentId'] == CID and record['via'] == 'upload_response'
@@ -481,3 +480,39 @@ async def test_choose_waits_for_initial_loading_before_clicking_card(tmp_path, m
         target.click.assert_awaited_once()
         button.click.assert_awaited_once()
         driver.verify.assert_awaited_once_with(CID, '宝贝讲解')
+
+
+async def test_native_opener_rechecks_target_after_hover_before_click(tmp_path, monkeypatch):
+    driver, _ = prepared_adapter(tmp_path, monkeypatch)
+    driver.page.evaluate.return_value = {'x': 10, 'y': 20}
+    driver.page.mouse = AsyncMock()
+    async def drift(lo, hi):
+        assert (lo, hi) == (0.8, 1.5)
+        driver.page.url = driver.page.url.replace(driver.item_id, '9999999999')
+    monkeypatch.setattr(adapter.page_ops, '_nap', drift)
+    monkeypatch.setattr(adapter.page_ops, '_sleep', AsyncMock())
+    with pytest.raises(DriverError) as error:
+        await driver._open_selector()
+    assert error.value.kind == 'target_mismatch'
+    driver.page.mouse.move.assert_awaited_once_with(10, 20, steps=8)
+    driver.page.mouse.click.assert_not_awaited()
+
+
+async def test_native_search_keeps_input_pacing_and_frame_identity(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    driver, _ = prepared_adapter(tmp_path, monkeypatch)
+    box = AsyncMock()
+    frame = SimpleNamespace(url='frame-url', locator=lambda css: SimpleNamespace(first=box),
+                            evaluate=AsyncMock(return_value=[]))
+    driver.page.keyboard = AsyncMock()
+    driver._assert_selector = AsyncMock()
+    risk = AsyncMock()
+    monkeypatch.setattr(adapter.page_ops, '_risk_stop', risk)
+    await driver._search_selector(frame, frame.url, 'wanted')
+    assert 70 <= driver.page.keyboard.type.await_args.kwargs['delay'] <= 130
+    assert [call.args for call in adapter.page_ops._nap.await_args_list] == [(1, 2.5), (0.3, 0.8), (3.5, 5)]
+    assert [call.args for call in driver.page.keyboard.press.await_args_list] == [
+        ('ControlOrMeta+a',), ('Backspace',), ('Enter',)]
+    assert risk.await_count == 2
+    assert driver._assert_selector.await_count == 8
+    assert all(call.args == (frame, frame.url) for call in driver._assert_selector.await_args_list)

@@ -106,17 +106,17 @@ def test_prepare_rechecks_source_and_video_constraints(tmp_path, change):
 
 
 def test_prepare_rejects_source_changed_during_md5(tmp_path, monkeypatch):
-    from toolbox.materials.precheck import legacy_video
+    from toolbox.materials import media_meta
 
     task, material = material_at(tmp_path)
-    md5_of = legacy_video.md5_of
+    md5_of = media_meta.md5_of
 
     def mutate_after_hash(source):
         digest = md5_of(source)
         source.write_bytes(source.read_bytes() + b'changed')
         return digest
 
-    monkeypatch.setattr(legacy_video, 'md5_of', mutate_after_hash)
+    monkeypatch.setattr(media_meta, 'md5_of', mutate_after_hash)
     with pytest.raises(DriverError):
         prepare_video_material(task, material)
 

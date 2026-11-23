@@ -15,7 +15,7 @@ from toolbox.gui.data_layout import checked_path
 from toolbox.version import VERSION
 
 
-ALLOWED_DIRECTORIES = ('toolbox', 'sizechart-tool', 'services', 'packages', 'scripts')
+ALLOWED_DIRECTORIES = ('toolbox', 'sizechart-tool')
 ALLOWED_FILES = ('README.md', 'CHANGELOG.md', 'docs/toolbox/使用说明.md', 'docs/toolbox/规划书-v3.md',
                  '启动工具箱.bat', '环境自检.bat')
 FORBIDDEN_NAMES = frozenset(('.git', '.venv', 'tests', 'data', 'runs', 'reports', 'baselines',
@@ -30,7 +30,8 @@ REQUIRED_FILES = ('toolbox/__init__.py', 'toolbox/version.py', 'toolbox/gui/__ma
     'toolbox/organizer/static/index.html', 'toolbox/organizer/static/app.js', 'toolbox/organizer/static/app.css',
     'toolbox/assets/尺码模板.xls', 'sizechart-tool/template/崔婶儿尺码表模板.xls',
     'sizechart-tool/sizechart/parse_chart.py', 'sizechart-tool/uploader/states.py', 'sizechart-tool/uploader/verification.py',
-    'services/task-runner/task_runner/executors/taobao_list_real.py', 'scripts/preupload.py') + ALLOWED_FILES
+    'toolbox/core/sanitizer.py', 'toolbox/materials/media_meta.py', 'toolbox/drivers/page_ops.py',
+    'toolbox/drivers/canary.py', 'toolbox/drivers/sucai_cleanup.py') + ALLOWED_FILES
 RUNTIME_FILES = ('runtime/python/python.exe', 'runtime/python/pythonw.exe', 'runtime/python/python311.dll')
 
 

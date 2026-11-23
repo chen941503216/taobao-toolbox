@@ -10,7 +10,7 @@ from toolbox.engine import Engine, real_gate
 from toolbox.engine.driver import DriverError
 from toolbox.models import MODULE_ORDER, Precheck, Task
 from toolbox.state import StateStore
-from task_runner.executors import taobao_list_real as legacy
+from toolbox.drivers import page_ops as legacy
 
 from .test_real_images import ITEM, NEW, OLD, OTHER, Page, material, plan, uploads
 from .test_real_preupload import make_driver, stub_uploader

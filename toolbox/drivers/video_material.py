@@ -3,7 +3,8 @@ from pathlib import Path
 
 from toolbox.engine.driver import DriverError
 from toolbox.materials.naming import fingerprint_files
-from toolbox.materials.precheck import legacy_video, precheck_module
+from toolbox.materials import media_meta
+from toolbox.materials.precheck import precheck_module
 from toolbox.models import Precheck, Task
 
 
@@ -25,7 +26,7 @@ def prepare_video_material(task, material):
         if (current.fingerprint != material.fingerprint
                 or current.payload != material.payload):
             raise ValueError('视频内容、短名或元数据与预检不一致，请重新预检')
-        digest = legacy_video.md5_of(source)
+        digest = media_meta.md5_of(source)
         if fingerprint_files([source]) != current.fingerprint:
             raise ValueError('视频在准备期间发生变化，请重新预检')
         after = source.stat()

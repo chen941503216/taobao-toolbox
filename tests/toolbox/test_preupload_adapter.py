@@ -16,8 +16,8 @@ from toolbox.drivers.preupload_adapter import (
     DUPLICATE_IMAGES_JS, ImagePreuploader, append_ledger, load_ledger, md5_of,
 )
 from toolbox.engine.driver import DriverError
-from task_runner.executor_base import AttentionRequired
-from task_runner.executors import taobao_list_real as listing
+from toolbox.drivers.page_ops import AttentionRequired
+from toolbox.drivers import page_ops as listing
 from tests.toolbox.test_image_adapter import ITEM, Page as EditPage, material, REAL_KEY, REAL_URL
 
 
@@ -235,7 +235,7 @@ def test_original_uploader_success_and_resume_are_compatible_with_picker(tmp_pat
     assert keys == {'images_34': [REAL_KEY, REAL_KEY]}
     assert len(page.rounds) == 1
     assert len(page.visits) == 1
-    assert load_ledger(up.ledger_path).keys() == listing.preuploaded_names(up.ledger_path)
+    assert load_ledger(up.ledger_path).keys() == set(page.names)
     assert [p["buffer"] for p in page.rounds[0]] == [p.read_bytes() for p in mat.files]
     second = Page()
     second.names = list(page.names)
@@ -598,7 +598,7 @@ async def test_sku_receipt_from_failed_cleanup_is_reused_on_outer_retry(tmp_path
     # Yield locally so that the requestfinished response body is collected.
     async def offline_sleep(_seconds):
         await asyncio.sleep(0)
-    monkeypatch.setattr(upload, '_sleep', offline_sleep)
+    monkeypatch.setattr(listing, '_sleep', offline_sleep)
     original_close = upload._SucaiUploader.close_dialogs
     async def close_dialogs(self):
         if self.page is first and first.rounds:

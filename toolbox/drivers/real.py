@@ -27,12 +27,9 @@ from sizechart.xls_surgery import validate_chart, write_surgery
 from uploader.states import (LoginExpiredError, ProductNotFoundError,
                              TemplateRejectedError, UploadError)
 from uploader.verification import FORM_READER, product_id
-from task_runner.executor_base import AttentionRequired
-from task_runner.executors.taobao_list_real import (
-    EDIT_URL, guard_page, risk_widget_visible, required_fields_from_errors,
-    sniff_image,
-)
-from task_runner.executors.taobao_video import VIDEO_BLOCK
+from .page_ops import (AttentionRequired, EDIT_URL, VIDEO_BLOCK, guard_page,
+                       required_fields_from_errors, risk_widget_visible)
+from toolbox.materials.media_meta import sniff_image
 from .size_chart_verification import pending_result, confirm_saved, verify_filled, read_save_proof
 from .size_chart_upload import bind_chart_to_page, validate_upload_chart
 from .image_adapter import (IMAGE_CARDS, IMAGE_MODULES, ImagePublisherAdapter,

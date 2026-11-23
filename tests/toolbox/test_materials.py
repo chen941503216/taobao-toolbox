@@ -158,11 +158,11 @@ def test_every_module_accepts_real_local_materials(tmp_path):
 def test_images_sniff_captured_bytes_without_reopening_and_reject_disguised_webp(tmp_path, monkeypatch):
     used = []
     for name in ("sniff_image", "disguised_image", "image_size", "detail_too_tall"):
-        function = getattr(checks.legacy_images, name)
+        function = getattr(checks.media_meta, name)
         def wrapped(*args, _name=name, _function=function, **kwargs):
             used.append(_name)
             return _function(*args, **kwargs)
-        monkeypatch.setattr(checks.legacy_images, name, wrapped)
+        monkeypatch.setattr(checks.media_meta, name, wrapped)
     picture(tmp_path / "详情图/1.jpg")
     assert precheck_task(Task("123456789", tmp_path))["detail"].status == "ready"
     assert used == ["sniff_image"]
@@ -221,7 +221,7 @@ def test_duplicate_sku_color_names_are_invalid(tmp_path):
     assert precheck_task(Task("123456789", tmp_path))["sku_images"].status == "invalid"
 
 
-@pytest.mark.parametrize("width,height,duration,phrase", [(720, 960, 4, "短于"), (720, 960, 301, "超过"), (640, 640, 30, "720p"), (1280, 720, 30, "宽高比")])
+@pytest.mark.parametrize("width,height,duration,phrase", [(720, 960, 4, "短于"), (720, 960, 301, "超过"), (479, 479, 30, "480"), (1280, 800, 30, "宽高比")])
 def test_video_reuses_platform_constraints(tmp_path, width, height, duration, phrase):
     video(tmp_path / "视频.mp4", width, height, duration)
     result = precheck_task(Task("123456789", tmp_path))["video"]

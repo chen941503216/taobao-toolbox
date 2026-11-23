@@ -1,5 +1,4 @@
 """原生图片适配器与点取执行器；仅消费素材中心已预传图，禁止选择器内现场上传。"""
-import hashlib
 import json
 import re
 import shutil
@@ -11,17 +10,16 @@ from uuid import uuid4
 
 from PIL import Image
 
-from toolbox.compat import setup_legacy_paths
 from toolbox.core.paths import data_dir
 from toolbox.core.validation import validate_item_id
 from toolbox.engine.driver import DriverError, MissingPreuploadedError
 from toolbox.materials.naming import fingerprint_files
 from .image_search import exact_image_card, matching_cards
 
-setup_legacy_paths()
-from task_runner.executor_base import AttentionRequired  # noqa: E402
-from task_runner.executors import taobao_list_real as listing  # noqa: E402
-from task_runner.executors.taobao_list_real import (  # noqa: E402
+from toolbox.drivers.page_ops import AttentionRequired  # noqa: E402
+from toolbox.drivers import page_ops as listing  # noqa: E402
+from toolbox.materials.media_meta import (
+    md5_of,
     detail_too_tall,
     image_code,
     image_name,
@@ -43,21 +41,14 @@ MAX_IMAGE_NAME_LENGTH = 32
 def own_data_path(path):
     """解析符号链接后再拒绝旧脚本目录；调用前不读取任何旧台账。"""
     path = Path(path).expanduser().resolve()
-    scripts = Path(__file__).resolve().parents[2] / 'scripts'
-    if path == scripts or scripts in path.parents:
+    root = Path(__file__).resolve().parents[2]
+    if any(folder == path or folder in path.parents
+           for folder in (root / 'scripts', root / 'docs/archive/autolist/scripts')):
         raise DriverError('invalid_material', '图片数据路径不能位于 scripts/，本工具不读写旧跑批台账')
     return path
 
 
-def md5_of(path: Path) -> str:
-    digest = hashlib.md5()
-    with open(Path(path), 'rb') as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b''):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def load_ledger(path: Path) -> Dict[str, Dict[str, Any]]:
+def load_ledger(path: Path, *, strict=False) -> Dict[str, Dict[str, Any]]:
     """读取台账中每个文件名最近一条 status='ok' 的文件记录。坏行跳过。"""
     ok: Dict[str, Dict[str, Any]] = {}
     target = Path(path)
@@ -67,9 +58,17 @@ def load_ledger(path: Path) -> Dict[str, Dict[str, Any]]:
         try:
             rec = json.loads(line)
         except ValueError:
+            if strict and line.strip():
+                raise ValueError('预传台账存在损坏记录，无法核对历史版本')
             continue
-        if isinstance(rec, dict) and rec.get('type') == 'file' and rec.get('status') == 'ok' and rec.get('name'):
-            ok[rec['name']] = rec
+        if strict and (not isinstance(rec, dict) or
+                       rec.get('type') == 'file' and not isinstance(rec.get('name'), str)):
+            raise ValueError('预传台账记录格式不正确')
+        if isinstance(rec, dict) and rec.get('type') == 'file' and rec.get('name'):
+            if rec.get('status') in ('ok', 'purged'):
+                ok.pop(rec['name'], None)
+            if rec.get('status') == 'ok':
+                ok[rec['name']] = rec
     return ok
 
 
@@ -78,8 +77,13 @@ def append_ledger(rec: Dict[str, Any], path: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     entry = dict(rec)
     entry.setdefault('ts', datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
-    with open(target, 'a', encoding='utf-8') as handle:
-        handle.write(json.dumps(entry, ensure_ascii=False) + '\n')
+    with target.open('a+b') as handle:
+        prefix = b''
+        if handle.tell():
+            handle.seek(-1, 2)
+            if handle.read(1) != b'\n':
+                prefix = b'\n'
+        handle.write(prefix + (json.dumps(entry, ensure_ascii=False) + '\n').encode('utf-8'))
 
 
 def image_file_key(url):

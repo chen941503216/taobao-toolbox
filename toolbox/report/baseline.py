@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from toolbox.compat import setup_legacy_paths
+from toolbox.core.sanitizer import PATTERNS
 from toolbox.models import MODULE_ORDER
 from toolbox.state.store import timestamp
 
@@ -37,8 +37,6 @@ def _baseline_data(value):
                 return urlunsplit((parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path,
                                    urlencode(clean_query), ""))
             return value
-        setup_legacy_paths()
-        from security.log_sanitizer import PATTERNS
         # 复用旧凭证规则；不应用 hex32/base64ish32，避免破坏长地址/内容指纹。
         text = re.sub(r"https?://[^\s\"'<>]+", lambda match: _baseline_data(match.group(0)), value, flags=re.I)
         text = PATTERNS["env_session_token"].sub(r"\1\2***", text)

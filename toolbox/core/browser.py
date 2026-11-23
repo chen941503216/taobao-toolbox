@@ -207,13 +207,10 @@ class BrowserSession:
         self._login_checked = False
 
     async def _guard_login_page(self, page, allow_login=False):
-        # 来源：services/task-runner/task_runner/executors/taobao_list_real.py::guard_page，
+        # 来源：toolbox.drivers.page_ops.guard_page，
         # 直接调用既有检查；只在首次扫码等待中容许它明确识别出的普通登录页。
         # 风控、验证码、账号变化绝不通过导航离开；没有新增页面选择器。
-        from toolbox.compat import setup_legacy_paths
-        setup_legacy_paths()
-        from task_runner.executor_base import AttentionRequired
-        from task_runner.executors.taobao_list_real import guard_page
+        from toolbox.drivers.page_ops import AttentionRequired, guard_page
         try:
             await guard_page(page)
         except AttentionRequired as exc:

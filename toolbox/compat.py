@@ -14,18 +14,13 @@ _PUBLIC_IMAGE_KEY = re.compile(
 
 def setup_legacy_paths():
     root = Path(__file__).resolve().parents[1]
-    paths = (root / "services/task-runner", root / "services",
-             root / "packages/contracts/python", root / "sizechart-tool",
-             root / "services/security")
-    for path in reversed(paths):
-        value = str(path)
-        if value not in sys.path:
-            sys.path.insert(0, value)
+    path = str(root / "sizechart-tool")
+    if path not in sys.path:
+        sys.path.insert(0, path)
 
 
 def sanitize(message):
-    setup_legacy_paths()
-    from security.log_sanitizer import PATTERNS, sanitize as legacy_sanitize
+    from toolbox.core.sanitizer import PATTERNS, sanitize_raw
     text = str(message)
     # 必须先处理整段凭证上下文：token/cookie/password 的值即使像图片键也不能放行。
     text = PATTERNS['env_session_token'].sub(r'\1\2***', text)
@@ -33,7 +28,7 @@ def sanitize(message):
     text = PATTERNS['bearer'].sub(r'\1***', text)
     parts, start = [], 0
     for match in _PUBLIC_IMAGE_KEY.finditer(text):
-        parts.extend((legacy_sanitize(text[start:match.start()]), match.group(0)))
+        parts.extend((sanitize_raw(text[start:match.start()]), match.group(0)))
         start = match.end()
-    parts.append(legacy_sanitize(text[start:]))
+    parts.append(sanitize_raw(text[start:]))
     return ''.join(parts)

@@ -55,7 +55,7 @@ def test_sensitive_context_masks_even_an_image_shaped_value(prefix):
 ])
 def test_non_file_tokens_keep_original_redaction(value):
     setup_legacy_paths()
-    from security.log_sanitizer import sanitize as legacy_sanitize
+    from toolbox.core.sanitizer import sanitize_raw as legacy_sanitize
     assert sanitize(value) == legacy_sanitize(value)
     assert '***' in sanitize(value)
 

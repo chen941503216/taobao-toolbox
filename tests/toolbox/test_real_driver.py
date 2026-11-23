@@ -12,7 +12,7 @@ from toolbox.engine.driver import DriverError
 from toolbox.models import MODULE_ORDER, Precheck
 from uploader.states import (LoginExpiredError, ProductNotFoundError,
                              TemplateRejectedError, UploadError)
-from task_runner.executor_base import AttentionRequired
+from toolbox.drivers.page_ops import AttentionRequired
 
 ITEM = '1234567890123'
 URL = real.EDIT_URL.format(item_id=ITEM)

@@ -893,6 +893,7 @@ def test_desktop_preflight_and_selfcheck_ignore_historical_fake_done(tmp_path, c
                                  fingerprint=fp, source_run_id='run-fake-old', action='readback')
             else:
                 store.set_module(ITEM, m, 'no_material')
+        store.record_item('run-fake-old', ITEM, 'done', reason='所有参与模块回读一致')
 
     reader = GuiReader(shop_db)
     try:
@@ -903,8 +904,9 @@ def test_desktop_preflight_and_selfcheck_ignore_historical_fake_done(tmp_path, c
             unknown_stage=snap['unknown_stage'],
             ignored_run_ids=snap['ignored_run_ids'],
         ) == [task]
-        row = task_row(task, snap['modules'], ignored_run_ids=snap['ignored_run_ids'])
+        row = task_row(task, snap['modules'], snap['latest'][0], ignored_run_ids=snap['ignored_run_ids'])
         assert row['statuses']['images_11'] == 'pending' and row['tag'] == 'pending'
+        assert row['values'][-1].startswith('历史模拟（真实待跑）· ')
         detail = reader.detail(ITEM)
         assert next(m for m in detail['modules'] if m['module'] == 'images_11')['status'] == 'pending'
     finally:

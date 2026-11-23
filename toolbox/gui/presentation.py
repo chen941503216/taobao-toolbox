@@ -290,6 +290,8 @@ def task_row(task, modules, latest=None, *, stage_unknown=None, ignored_run_ids=
     result = RESULT_LABELS.get(latest.get("status"), latest.get("status", "尚未运行"))
     if latest.get("reason"):
         result += "：" + str(latest["reason"])
+    if ignored and latest.get("run_id") in ignored:
+        result = "历史模拟（真实待跑）· " + result
     return {"item_id": item_id, "statuses": states, "tag": tag,
             "values": (item_id, _get(task, "note", "")) + tuple(STATUS_LABELS.get(states[m], states[m]) for m in MODULE_ORDER) + (result,)}
 

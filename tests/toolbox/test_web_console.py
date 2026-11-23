@@ -195,10 +195,11 @@ def test_organizer_single_origin_and_revision(web, tmp_path):
     assert "initial_focus" not in state  # Web focus belongs to the calling tab's fragment.
     row = state["items"][0]
     image_path = row["modules"]["images_11"]["files"][0]["relpath"]
-    query = urlencode({"path": folder.name + "/" + image_path, "w": 160, "v": "1", "scope": state["scope"]})
-    code, headers, data = client.request("/image?" + query)
-    assert code == 200 and data and "immutable" in headers["Cache-Control"]
-    assert client.request("/image?" + query.replace("w=160", "w=321"))[0] == 400
+    image_url = "/image?" + urlencode({"path": folder.name + "/" + image_path, "v": "1", "scope": state["scope"]})
+    for suffix in ("", "&w=160"):
+        code, headers, data = client.request(image_url + suffix)
+        assert code == 200 and data and headers["Cache-Control"] == "no-store"
+    assert client.request(image_url + "&w=321")[0] == 400
     payload = dict(scope=state["scope"], folder_name=folder.name, item_id=ITEM, note="已修正")
     missing = client.request("/api/bind", method="POST", payload=payload)
     assert missing[0] == 400 and "expected_revision" in missing[2]["error"]
@@ -233,6 +234,8 @@ def test_organizer_get_mount_is_readonly_and_preserves_precheck(web, tmp_path):
     image = "/image?" + urlencode({"path": other_item.name + "/商品图/1.jpg", "w": 160, "scope": state["scope"]})
     assert client.request(image)[0] == 200
     assert client.request("/api/batch_auto_organize")[0] == 400
+    code, _, result = client.request("/api/size-chart/candidates?" + urlencode({"folder_name": other_item.name}))
+    assert code == 400 and "必须使用 POST" in result["error"]
     assert {path.relative_to(other_root): path.read_bytes() for path in other_root.rglob("*") if path.is_file()} == before
     assert not (other_item / "主图1x1").exists()
     assert not (service.data_path / "catalog_cache.json").exists()
@@ -281,18 +284,56 @@ def test_organizer_root_validation_and_nested_task_focus(web, tmp_path):
     assert service._organizer.workspace.root == nested.parent
 
 
+@pytest.mark.parametrize("entry", ["studio_task", "classic_folder"])
+def test_focused_organizer_open_leaves_sibling_material_untouched(factory, tmp_path, entry):
+    service, client = factory(browser_opener=Mock())
+    client.redeem()
+    parent = tmp_path / "活动素材"
+    target = parent / "款A"
+    sibling = parent / "款B"
+    target.mkdir(parents=True)
+    scatter = sibling / "商品图"
+    scatter.mkdir(parents=True)
+    for index in range(1, 6):
+        Image.new("RGB", (300, 300), (index, 20, 200)).save(scatter / f"{index}.jpg")
+    original = {path.name: path.read_bytes() for path in scatter.iterdir()}
+    client.post("settings_save", settings={"material_root": str(target)})
+    if entry == "studio_task":
+        client.post("add", item_id=ITEM, material_dir=str(target))
+        opened = client.post("open_organizer", item_id=ITEM, module="images_11")
+        assert parse_qs(urlsplit(opened["url"]).fragment)["folder"] == [target.name]
+    else:
+        opened = service.submit("open_organizer", root=str(parent), folder=target.name).result(timeout=5)
+        service._browser_opener.assert_called_once()
+    assert opened["root"] == str(parent)
+    assert list(sibling.iterdir()) == [scatter]
+    assert {path.name: path.read_bytes() for path in scatter.iterdir()} == original
+
+    client.post("open_organizer", root=str(parent))
+    assert {path.name for path in (sibling / "主图1x1").glob("*.jpg")} == set(original)
+
+
 def test_store_switch_disposes_a_removed_organizer_root(web, tmp_path):
     service, client = web
-    root, _ = material(tmp_path)
+    root, folder = material(tmp_path)
     client.post("settings_save", settings={"material_root": str(root)})
-    assert client.request("/api/state")[0] == 200
+    status, _, state = client.request("/api/state")
+    assert status == 200
     organizer = service._organizer
+    image_url = "/image?" + urlencode({"path": folder.name + "/主图1x1/1.jpg", "v": "1"})
+    old_image_url = image_url + "&scope=" + state["scope"]
     root.rename(root.with_name("已移动"))
+    status, _, body = client.request(old_image_url)
+    assert status == 409 and "已切换或失效，请刷新页面" in body["error"]
     client.post("mode_switch", driver="real", confirmed=True)
     assert service._organizer is None and organizer._closed
     assert client.state()["mode_info"]["driver"] == "real"
     status, headers, _ = client.request("/api/state")
     assert status == 400 and headers["X-Studio-Console"] == "/console"
+    for route in (old_image_url, image_url, image_url + "&scope="):
+        status, headers, body = client.request(route)
+        assert status == 409 and "请刷新" in body["error"]
+        assert headers["Cache-Control"] == "no-store"
 
 
 def test_organizer_image_scope_blocks_same_name_after_switch(web, tmp_path):
@@ -477,9 +518,9 @@ def test_zero_runnable_receipt_is_rejected_before_acceptance(factory, tmp_path, 
     assert not {"run_accepted", "selfcheck_confirmation", "attention"} & {event["type"] for event in events}
 
 
+@pytest.mark.parametrize("studio_mode", [True, False], ids=["studio", "classic"])
 @pytest.mark.parametrize("failure", ["summary", "excel"])
-def test_report_failure_preserves_committed_batch_and_can_export(web, tmp_path, monkeypatch, failure):
-    from toolbox.engine import runner
+def test_report_failure_preserves_committed_batch(web, tmp_path, monkeypatch, failure, studio_mode):
     from toolbox.gui import service as service_module
 
     service, client = web
@@ -488,29 +529,61 @@ def test_report_failure_preserves_committed_batch_and_can_export(web, tmp_path, 
     chosen = plan("auto")
     receipt = client.post("precheck", plan=chosen)
 
-    def fail(*args, **kwargs):
+    def fail_summary(*args, **kwargs):
         raise OSError("离线报告错误")
 
+    start_run = StateStore.start_run
+    report_targets = []
+
+    def start_with_occupied_report(store, *args, **kwargs):
+        run_id = start_run(store, *args, **kwargs)
+        target = service.data_path / "runs" / run_id / "report.xlsx"
+        target.mkdir(parents=True)
+        report_targets.append(target)
+        return run_id
+
+    args = dict(plan=chosen, precheck_token=receipt["token"], confirm_auto=True)
     with monkeypatch.context() as patches:
         if failure == "summary":
-            patches.setattr(service_module, "report_data", fail)
+            patches.setattr(service_module, "report_data", fail_summary)
         else:
-            patches.setattr(runner, "export_report", fail)
-        assert client.post("start", plan=chosen, precheck_token=receipt["token"], confirm_auto=True)["accepted"]
-        state = client.until(lambda value: not value["running"] and value["last_run_result"])
-    result = state["last_run_result"]
-    assert result["status"] == "completed" and result["items"][0]["status"] == "done"
-    assert ("批次汇总" if failure == "summary" else "Excel") in result["report_error"]
-    assert not state["latest_attention"] and not state["attention_message"] and not state["attention_rows"]
+            patches.setattr(StateStore, "start_run", start_with_occupied_report)
+        if studio_mode:
+            assert client.post("start", **args)["accepted"]
+            state = client.until(lambda value: not value["running"] and value["last_run_result"])
+        else:
+            error_type, error_text = (OSError, "离线报告错误") if failure == "summary" else (
+                ValueError, r"数据资产类型不符合预期.*report\.xlsx")
+            with pytest.raises(error_type, match=error_text):
+                service.submit("start", **args).result(timeout=5)
+            assert not service.is_running
+            state = client.until(lambda value: value["latest_attention"])
+
+    events = client.request("/api/console/events?since=0")[2]["events"]
+    event_types = {event["type"] for event in events}
     assert service._engine.driver.count("submit", ITEM) == 1
-    events = {event["type"] for event in client.request("/api/console/events?since=0")[2]["events"]}
-    assert {"run_finished", "report_warning"} <= events and "attention" not in events
+    run_id = state["runs"][0]["run_id"]
     with StateStore(service.db_path, readonly=True) as store:
-        assert store.get_run(result["run_id"])["status"] == "completed"
+        assert store.get_run(run_id)["status"] == "completed"
         assert store.get_module(ITEM, "images_11")["status"] == "done"
+    if failure == "excel":
+        assert report_targets == [service.data_path / "runs" / run_id / "report.xlsx"]
+        assert report_targets[0].is_dir() and not state["runs"][0]["xlsx_url"]
+    if not studio_mode:
+        assert "batch_interrupted" in event_types and not {"run_finished", "report_warning"} & event_types
+        assert state["last_run_result"] is None
+        return
+
+    result = state["last_run_result"]
+    warning = "批次汇总" if failure == "summary" else "Excel"
+    assert result["status"] == "completed" and result["items"][0]["status"] == "done"
+    assert warning in result["report_error"]
+    assert not state["latest_attention"] and not state["attention_message"] and not state["attention_rows"]
+    assert "run_finished" in event_types and "attention" not in event_types
+    assert any(event["type"] == "report_warning" and "报告生成提示" in "".join(event["text"]) for event in events)
 
     if failure == "excel":
-        assert not state["runs"][0]["xlsx_url"]
+        report_targets[0].rmdir()
         export = client.post("export_report", run_id=result["run_id"], path=None)
         assert Path(export["path"]) == service.data_path / "runs" / result["run_id"] / "report.xlsx"
         refreshed = client.state()["runs"][0]

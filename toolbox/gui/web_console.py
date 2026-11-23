@@ -480,11 +480,13 @@ class StudioWebServer:
         scope = query.get("scope")
         if not scope:
             raise OrganizerConflict("店铺空间或素材目录已切换，请刷新后操作")
-        organizer, _, _ = self._mount_organizer()
+        try:
+            organizer, _, _ = self._mount_organizer()
+        except (ValueError, OrganizerConflict):
+            raise OrganizerConflict("当前空间或素材目录已切换或失效，请刷新页面") from None
         body, mime = organizer.read_scoped_image(query["path"], scope=scope,
                                                   max_width=int(width) if width else None, strict=True)
-        cache = "private, max-age=3600, immutable" if query.get("v") else "no-store"
-        return body, mime, cache
+        return body, mime, "no-store"
 
     def _task_detail(self, context, data):
         reader = self._reader(context)

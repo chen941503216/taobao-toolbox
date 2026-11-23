@@ -40,10 +40,22 @@ function swapNode(oldNode, newNode) {
 function reportImageScope(img) {
   const {imageScope: scope, imageUrl: url} = img.dataset;
   if (!studioConsole || !img.src || !scope || state?.scope !== scope || expiredImageScope === scope || imageScopeProbe) return;
-  imageScopeProbe = fetch(url, {credentials:'same-origin', cache:'no-store'}).then(response => {
-    if (response.status === 409 && state?.scope === scope) {
+  imageScopeProbe = fetch(url, {credentials:'same-origin', cache:'no-store'}).then(async response => {
+    let warning = '';
+    if (response.status === 409) {
+      warning = '店铺空间或素材目录已切换，请刷新页面。';
+    } else if (response.status === 400) {
+      const {error} = await response.json();
+      if (/素材根目录|当前空间或素材目录/.test(error)) {
+        warning = '当前空间或素材目录已切换或失效，请刷新后返回主控台核对。';
+      }
+    }
+    if (warning && state?.scope === scope) {
       expiredImageScope = scope;
-      message('工作区已切换，请刷新页面。', true);
+      const lightbox = $('lightbox-dialog');
+      if (lightbox.open) lightbox.close();
+      showStudioNavigation();
+      message(warning, true);
     }
   }).catch(() => {}).finally(() => { imageScopeProbe = null; });
   return imageScopeProbe;
@@ -273,16 +285,27 @@ function showStudioNavigation() {
 function resolveFocusTarget(result, focus) {
   if (!focus || !result || !Array.isArray(result.items)) return null;
   const items = result.items.filter(r => !r.error);
-  const byId = focus.item_id ? items.filter(r => r.item_id === focus.item_id) : [];
-  const row = items.find(r => focus.folder && r.folder_name === focus.folder &&
-    (!focus.item_id || !r.item_id || r.item_id === focus.item_id)) || (byId.length === 1 ? byId[0] : null);
   const module = MODULES.includes(focus.module) ? focus.module : '';
+  let row = null;
+  if (focus.folder) {
+    const folderRow = items.find(r => r.folder_name === focus.folder);
+    if (focus.item_id && folderRow?.bound && folderRow.item_id && folderRow.item_id !== focus.item_id) {
+      return {row: null, module, conflict: {folder: folderRow.folder_name, boundId: folderRow.item_id, expectedId: focus.item_id}};
+    }
+    row = folderRow || null;
+  } else if (focus.item_id) {
+    const byId = items.filter(r => r.item_id === focus.item_id);
+    if (byId.length === 1) row = byId[0];
+  }
   const missing = !row && (focus.folder || focus.item_id);
   return {row, module, missing, parent: focus.parent === '1'};
 }
 function showFocusedItem(focused) {
   if (!focused) return;
-  if (focused.missing) {
+  if (focused.conflict) {
+    const {folder, boundId, expectedId} = focused.conflict;
+    message(`素材绑定冲突：目录「${folder}」已绑定商品 ID ${boundId}，任务预期商品 ID ${expectedId}。请核对绑定。`, true);
+  } else if (focused.missing) {
     message('未在当前素材根目录找到目标款（' + focused.missing + '），请检查目录结构或重名冲突。', true);
   } else if (focused.module && current) {
     const box = jumpToModule(focused.module, true);
@@ -300,9 +323,9 @@ function applyState(result, selectName = current && current.folder_name) {
       MODULES.some(module => moduleVisualState(row, module) === 'warn') ? 2 : isItemReady(row) ? 3 : 4;
     return {folder: row.folder_name, priority};
   }).sort((a, b) => a.priority - b.priority).map(entry => entry.folder);
-  current = focused?.missing ? null : focused?.row ||
+  current = (focused?.missing || focused?.conflict) ? null : focused?.row ||
     (selectName && result.items.find(r => r.folder_name === selectName && !r.error)) || result.items.find(r => !r.error) || null;
-  renderHeader(); renderItems(); if (current) renderItem(true); else $('workspace').replaceChildren(el('div','从左侧选择一款，开始整理。','empty'));
+  renderHeader(); renderItems(); if (current) renderItem(true); else renderEmptyWorkspace();
   showFocusedItem(focused);
   return focused;
 }
@@ -313,8 +336,9 @@ async function refresh() {
   try {
     const result = await api('state?fast=1'); if (serial !== refreshSerial) return;
     const focused = applyState(result);
-    if (focused?.parent && !focused.missing) message('已切换到该款所在的上级目录：' + result.root);
-    else if (!focused?.missing) message(`已刷新 ${result.items.length} 款。调序自动保存，整理完成后同步任务。`);
+    if (focused?.missing || focused?.conflict) return;
+    if (focused?.parent) message('已切换到该款所在的上级目录：' + result.root);
+    else message(`已刷新 ${result.items.length} 款。调序自动保存，整理完成后同步任务。`);
   } finally { if (serial === refreshSerial) refreshing = false; }
 }
 function isItemReady(row) {
@@ -361,7 +385,21 @@ function setNextPendingStatus(text) {
   status.textContent = text;
   status.hidden = !text;
 }
-function selectItem(row) { if (row.error) { message(row.error, true); return; } setNextPendingStatus(''); current = getRow(row.folder_name); if ($('items').children.length) syncActiveItem(); else renderItems(); renderItem(); }
+function renderEmptyWorkspace() {
+  setNextPendingStatus('');
+  $('workspace').replaceChildren(el('div', '从左侧选择一款，开始整理。', 'empty'));
+}
+function selectItem(row) {
+  if (row?.error) { message(row.error, true); return; }
+  current = row ? getRow(row.folder_name) : null;
+  if ($('items').children.length) syncActiveItem(); else renderItems();
+  if (current) {
+    setNextPendingStatus('');
+    renderItem();
+  } else {
+    renderEmptyWorkspace();
+  }
+}
 function hasOnlyChartInvalid(row) {
   const chart = (row.modules || {}).size_chart || {};
   return chart.status === 'invalid' && (chart.files || []).length > 0 && !row.untracked_count && MODULES.filter(m => m !== 'size_chart').every(m => ((row.modules || {})[m] || {}).status !== 'invalid');
@@ -2012,7 +2050,9 @@ window.addEventListener('hashchange', () => {
   const focus = consumeUrlFocus();
   const focused = resolveFocusTarget(state, focus);
   if (!focused) return;
-  if (focused.row && (!current || current.folder_name !== focused.row.folder_name)) {
+  if (focused.missing || focused.conflict) {
+    selectItem(null);
+  } else if (focused.row && current?.folder_name !== focused.row.folder_name) {
     selectItem(focused.row);
   }
   showFocusedItem(focused);

@@ -41,6 +41,7 @@ ACTION_ALIASES = {
 }
 SINGLE_ITEM_WRITE_ACTIONS = {'detail_split_tall', 'detail_undo_split', 'bind', 'convert', 'route', 'order', 'renumber', 'sku', 'sku_targets', 'place', 'auto_organize', 'extract', 'chart_approve', 'clear', 'upload'}
 WRITE_ACTIONS = SINGLE_ITEM_WRITE_ACTIONS | {'batch_auto_organize', 'batch_bind', 'batch_convert_pngs', 'upload_abort', 'clear_conflict', 'catalog_import', 'catalog_sync', 'sync_tasks', 'sync_live_skus'}
+POST_ONLY_ACTIONS = WRITE_ACTIONS | {'chart_ocr', 'detail_split_preview', 'candidates'}
 
 
 def _equal(left, right):
@@ -350,11 +351,12 @@ class OrganizerServer:
                 self.workspace.cleanup_upload_stage(session['folder_name'], batch_id)
                 del self._upload_sessions[batch_id]
 
-    def has_active_uploads(self):
+    def has_active_uploads(self, *, expire=True):
         if not self._upload_sessions:
             return False
         with self._lock:
-            self._expire_uploads()
+            if expire:
+                self._expire_uploads()
             return bool(self._upload_sessions)
 
     def has_rollback_conflicts(self):
@@ -423,7 +425,7 @@ class OrganizerServer:
 
     def request(self, action, data, readonly=False, *, dispatch=None):
         action = ACTION_ALIASES.get(action, action)
-        if readonly and (action in WRITE_ACTIONS or action in {'chart_ocr', 'detail_split_preview'}):
+        if readonly and action in POST_ONLY_ACTIONS:
             raise ValueError('该操作必须使用 POST')
         handler = dispatch or self.request_handler
         if handler is not None:
@@ -437,7 +439,7 @@ class OrganizerServer:
         with self._lock:
             if self._closed:
                 raise OrganizerConflict('整理台已关闭')
-            if readonly and (action in WRITE_ACTIONS or action in {'chart_ocr', 'detail_split_preview'}):
+            if readonly and action in POST_ONLY_ACTIONS:
                 raise ValueError('该操作必须使用 POST')
             if data.get('scope') is not None and data['scope'] != self.scope:
                 raise OrganizerConflict('店铺空间或素材目录已切换，请刷新后操作')

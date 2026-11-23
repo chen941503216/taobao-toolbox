@@ -204,9 +204,14 @@ def test_chart_namespaced_routes_scan_and_extract(service_factory,tmp_path,monke
     service=service_factory(browser_opener=Mock())
     material=root(tmp_path);source=material/'1234567890123/详情图/source.jpg'
     source.parent.mkdir();Image.new('RGB',(100,100)).save(source)
-    monkeypatch.setattr(MaterialWorkspace,'scan_size_chart_candidates',lambda *args: [])
+    scan_candidates = Mock(return_value=[])
+    monkeypatch.setattr(MaterialWorkspace, 'scan_size_chart_candidates', scan_candidates)
     cmd(service,'open_organizer',root=str(material));server=service._organizer
+    status, _, body = request(server, 'GET', '/api/size-chart/candidates?folder_name=1234567890123')
+    assert status == 400 and '必须使用 POST' in json.loads(body)['error']
+    scan_candidates.assert_not_called()
     assert request(server,'POST','/api/size-chart/candidates',{'folder_name':'1234567890123','scope':server.scope})[0]==200
+    scan_candidates.assert_called_once()
     assert request(server,'POST','/api/size-chart/extract',{'folder_name':'1234567890123','source_relpath':'详情图/source.jpg','scope':server.scope,'expected_revision':server.workspace.inspect_item('1234567890123')['revision']})[0]==200
     assert source.exists() and (source.parent.parent/'尺码表.png').is_file()
 
@@ -235,6 +240,30 @@ def test_multibatch_session_blocks_desktop_precheck_but_allows_second_batch_and_
     assert status1 == 200 and "p2.jpg" in json.loads(body1)["modules"]["images_11"]["ordered_files"]
     assert cmd(service, "organizer_sync_tasks")["imported"] >= 0
 
+
+
+def test_open_focused_folder_does_not_clean_siblings_expired_upload(service_factory, tmp_path, monkeypatch):
+    from toolbox.organizer import server as organizer_module
+    from .test_pack_d_organizer_server import upload_payload
+
+    now = [1.0]
+    monkeypatch.setattr(organizer_module, 'monotonic', lambda: now[0])
+    service = service_factory(browser_opener=Mock())
+    material = root(tmp_path)
+    cmd(service, 'open_organizer', root=str(material))
+    server = service._organizer
+    data = upload_payload(server)
+    assert request(server, 'POST', '/api/upload', data)[0] == 200
+    stage = material / data['folder_name'] / ('.__upload_stage_' + data['batch_id'])
+    assert stage.is_dir()
+    now[0] += 61
+
+    with pytest.raises(RuntimeError, match='分批导入'):
+        cmd(service, 'open_organizer', root=str(material), folder='草稿')
+    assert stage.is_dir()
+
+    cmd(service, 'open_organizer', root=str(material))
+    assert not stage.exists()
 
 
 @pytest.mark.parametrize('busy', ['upload', 'rollback'])

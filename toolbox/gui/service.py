@@ -348,7 +348,7 @@ class ToolboxService:
         return validate_mode_plan(plan, self.driver_mode, capabilities["modules"],
                                   capabilities["registry_error"])
 
-    def _idle(self, *, allow_organizer_writes=False):
+    def _idle(self, *, allow_organizer_writes=False, expire_organizer_uploads=True):
         if self._cleanup_error:
             raise RuntimeError("浏览器尚未安全关闭，请再次关闭程序：" + self._cleanup_error)
         if self.is_running or self._mode_changing or self._diagnostic_jobs or self._organizer_jobs:
@@ -358,7 +358,7 @@ class ToolboxService:
                 raise RuntimeError("素材整理台正在写入素材，请稍候再操作")
             if self._organizer is not None and self._organizer.has_rollback_conflicts():
                 raise RuntimeError("素材整理台存在回滚冲突待人工核对，请先在整理台确认解除")
-            if self._organizer is not None and self._organizer.has_active_uploads():
+            if self._organizer is not None and self._organizer.has_active_uploads(expire=expire_organizer_uploads):
                 raise RuntimeError("素材整理台正在分批导入图片，请等待完成或取消")
 
     def _organizer_space_name(self):
@@ -698,9 +698,6 @@ class ToolboxService:
                 organizer = self._configure_organizer(root, cleanup=False)
             return organizer, organizer.scope, self._space_key()
         if command == "open_organizer":
-            self._idle()
-            if self._review_jobs:
-                raise RuntimeError("尺码识别尚未结束，不能切换素材目录")
             from toolbox.organizer.server import OrganizerServer
             from toolbox.organizer.catalog import sync_catalog_from_space
 
@@ -708,6 +705,11 @@ class ToolboxService:
             focus = OrganizerServer._normalize_focus(
                 folder=args.get("folder"), item_id=args.get("item_id"), module=args.get("module")
             ) or {}
+            # 自动归位和过期暂存清理都可能写入同级款，只在打开整个根目录时执行。
+            whole_root = not (focus.get("folder") or focus.get("item_id"))
+            self._idle(expire_organizer_uploads=whole_root)
+            if self._review_jobs:
+                raise RuntimeError("尺码识别尚未结束，不能切换素材目录")
             configured = self._read_settings()["material_root"]
             root = args.get("root")
             if root is not None:
@@ -731,10 +733,10 @@ class ToolboxService:
             target_root = validated_material_root(configured if root is None else root)
             with SingleInstanceLock(self._engine.lock_path):
                 sync_catalog_from_space(self.data_path)
-                organizer = self._configure_organizer(target_root, cleanup=True)
+                organizer = self._configure_organizer(target_root, cleanup=whole_root)
                 workspace = organizer.workspace
                 self._organizer_mutated()
-                if (self._organizer_write_guard() is None
+                if (whole_root and self._organizer_write_guard() is None
                         and not organizer.has_active_uploads()
                         and not organizer.has_rollback_conflicts()):
                     with workspace.fast_mode(True):
@@ -1143,6 +1145,7 @@ class ToolboxService:
                 "modules": project_modules_for_mode(self._store.list_modules(), ignored_run_ids=ignored_runs)}
 
     async def _start(self, args, *, accepted=None):
+        studio_mode = accepted is not None
         if self._closing.is_set():
             raise RuntimeError("程序正在安全退出，不能开始运行")
         if self._review_jobs:
@@ -1178,7 +1181,7 @@ class ToolboxService:
             self._engine.notifier = WebhookNotifier(self._read_settings()["notification"])
         self._running.set()
         phase = "selfcheck" if self.driver_mode == "real" else "run"
-        if accepted is not None:
+        if studio_mode:
             self.events.put({"type": "run_accepted", "driver": self.driver_mode, "total": len(current["items"])})
             accepted()
         try:
@@ -1204,10 +1207,12 @@ class ToolboxService:
                                                    selected_ids=current["selected_ids"],
                                                    initial_gap=self.driver_mode == "real",
                                                    shop_name=self._confirmed_shop,
-                                                   report_failure_is_warning=True)
+                                                   report_failure_is_warning=studio_mode)
             try:
                 result["summary"] = report_data(self._store, result["run_id"])["item_counts"]
             except Exception as exc:
+                if not studio_mode:
+                    raise
                 warning = "批次汇总生成失败：" + sanitize(str(exc))
                 result["report_error"] = "；".join(filter(None, (result.get("report_error"), warning)))
                 self.events.put({"type": "report_warning", "action": "report", "run_id": result["run_id"],
@@ -1226,7 +1231,7 @@ class ToolboxService:
             raise
         finally:
             self._running.clear()
-            if accepted is not None:
+            if studio_mode:
                 self.events.put({"type": "run_released", "driver": self.driver_mode})
 
     @staticmethod

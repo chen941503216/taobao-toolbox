@@ -57,7 +57,7 @@ const backend = {space_name:attack,root:'/tmp/materials',scope:'scope-a',csrf_to
 const requests = [], confirms = [], sessions = new Map(); let orderGate = null, failOrder = false, failBatch = null, failUploadStatus = 400, rev = 1;
 let bindGate = null, failBind = false, approveGate = null, failChartConflict = false, onBatchBind = null, onBatchConvert = null, failNextRefresh = false, convertReusedOverride = 0;
 function currentBackend(body) { const row = backend.items.find(r => r.folder_name === body.folder_name); assert.ok(row, 'frozen folder exists'); return row; }
-let stateError = 0;
+let stateError = 0, imageError = '';
 function response(result, status = 200, studio = false) {
   return {ok:status === 200,status,headers:{get: name => studio && name === 'X-Studio-Console' ? '/console' : null},
     json:async () => clone(result)};
@@ -72,7 +72,10 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
       if (stateError) return response({error:'请先选择素材根目录'}, stateError, true);
       return response(backend, 200, Boolean(backend.console_url));
     }
-    if (url.startsWith('/image?')) return response({}, scopeFromImage(url) === backend.scope ? 200 : 409);
+    if (url.startsWith('/image?')) {
+      if (imageError) return response({error:imageError}, 400);
+      return response({}, scopeFromImage(url) === backend.scope ? 200 : 409);
+    }
     if (url.startsWith('/api/item?')) { const name = new URL('http://local' + url).searchParams.get('folder_name'); return response(backend.items.find(r => r.folder_name === name)); }
     if (url.includes('catalog_search')) return response([]);
     if (url === '/api/size-chart/candidates') return response([info('b.jpg','detail',{hit_words:['尺码']})]);
@@ -849,6 +852,42 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.ok(ids.message.className.includes('error'));
   assert.equal(find(ids.workspace, n => n.id === 'module-detail'), undefined);
 
+  const originalItems = backend.items;
+  backend.items = [
+    {...item('供应商款', 'conflict-b'), item_id: 'B'},
+    {...item('A_旧图', 'old-a'), item_id: 'A'},
+  ];
+  const conflictFocus = {folder:'供应商款', item_id:'A', module:'detail'};
+  backend.initial_focus = conflictFocus;
+  await ids.refresh.click();
+  delete backend.initial_focus;
+  function assertBindingConflict() {
+    assert.equal(evaluate('current'), null);
+    assert.ok(ids.message.classList.contains('error'));
+    assert.match(ids.message.textContent, /素材绑定冲突.*供应商款.*ID B.*任务预期商品 ID A/);
+    assert.ok(ids.items.children.every(node => !node.classList.contains('active')));
+    assert.equal(find(ids.workspace, n => n.id === 'module-detail'), undefined);
+  }
+  assertBindingConflict();
+  windows.location.hash = '#folder=不存在&item_id=A&module=detail';
+  await ids.refresh.click();
+  assert.equal(evaluate('current'), null);
+  assert.match(ids.message.textContent, /未在当前素材根目录找到目标款.*不存在/);
+  backend.initial_focus = {item_id:'A', module:'detail'};
+  await ids.refresh.click();
+  delete backend.initial_focus;
+  assert.equal(evaluate('current.folder_name'), 'A_旧图');
+  windows.location.hash = '#' + new URLSearchParams(conflictFocus);
+  await windows.fire('hashchange');
+  assertBindingConflict();
+  backend.items[0].bound = false;
+  backend.items[0].item_id = '';
+  backend.initial_focus = conflictFocus;
+  await ids.refresh.click();
+  delete backend.initial_focus;
+  assert.equal(evaluate('current.folder_name'), '供应商款');
+  backend.items = originalItems;
+
   // Even an error response with no organizer state exposes navigation.
   for (const code of [400, 409]) {
     evaluate("state = null; studioConsole = '';");
@@ -864,17 +903,36 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   stateError = 0;
   backend.console_url = '/console';
   await ids.refresh.click();
-  evaluate('errorVisible = false');
-  const oldImage = find(ids.workspace, n => n.tagName === 'IMG' && n.src?.startsWith('/image?'));
-  assert.ok(oldImage);
-  assert.equal(scopeFromImage(oldImage.src), 'scope-a');
-  backend.scope = 'scope-b';
-  await oldImage.fire('error');
-  assert.match(ids.message.textContent, /工作区已切换，请刷新页面/);
-  assert.equal(scopeFromImage(requests.at(-1).url), 'scope-a');
-  await ids.refresh.click();
-  const freshImage = find(ids.workspace, n => n.tagName === 'IMG' && n.src?.startsWith('/image?'));
-  assert.equal(scopeFromImage(freshImage.src), 'scope-b');
+  const workspaceImage = () => find(ids.workspace, n => n.tagName === 'IMG' && n.src?.startsWith('/image?'));
+  await ids['dismiss-message'].click();
+  imageError = '素材文件不存在';
+  await workspaceImage().fire('error');
+  assert.equal(ids.message.textContent, '');
+  for (const [nextScope, error, warning, preview] of [
+    ['scope-b', '', /店铺空间或素材目录已切换，请刷新页面/, false],
+    ['scope-c', '请先在主控台选择有效的素材根目录', /素材目录已切换或失效，请刷新后返回主控台核对/, true],
+  ]) {
+    if (preview) {
+      evaluate("openLightbox({url:'/image?path=main.jpg&v=1', name:'main.jpg'})");
+      assert.ok(ids['lightbox-dialog'].open);
+    }
+    const oldImage = preview ? ids['lightbox-image'] : workspaceImage();
+    const previousScope = backend.scope;
+    assert.equal(scopeFromImage(oldImage.src), previousScope);
+    backend.scope = nextScope;
+    imageError = error;
+    ids['studio-nav'].hidden = true;
+    await oldImage.fire('error');
+    assert.match(ids.message.textContent, warning);
+    assert.ok(ids.message.classList.contains('error'));
+    assert.ok(!ids['lightbox-dialog'].open);
+    assert.equal(ids['studio-nav'].hidden, false);
+    assert.equal(scopeFromImage(requests.at(-1).url), previousScope);
+    assert.equal(requests.at(-1).options.cache, 'no-store');
+    await ids.refresh.click();
+    assert.equal(scopeFromImage(workspaceImage().src), nextScope);
+    await ids['dismiss-message'].click();
+  }
 
   const openingTag = id => html.match(new RegExp(`<[^>]+\\sid="${id}"[^>]*>`))[0];
   assert.match(openingTag('lightbox-dialog'),/\sclosedby="any"(?:\s|>)/);

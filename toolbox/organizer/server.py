@@ -7,6 +7,7 @@ import io
 from collections import OrderedDict
 from time import monotonic
 import json
+import os
 import secrets
 import socket
 import threading
@@ -28,12 +29,23 @@ from toolbox.materials.order_manifest import OrganizerRollbackError, validate_fi
 ASSETS = Path(__file__).parent / 'static'
 CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'"
 MAX_BODY = 24 * 1024 * 1024
-SINGLE_ITEM_WRITE_ACTIONS = {'bind', 'convert', 'route', 'order', 'renumber', 'sku', 'sku_targets', 'place', 'auto_organize', 'extract', 'clear', 'upload'}
-WRITE_ACTIONS = SINGLE_ITEM_WRITE_ACTIONS | {'batch_auto_organize', 'batch_bind', 'upload_abort', 'clear_conflict', 'catalog_import', 'catalog_sync', 'sync_tasks', 'sync_live_skus'}
+ACTION_ALIASES = {
+    'size-chart/candidates': 'candidates',
+    'size-chart/extract': 'extract',
+    'size-chart/ocr': 'chart_ocr',
+    'size-chart/approve': 'chart_approve',
+}
+SINGLE_ITEM_WRITE_ACTIONS = {'bind', 'convert', 'route', 'order', 'renumber', 'sku', 'sku_targets', 'place', 'auto_organize', 'extract', 'chart_approve', 'clear', 'upload'}
+WRITE_ACTIONS = SINGLE_ITEM_WRITE_ACTIONS | {'batch_auto_organize', 'batch_bind', 'batch_convert_pngs', 'upload_abort', 'clear_conflict', 'catalog_import', 'catalog_sync', 'sync_tasks', 'sync_live_skus'}
 
 
 def _equal(left, right):
     return hmac.compare_digest(left.encode('utf-8'), right.encode('utf-8'))
+
+
+def _reliable_ctime():
+    # Windows Python 3.11 中 st_ctime_ns 是创建时间，原地覆写且保持 mtime 时不会变化。
+    return os.name != 'nt'
 
 
 class OrganizerConflict(RuntimeError):
@@ -43,13 +55,14 @@ class OrganizerConflict(RuntimeError):
 class OrganizerServer:
     def __init__(self, material_root, space_path, *, space_name='模拟空间', write_guard=None,
                  on_mutated=None, sync_tasks=None, sync_live_skus=None, request_handler=None,
-                 workspace=None):
+                 workspace=None, ocr_parser=None):
         self._lock = threading.RLock()
         self._image_lock = threading.Lock()
         self._socket_lock = threading.Lock()
         self._active_sockets = set()
         self._verified_images = OrderedDict()
         self._thumb_cache = OrderedDict()
+        self._thumb_by_digest = OrderedDict()
         self._prewarm_stop = threading.Event()
         self._prewarm_thread = None
         self.token = secrets.token_urlsafe(32)
@@ -59,6 +72,7 @@ class OrganizerServer:
         self.sync_tasks = sync_tasks
         self.sync_live_skus = sync_live_skus
         self.request_handler = request_handler
+        self.ocr_parser = ocr_parser
         self._closed = False
         self.configure(material_root, space_path, space_name, workspace=workspace)
         owner = self
@@ -188,7 +202,7 @@ class OrganizerServer:
                         data = json.loads(raw.decode('utf-8'))
                         if not isinstance(data, dict):
                             raise ValueError('请求必须是 JSON 对象')
-                        action = {'size-chart/extract': 'extract', 'size-chart/candidates': 'candidates'}.get(path[5:], path[5:])
+                        action = ACTION_ALIASES.get(path[5:], path[5:])
                         if action in SINGLE_ITEM_WRITE_ACTIONS and (not isinstance(data.get('expected_revision'), str) or not data['expected_revision'].strip()):
                             raise ValueError('单款写请求必须携带 expected_revision')
                         result = owner.request(action, data)
@@ -365,9 +379,9 @@ class OrganizerServer:
             raise
 
     def request(self, action, data, readonly=False):
-        action = {'size-chart/candidates': 'candidates', 'size-chart/extract': 'extract'}.get(action, action)
-        if readonly and action in WRITE_ACTIONS:
-            raise ValueError('写操作必须使用 POST')
+        action = ACTION_ALIASES.get(action, action)
+        if readonly and (action in WRITE_ACTIONS or action == 'chart_ocr'):
+            raise ValueError('该操作必须使用 POST')
         if self.request_handler is not None:
             return self.request_handler(action, data, readonly)
         with self._lock:
@@ -375,12 +389,12 @@ class OrganizerServer:
 
     def perform(self, action, data, readonly=False):
         """鉴权之后串行校验幂等、版本、会话与磁盘事务。"""
-        action = {'size-chart/extract': 'extract', 'size-chart/candidates': 'candidates'}.get(action, action)
+        action = ACTION_ALIASES.get(action, action)
         with self._lock:
             if self._closed:
                 raise OrganizerConflict('整理台已关闭')
-            if readonly and action in WRITE_ACTIONS:
-                raise ValueError('写操作必须使用 POST')
+            if readonly and (action in WRITE_ACTIONS or action == 'chart_ocr'):
+                raise ValueError('该操作必须使用 POST')
             if data.get('scope') is not None and data['scope'] != self.scope:
                 raise OrganizerConflict('店铺空间或素材目录已切换，请刷新后操作')
             self._expire_uploads()
@@ -441,6 +455,13 @@ class OrganizerServer:
                     return search_catalog(entries, data.get('query', ''), 20)
                 if action == 'candidates':
                     return ws.scan_size_chart_candidates(folder)
+                if action == 'chart_ocr':
+                    return ws.recognize_size_chart(
+                        folder,
+                        force_ocr=bool(data.get('force_ocr', False)),
+                        weight_jin_to_kg=bool(data.get('weight_jin_to_kg', False)),
+                        ocr_parser=self.ocr_parser,
+                    )
                 serial = ws.mutation_serial
                 committed = False
                 try:
@@ -510,6 +531,10 @@ class OrganizerServer:
                         if self._upload_sessions or self._rollback_conflicts:
                             raise OrganizerConflict('存在分批导入或回滚冲突，请等待完成或确认解除')
                         result = ws.batch_bind_catalog(entries)
+                    elif action == 'batch_convert_pngs':
+                        if self._upload_sessions or self._rollback_conflicts:
+                            raise OrganizerConflict('存在分批导入或回滚冲突，请等待完成或确认解除')
+                        result = ws.batch_convert_pngs()
                     elif action == 'sync_live_skus':
                         if self._upload_sessions or self._rollback_conflicts:
                             raise OrganizerConflict('存在分批导入或回滚冲突，请等待完成或确认解除')
@@ -519,6 +544,19 @@ class OrganizerServer:
                         committed = True
                     elif action == 'extract':
                         result = ws.extract_size_chart(folder, data['source_relpath'], crop_box=data.get('crop_box'))
+                    elif action == 'chart_approve':
+                        if 'review_identity' not in data:
+                            raise ValueError('审尺码保存必须携带有效的 review_identity')
+                        from .workspace import _validate_review_identity
+                        expected_review_identity = _validate_review_identity(data['review_identity'])
+                        result = ws.approve_size_chart(
+                            folder,
+                            screenshot_sha256=data.get('screenshot_sha256'),
+                            headers=data.get('headers'),
+                            rows=data.get('rows'),
+                            processing=data.get('processing'),
+                            expected_review_identity=expected_review_identity,
+                        )
                     elif action == 'clear':
                         result = ws.clear_module(folder, data['module'])
                     elif action == 'upload':
@@ -551,9 +589,10 @@ class OrganizerServer:
 
     @staticmethod
     def _thumb_key(source, st, max_width):
+        ctime_ns = getattr(st, 'st_ctime_ns', 0)
         if st.st_ino:
-            return ('ino', st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, max_width)
-        return ('path', str(source), st.st_size, st.st_mtime_ns, max_width)
+            return ('ino', st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, ctime_ns, max_width)
+        return ('path', str(source), st.st_size, st.st_mtime_ns, ctime_ns, max_width)
 
     def _thumb_cache_path(self, thumb_key):
         space = getattr(self, 'space_path', None)
@@ -671,9 +710,17 @@ class OrganizerServer:
         if source.suffix.lower() not in IMAGE_EXTENSIONS:
             raise ValueError('只允许素材图片')
         st = source.stat()
+        reliable_ctime = _reliable_ctime()
+        raw_bytes = None
+        digest = None
         thumb_key = None
         if max_width is not None:
-            thumb_key = self._thumb_key(source, st, max_width)
+            if reliable_ctime:
+                thumb_key = self._thumb_key(source, st, max_width)
+            else:
+                raw_bytes = source.read_bytes()
+                digest = hashlib.sha256(raw_bytes).hexdigest()
+                thumb_key = ('sha256', digest, max_width)
             with self._image_lock:
                 cached = self._thumb_cache.get(thumb_key)
                 if cached is not None:
@@ -686,44 +733,91 @@ class OrganizerServer:
                         self._thumb_cache.popitem(last=False)
                     self._thumb_cache[thumb_key] = disk_hit
                 return disk_hit
-        sig = (str(source), st.st_size, st.st_mtime_ns, st.st_ino)
-        raw_bytes = None
+            if raw_bytes is None:
+                raw_bytes = source.read_bytes()
+                digest = hashlib.sha256(raw_bytes).hexdigest()
+            with self._image_lock:
+                by_digest = self._thumb_by_digest.get((digest, max_width))
+                if by_digest is not None:
+                    self._thumb_by_digest.move_to_end((digest, max_width))
+            if by_digest is not None:
+                thumb_bytes, thumb_mime = by_digest
+                if (not reliable_ctime) or self._thumb_key(source, source.stat(), max_width) == thumb_key:
+                    with self._image_lock:
+                        while len(self._thumb_cache) >= 2048:
+                            self._thumb_cache.popitem(last=False)
+                        self._thumb_cache[thumb_key] = (thumb_bytes, thumb_mime)
+                    self._write_disk_thumb(thumb_key, thumb_bytes)
+                return thumb_bytes, thumb_mime
+        if reliable_ctime:
+            sig = (str(source), st.st_size, st.st_mtime_ns, getattr(st, 'st_ctime_ns', 0), getattr(st, 'st_dev', 0), st.st_ino)
+        else:
+            if raw_bytes is None:
+                raw_bytes = source.read_bytes()
+                digest = hashlib.sha256(raw_bytes).hexdigest()
+            sig = ('sha256', digest)
         with self._image_lock:
             verified = self._verified_images.get(sig)
             if verified is not None:
                 self._verified_images.move_to_end(sig)
         if verified is None:
-            raw_bytes = source.read_bytes()
+            if raw_bytes is None:
+                raw_bytes = source.read_bytes()
             with Image.open(io.BytesIO(raw_bytes)) as image:
                 image.verify()
                 kind = image.format
             if kind not in ('JPEG', 'PNG', 'WEBP'):
                 raise ValueError('只允许真实 JPG/PNG/WebP 素材图片')
             mime = {'JPEG': 'image/jpeg', 'PNG': 'image/png', 'WEBP': 'image/webp'}[kind]
-            st2 = source.stat()
-            if (st2.st_size, st2.st_mtime_ns, st2.st_ino) == sig[1:]:
+            if not reliable_ctime:
                 with self._image_lock:
                     while len(self._verified_images) >= 4096:
                         self._verified_images.popitem(last=False)
                     self._verified_images[sig] = (kind, mime)
+            else:
+                st2 = source.stat()
+                if (st2.st_size, st2.st_mtime_ns, getattr(st2, 'st_ctime_ns', 0), getattr(st2, 'st_dev', 0), st2.st_ino) == sig[1:]:
+                    with self._image_lock:
+                        while len(self._verified_images) >= 4096:
+                            self._verified_images.popitem(last=False)
+                        self._verified_images[sig] = (kind, mime)
         else:
             kind, mime = verified
         if max_width is None:
-            return (raw_bytes if raw_bytes is not None else source.read_bytes()), mime
+            if raw_bytes is None:
+                raw_bytes = source.read_bytes()
+                if verified is not None and reliable_ctime:
+                    st2 = source.stat()
+                    if (st2.st_size, st2.st_mtime_ns, getattr(st2, 'st_ctime_ns', 0), getattr(st2, 'st_dev', 0), st2.st_ino) != sig[1:]:
+                        with Image.open(io.BytesIO(raw_bytes)) as image:
+                            image.verify()
+                            kind = image.format
+                        if kind not in ('JPEG', 'PNG', 'WEBP'):
+                            raise ValueError('只允许真实 JPG/PNG/WebP 素材图片')
+                        mime = {'JPEG': 'image/jpeg', 'PNG': 'image/png', 'WEBP': 'image/webp'}[kind]
+            return raw_bytes, mime
         if raw_bytes is None:
             raw_bytes = source.read_bytes()
+            digest = hashlib.sha256(raw_bytes).hexdigest()
         with Image.open(io.BytesIO(raw_bytes)) as image:
+            actual_kind = image.format
+            if actual_kind not in ('JPEG', 'PNG', 'WEBP'):
+                raise ValueError('只允许真实 JPG/PNG/WebP 素材图片')
+            actual_mime = {'JPEG': 'image/jpeg', 'PNG': 'image/png', 'WEBP': 'image/webp'}[actual_kind]
+            if verified is not None and actual_kind != kind:
+                with Image.open(io.BytesIO(raw_bytes)) as verify_image:
+                    verify_image.verify()
             exif_ori = None
             try:
                 exif_ori = _header_orientation(image, raw_bytes)
             except Exception:
                 pass
-            if (kind in ('JPEG', 'WEBP') and image.width <= max_width
-                    and image.height <= max_width * 3 and st.st_size <= 80 * 1024
+            if (actual_kind in ('JPEG', 'WEBP') and image.width <= max_width
+                    and image.height <= max_width * 3 and len(raw_bytes) <= 80 * 1024
                     and exif_ori in (None, 1)):
-                thumb_bytes, thumb_mime = raw_bytes, mime
+                thumb_bytes, thumb_mime = raw_bytes, actual_mime
             else:
-                if kind == 'JPEG':
+                if actual_kind == 'JPEG':
                     image.draft('RGB', (max_width, max_width))
                 image.load()
                 transposed = ImageOps.exif_transpose(image)
@@ -736,8 +830,11 @@ class OrganizerServer:
                 finally:
                     if transposed is not image:
                         transposed.close()
-        st3 = source.stat()
-        if self._thumb_key(source, st3, max_width) == thumb_key:
+        with self._image_lock:
+            while len(self._thumb_by_digest) >= 2048:
+                self._thumb_by_digest.popitem(last=False)
+            self._thumb_by_digest[(digest, max_width)] = (thumb_bytes, thumb_mime)
+        if (not reliable_ctime) or self._thumb_key(source, source.stat(), max_width) == thumb_key:
             with self._image_lock:
                 while len(self._thumb_cache) >= 2048:
                     self._thumb_cache.popitem(last=False)

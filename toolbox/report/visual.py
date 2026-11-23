@@ -134,7 +134,7 @@ article.active{outline:3px solid #168780}article>h2{font-size:19px;margin:0;padd
 .columns{display:grid;grid-template-columns:minmax(220px,28%) 1fr}.anchor{background:#f7f9fa;padding:24px;border-right:1px solid #e5ebef}.updated{padding:24px;min-width:0}h3{font-size:15px;margin:0 0 14px}h4{font-size:14px;margin:22px 0 10px}
 .gallery,.sku{display:flex;gap:12px;overflow:auto;padding:4px 0 12px}.tile{margin:0;position:relative;flex:0 0 122px}.tile img{display:block;width:122px;height:155px;object-fit:contain;background:#edf1f3;border-radius:6px;cursor:zoom-in}
 .tile figcaption{font-size:12px;margin-top:6px;overflow-wrap:anywhere}.order{position:absolute;top:5px;left:5px;padding:3px 6px;background:#124b60;color:white;border-radius:4px;font-weight:700;font-size:12px}.anchor .tile{width:100%}.anchor .tile img{width:100%;height:200px}
-.muted{color:#6c7d89;font-size:13px}.error{background:#fff0ec;color:#9c3125;padding:12px;border-radius:6px;overflow-wrap:anywhere}.proofs img{width:210px;height:130px}.proofs .tile{flex-basis:210px}table{border-collapse:collapse;font-size:13px;display:block;overflow:auto}td,th{border:1px solid #dce5ea;padding:9px 14px;white-space:nowrap}th{background:#edf4f6}
+.muted{color:#6c7d89;font-size:13px}.error{background:#fff0ec;color:#9c3125;padding:12px;border-radius:6px;overflow-wrap:anywhere}.proofs img{width:210px;height:130px}.proofs .tile{flex-basis:210px}article:target{outline:3px solid #168780}table{border-collapse:collapse;font-size:13px;display:block;overflow:auto}td,th{border:1px solid #dce5ea;padding:9px 14px;white-space:nowrap}th{background:#edf4f6}
 dialog{border:0;border-radius:10px;padding:14px;max-width:96vw;max-height:96vh}dialog::backdrop{background:#10222ee0}dialog img{display:block;max-width:90vw;max-height:82vh;object-fit:contain}dialog button{float:right;margin:6px}footer{color:#647783;padding:15px 4vw 30px}#visible-count{align-self:center;color:#5c717d;font-size:12px}article[hidden]{display:none}
 @media(max-width:760px){.columns{grid-template-columns:1fr}.anchor{border-right:0}.anchor .tile{max-width:210px}h1{font-size:23px}}
 """
@@ -211,8 +211,8 @@ def render_visual_report(data):
         body += '<div class="gallery proofs">{}</div>'.format("".join(_image(src, "失败现场", local=True) for src in card["shots"]))
         if card["warnings"]:
             body += '<p class="muted">{}</p>'.format(text("；".join(card["warnings"])))
-        parts.append('<article data-group="{}"><h2><span>{} · {}</span><span class="badge {}">{}</span></h2><div class="columns"><aside class="anchor">{}</aside><section class="updated">{}</section></div></article>'.format(
-            group, text(card["item_id"]), text(card["title"] or "标题未读取"), group, label, anchor, body))
+        parts.append('<article id="item-{}" data-group="{}"><h2><span>{} · {}</span><span class="badge {}">{}</span></h2><div class="columns"><aside class="anchor">{}</aside><section class="updated">{}</section></div></article>'.format(
+            text(card["item_id"]), group, text(card["item_id"]), text(card["title"] or "标题未读取"), group, label, anchor, body))
     script_hash = base64.b64encode(hashlib.sha256(SCRIPT.encode()).digest()).decode()
     csp = "default-src 'none'; img-src 'self' https:; style-src 'unsafe-inline'; script-src 'sha256-{}'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'".format(script_hash)
     counts = data['counts']

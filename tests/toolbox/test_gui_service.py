@@ -121,12 +121,16 @@ def test_service_end_to_end_confirm_interventions_resolution_report(tmp_path, se
 
     rejected = start(service, plan("auto"), [B], scenario="mandatory_fields").result(timeout=10)
     assert rejected["items"][0]["status"] == "attention"
-    command(service, "resolve", item_id=B, outcome="not_saved", reason="核查模拟保存未完成")
+    with pytest.raises(ValueError, match="source_run_id"):
+        command(service, "resolve", item_id=B, outcome="not_saved", reason="缺批次号")
+    command(service, "resolve", item_id=B, outcome="not_saved", reason="核查模拟保存未完成", source_run_id=rejected["run_id"])
     unknown = start(service, plan("auto"), [B], scenario="readback_mismatch").result(timeout=10)
     assert unknown["status"] == "attention"
     with pytest.raises(ValueError, match="必须先 resolve"):
         command(service, "reset", item_id=B, modules=["images_11"], reason="不能绕过")
-    command(service, "resolve", item_id=B, outcome="saved", reason="已核查模拟新图")
+    with pytest.raises(ValueError, match="source_run_id"):
+        command(service, "resolve", item_id=B, outcome="saved", reason="省略批次号", source_run_id=None)
+    command(service, "resolve", item_id=B, outcome="saved", reason="已核查模拟新图", source_run_id=unknown["run_id"])
     command(service, "reset", item_id=B, modules=["images_11"], reason="再次测试重跑")
     command(service, "note", item_id=B, text="人工核查完成")
     exported = command(service, "export", run_id=unknown["run_id"])
@@ -251,20 +255,22 @@ def test_ocr_off_loop_review_invalidates_and_guards_changed_source(tmp_path, ser
     assert recognized["preview_png"].startswith(b"\x89PNG")
     assert recognized["suspicious_cells"] == [[0, 1]]
     reviewed = command(service, "save_review", item_id=A, headers=recognized["headers"],
-                       rows=recognized["rows"], screenshot_sha256=recognized["screenshot_sha256"])
+                       rows=recognized["rows"], screenshot_sha256=recognized["screenshot_sha256"],
+                       review_identity=recognized["review_identity"])
     assert json.loads(Path(reviewed["path"]).read_text(encoding="utf-8"))["approved"] is True
     assert not command(service, "review_candidates", item_ids=[A])["candidates"]
     loaded = command(service, "ocr", item_id=A)
     assert loaded["approved"] is True and len(threads) == 1
-    command(service, "invalidate_review", item_id=A, screenshot_sha256=loaded["screenshot_sha256"])
+    inv = command(service, "invalidate_review", item_id=A, screenshot_sha256=loaded["screenshot_sha256"],
+                  review_identity=loaded["review_identity"])
     assert json.loads(Path(reviewed["path"]).read_text(encoding="utf-8"))["approved"] is False
     with pytest.raises(ValueError):
         command(service, "save_review", item_id=A, headers=["尺寸", "非法123"], rows=[["S", "1"]],
-                screenshot_sha256=loaded["screenshot_sha256"])
+                screenshot_sha256=loaded["screenshot_sha256"], review_identity=inv["review_identity"])
     Image.new("RGB", (100, 60), "yellow").save(screenshot)
     with pytest.raises(ValueError, match="截图已变化"):
         command(service, "save_review", item_id=A, headers=loaded["headers"], rows=loaded["rows"],
-                screenshot_sha256=loaded["screenshot_sha256"])
+                screenshot_sha256=loaded["screenshot_sha256"], review_identity=inv["review_identity"])
 
 
 @pytest.mark.parametrize("include_reviewed", [False, True])
@@ -322,7 +328,8 @@ def test_review_paths_accept_single_png_or_jpg_and_include_reviewed(
     assert recognized["screenshot"] == str(screenshot)
     assert recognized["rows"] == [["S", "60"]]
     command(service, "save_review", item_id=A, headers=recognized["headers"], rows=recognized["rows"],
-            screenshot_sha256=recognized["screenshot_sha256"], processing=recognized["processing"])
+            screenshot_sha256=recognized["screenshot_sha256"], processing=recognized["processing"],
+            review_identity=recognized["review_identity"])
     assert command(service, "review_candidates", item_ids=[A]) == {"candidates": [], "errors": []}
     reopened = command(service, "review_candidates", item_ids=[A], include_reviewed=True)
     assert reopened["errors"] == []
@@ -353,11 +360,11 @@ def test_import_and_delete_unresolved_are_validated(tmp_path, service_factory):
     table.write_text("宝贝ID,素材目录\n{},{}\ninvalid,{}\n".format(A, path, path), encoding="utf-8")
     imported = command(service, "import", path=str(table))
     assert imported["imported"] == 1 and imported["errors"]
-    start(service, plan("auto"), scenario="readback_mismatch").result(timeout=10)
+    mismatch = start(service, plan("auto"), scenario="readback_mismatch").result(timeout=10)
     with pytest.raises(ValueError, match="未解决提交意图"):
         command(service, "delete", item_ids=[A])
     with pytest.raises(ValueError, match="原因必填"):
-        command(service, "resolve", item_id=A, outcome="saved", reason="  ")
+        command(service, "resolve", item_id=A, outcome="saved", reason="  ", source_run_id=mismatch["run_id"])
 
 
 def test_queued_start_cannot_clear_shutdown_request(tmp_path, service_factory):
@@ -466,7 +473,8 @@ def test_service_processing_roundtrip_force_and_precheck_token(tmp_path, service
     assert result["item_id"] == A and not result["approved"]
     assert seen == [(40, 30)] and result["rows"] == [["S", "50-60"]]
     command(service, "save_review", item_id=A, headers=result["headers"], rows=result["rows"],
-            screenshot_sha256=result["screenshot_sha256"], processing=result["processing"])
+            screenshot_sha256=result["screenshot_sha256"], processing=result["processing"],
+            review_identity=result["review_identity"])
     loaded = command(service, "ocr", item_id=A, crop_box=None, weight_jin_to_kg=True)
     assert loaded["approved"] and loaded["rows"] == result["rows"]
     assert loaded["processing"] == result["processing"] and seen == [(40, 30)]
@@ -495,16 +503,19 @@ def test_reload_source_change_requires_matching_disk_review(tmp_path, service_fa
     command(service, "add", item_id=A, material_dir=str(path))
     old_hash = content_fingerprint(screenshot)
     args = dict(item_id=A, headers=["尺寸", "衣长"], rows=[["S", "60"]])
-    command(service, "save_review", screenshot_sha256=old_hash, **args)
+    saved1 = command(service, "save_review", screenshot_sha256=old_hash, review_identity={"sha256": None}, **args)
     Image.new("RGB", (40, 40), "blue").save(screenshot)
     if replacement_review:
-        command(service, "save_review", screenshot_sha256=content_fingerprint(screenshot), **args)
+        command(service, "save_review", screenshot_sha256=content_fingerprint(screenshot),
+                review_identity=saved1["review_identity"], **args)
         before = (path / "尺码表.json").read_bytes()
         with pytest.raises(ValueError, match="磁盘审核身份"):
-            command(service, "invalidate_review", item_id=A, screenshot_sha256=old_hash, allow_source_changed=True)
+            command(service, "invalidate_review", item_id=A, screenshot_sha256=old_hash,
+                    review_identity=saved1["review_identity"], allow_source_changed=True)
         assert (path / "尺码表.json").read_bytes() == before
     else:
-        response = command(service, "invalidate_review", item_id=A, screenshot_sha256=old_hash, allow_source_changed=True)
+        response = command(service, "invalidate_review", item_id=A, screenshot_sha256=old_hash,
+                           review_identity=saved1["review_identity"], allow_source_changed=True)
         assert response["source_changed"] is True
         assert not json.loads((path / "尺码表.json").read_text(encoding="utf-8"))["approved"]
 
@@ -516,15 +527,16 @@ def test_reload_source_change_does_not_swallow_write_failure(tmp_path, service_f
     Image.new("RGB", (40, 40), "white").save(screenshot)
     command(service, "add", item_id=A, material_dir=str(path))
     old_hash = content_fingerprint(screenshot)
-    command(service, "save_review", item_id=A, screenshot_sha256=old_hash,
-            headers=["尺寸", "衣长"], rows=[["S", "60"]])
+    saved = command(service, "save_review", item_id=A, screenshot_sha256=old_hash,
+                    review_identity={"sha256": None}, headers=["尺寸", "衣长"], rows=[["S", "60"]])
     before = (path / "尺码表.json").read_bytes()
     Image.new("RGB", (40, 40), "blue").save(screenshot)
     def fail(*args):
         raise OSError("disk full")
     monkeypatch.setattr(service, "_write_json", fail)
     with pytest.raises(OSError, match="disk full"):
-        command(service, "invalidate_review", item_id=A, screenshot_sha256=old_hash, allow_source_changed=True)
+        command(service, "invalidate_review", item_id=A, screenshot_sha256=old_hash,
+                review_identity=saved["review_identity"], allow_source_changed=True)
     assert (path / "尺码表.json").read_bytes() == before
 
 
@@ -537,13 +549,14 @@ def test_reload_source_change_does_not_bypass_machine_lock(tmp_path, service_fac
     Image.new("RGB", (40, 40), "white").save(screenshot)
     command(service, "add", item_id=A, material_dir=str(path))
     old_hash = content_fingerprint(screenshot)
-    command(service, "save_review", item_id=A, screenshot_sha256=old_hash,
-            headers=["尺寸", "衣长"], rows=[["S", "60"]])
+    saved = command(service, "save_review", item_id=A, screenshot_sha256=old_hash,
+                    review_identity={"sha256": None}, headers=["尺寸", "衣长"], rows=[["S", "60"]])
     before = (path / "尺码表.json").read_bytes()
     Image.new("RGB", (40, 40), "blue").save(screenshot)
     with SingleInstanceLock(service._engine.lock_path):
         with pytest.raises(LockOccupied, match="占用锁"):
-            command(service, "invalidate_review", item_id=A, screenshot_sha256=old_hash, allow_source_changed=True)
+            command(service, "invalidate_review", item_id=A, screenshot_sha256=old_hash,
+                    review_identity=saved["review_identity"], allow_source_changed=True)
     assert (path / "尺码表.json").read_bytes() == before
 
 
@@ -558,11 +571,12 @@ def test_reload_after_source_change_can_repeat_before_save(tmp_path, service_fac
     Image.new("RGB", (40, 40), "white").save(screenshot)
     command(service, "add", item_id=A, material_dir=str(path))
     old_hash = content_fingerprint(screenshot)
-    command(service, "save_review", item_id=A, screenshot_sha256=old_hash,
-            headers=["尺寸", "衣长"], rows=[["S", "60"]])
+    saved = command(service, "save_review", item_id=A, screenshot_sha256=old_hash,
+                    review_identity={"sha256": None}, headers=["尺寸", "衣长"], rows=[["S", "60"]])
     Image.new("RGB", (40, 40), "blue").save(screenshot)
     if recover_first:
-        command(service, "invalidate_review", item_id=A, screenshot_sha256=old_hash, allow_source_changed=True)
+        command(service, "invalidate_review", item_id=A, screenshot_sha256=old_hash,
+                review_identity=saved["review_identity"], allow_source_changed=True)
     candidate = command(service, "ocr", item_id=A)
     for _ in range(2):
         command(service, "invalidate_review", item_id=A,
@@ -583,7 +597,7 @@ def test_observed_review_identity_rejects_newer_same_source_review(tmp_path, ser
     command(service, "add", item_id=A, material_dir=str(path))
     candidate = command(service, "ocr", item_id=A)
     command(service, "save_review", item_id=A, screenshot_sha256=candidate["screenshot_sha256"],
-            headers=["尺寸", "衣长"], rows=[["S", "61"]])
+            review_identity=candidate["review_identity"], headers=["尺寸", "衣长"], rows=[["S", "61"]])
     before = (path / "尺码表.json").read_bytes()
     with pytest.raises(ValueError, match="磁盘审核身份"):
         command(service, "invalidate_review", item_id=A,
@@ -681,7 +695,8 @@ def test_source_changes_during_save_requires_honest_reload_identity(tmp_path, se
         return saved
     monkeypatch.setattr(module, "save_reviewed_chart", changed)
     with pytest.raises(ValueError, match="保存期间"):
-        command(service, "save_review", item_id=A, headers=candidate["headers"], rows=candidate["rows"], screenshot_sha256=candidate["screenshot_sha256"])
+        command(service, "save_review", item_id=A, headers=candidate["headers"], rows=candidate["rows"],
+                screenshot_sha256=candidate["screenshot_sha256"], review_identity=candidate["review_identity"])
     assert not json.loads((path / "尺码表.json").read_text(encoding="utf8"))["approved"]
     with pytest.raises(ValueError, match="磁盘审核身份"):
         command(service, "invalidate_review", item_id=A, screenshot_sha256=candidate["screenshot_sha256"], review_identity=candidate["review_identity"], allow_source_changed=True)
@@ -690,5 +705,27 @@ def test_source_changes_during_save_requires_honest_reload_identity(tmp_path, se
     reloaded = command(service, "ocr", item_id=A)
     command(service, "invalidate_review", item_id=A, screenshot_sha256=reloaded["screenshot_sha256"], review_identity=reloaded["review_identity"], allow_source_changed=True)
     fresh = command(service, "ocr", item_id=A, force_ocr=True)
-    command(service, "save_review", item_id=A, headers=fresh["headers"], rows=fresh["rows"], screenshot_sha256=fresh["screenshot_sha256"], processing=fresh["processing"])
+    command(service, "save_review", item_id=A, headers=fresh["headers"], rows=fresh["rows"],
+            screenshot_sha256=fresh["screenshot_sha256"], processing=fresh["processing"],
+            review_identity=fresh["review_identity"])
     assert command(service, "ocr", item_id=A)["approved"]
+
+
+@pytest.mark.parametrize("bad_identity", [(), None])
+def test_review_writes_reject_missing_or_none_review_identity(tmp_path, service_factory, bad_identity):
+    from sizechart.parse_chart import Chart
+    service = service_factory(ocr_parser=lambda p: Chart(["尺寸", "衣长"], [["S", "60"]]))
+    path = material(tmp_path, A)
+    screenshot = path / "尺码表.png"
+    Image.new("RGB", (80, 40), "white").save(screenshot)
+    command(service, "add", item_id=A, material_dir=str(path))
+    digest = content_fingerprint(screenshot)
+    extra = {} if bad_identity == () else {"review_identity": None}
+
+    with pytest.raises(ValueError, match="review_identity"):
+        command(service, "save_review", item_id=A, headers=["尺寸", "衣长"], rows=[["S", "60"]],
+                screenshot_sha256=digest, **extra)
+    assert not (path / "尺码表.json").exists()
+
+    with pytest.raises(ValueError, match="review_identity"):
+        command(service, "invalidate_review", item_id=A, screenshot_sha256=digest, **extra)

@@ -4,9 +4,13 @@ import json
 from pathlib import Path
 
 from toolbox.core.browser import BrowserSettings
+from toolbox.engine.driver import ATTENTION_KINDS
 from toolbox.engine.plan import PlanError
 from toolbox.engine.real_gate import real_pacing_errors, AUTHORIZED_MODULES
 from toolbox.models import MODULE_LABELS, MODULE_ORDER
+
+
+PRE_SUBMIT_ERROR_TYPES = ATTENTION_KINDS | frozenset(("mandatory_fields",))
 
 
 REAL_MODE_CONFIRMATION = (
@@ -102,25 +106,51 @@ def selfcheck_text(evidence):
     return "\n".join(lines)
 
 
+def is_pre_submit_attention(event):
+    if not isinstance(event, dict):
+        return False
+    if event.get("type") not in (None, "", "attention"):
+        return False
+    if event.get("submission_started") is not False:
+        return False
+    if event.get("action") == "selfcheck":
+        return True
+    kind = event.get("error_type") or event.get("kind") or ""
+    reason = str(event.get("message") or event.get("reason") or "")
+    return (
+        kind in PRE_SUBMIT_ERROR_TYPES
+        or any(word in reason for word in ("验证码", "滑块", "风控", "登录失效", "登录过期", "扫码", "店铺", "账号"))
+    )
+
+
 def attention_message(event, driver="fake"):
     reason = str(event.get("message") or event.get("reason") or "请查看运行日志")
+    pre_submit = is_pre_submit_attention(event)
     if driver != "real":
-        return "需要核查：{}\n本次为模拟练习，请按场景处理后重新预检运行。".format(reason)
+        if pre_submit:
+            return "需要核查：{}\n本次为模拟练习（提交前中止），请按场景处理后重新预检运行。".format(reason)
+        return "需要核查：{}\n本次为模拟练习，但该链接已进入提交阶段或提交状态未明，请勿直接重跑，先到“待人工”核对并登记已保存或未保存。".format(reason)
     kind = event.get("error_type") or event.get("kind") or ""
+    tail = ("然后回到这里重新预检并运行。" if pre_submit else
+            "注意：该链接已进入提交阶段或提交状态未明，请勿直接重跑，先到“待人工”核对千牛线上结果并登记已保存或未保存。")
     if kind in ("captcha", "slider") or any(word in reason for word in ("验证码", "滑块", "风控")):
-        help_text = "请到浏览器窗口里完成验证，然后回到这里重新预检并运行。"
+        help_text = "请到浏览器窗口里完成验证，" + tail
     elif kind == "login_expired" or any(word in reason for word in ("登录失效", "登录过期", "扫码")):
-        help_text = "请在弹出的浏览器里扫码登录，然后重新预检并运行。"
+        help_text = "请在弹出的浏览器里扫码登录，" + tail
     elif kind == "account_mismatch" or "店铺" in reason or "账号" in reason:
         expected = event.get("expected_shop_name")
         current = event.get("current_shop_name")
-        help_text = "请核对浏览器中的店铺，切回预期店铺后重新预检并运行。"
+        help_text = "请核对浏览器中的店铺，切回预期店铺后" + ("重新预检并运行。" if pre_submit else tail)
         if expected is not None and current is not None:
             help_text = "预期店铺：{}；当前店铺：{}。".format(expected or "未提供", current or "未读到") + help_text
-    elif event.get("action") == "selfcheck":
+    elif event.get("action") == "selfcheck" and pre_submit:
         help_text = "自检未通过，本批未开始，也没有提交商品。请处理上面的原因后重新预检并运行。"
+    elif kind == "mandatory_fields" and pre_submit:
+        help_text = "该链接在提交前因平台必填项或协议条件未满足而中止，线上商品尚未提交改动；请先在千牛补齐必填属性或完成相应设置，再回到这里重新预检并运行。"
+    elif pre_submit:
+        help_text = "该链接尚未点提交，请先处理上方提示的情况后重新预检并运行。"
     else:
-        help_text = "提交后结果不明时请等待回读；仍待人工时，到“待人工”核对并登记已保存或未保存。"
+        help_text = "提交后结果不明或提交状态未明时请等待回读；仍待人工时，请勿直接重跑，先到“待人工”核对并登记已保存或未保存。"
     return "需要核查：{}\n{}".format(reason, help_text)
 
 

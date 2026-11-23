@@ -27,7 +27,7 @@ from toolbox.engine.driver import DriverError, ATTENTION_KINDS
 from toolbox.engine.real_gate import guard_driver_plan, verified_modules
 from toolbox.materials import import_tasks, scan_root
 from toolbox.materials.naming import content_fingerprint
-from toolbox.materials.precheck import save_reviewed_chart
+from toolbox.materials.precheck import find_root_entries, save_reviewed_chart
 from toolbox.models import MODULE_ORDER, Task
 from toolbox.report import export_report, report_data
 from toolbox.state import StateStore
@@ -363,10 +363,17 @@ class ToolboxService:
         if self._organizer is None:
             raise ValueError("请先打开素材整理台")
         scan = self._organizer.workspace.scan_bound_tasks()
-        # 调用者持有机器锁；数据库始终在唯一引擎线程访问。
+        # 调用者持有机器锁；数据库始终在唯一引擎线程访问。图像解码校验交由桌面后台扫描，不阻塞服务线程。
         result = {"imported": register_tasks(self._store, scan.tasks), "errors": scan.errors,
-                  "unrecognized": scan.unrecognized}
+                  "unrecognized": scan.unrecognized, "pending_reviews_deferred": True}
         self._precheck = None
+        self.events.put({
+            "type": "organizer_synced",
+            "imported": result["imported"],
+            "pending_reviews_deferred": True,
+            "driver": self.driver_mode,
+            "space_key": [self.driver_mode, self.active_shop_id, str(self.data_path)],
+        })
         return result
 
     def _organizer_http_request(self, action, data, readonly):
@@ -598,6 +605,22 @@ class ToolboxService:
             return dict(report, text=format_env_report(report))
         if command == "shops_list":
             return self._mode_info()
+        if command == "pending_reviews":
+            tasks = list(self._store.list_tasks())
+            prechecker = self._engine.prechecker
+            space_key = [self.driver_mode, self.active_shop_id, str(self.data_path)]
+
+            def scan_pending():
+                pending_ids = []
+                for task in tasks:
+                    if task.material_dir.is_dir() and any(
+                            p.is_file() for p in find_root_entries(task.material_dir, ("尺码表.png", "尺码表.jpg"))):
+                        if prechecker.check_module(task, "size_chart").status != "ready":
+                            pending_ids.append(task.item_id)
+                return pending_ids
+
+            pending_ids = await asyncio.to_thread(scan_pending)
+            return {"item_ids": pending_ids, "space_key": space_key}
         if command == "open_organizer":
             self._idle()
             if self._review_jobs:
@@ -622,7 +645,8 @@ class ToolboxService:
                     self._organizer = OrganizerServer(workspace.root, self.data_path,
                         space_name=self._organizer_space_name(), write_guard=self._organizer_write_guard,
                         on_mutated=self._organizer_mutated, sync_tasks=self._organizer_sync_tasks,
-                        request_handler=self._organizer_http_request, workspace=workspace)
+                        sync_live_skus=None, request_handler=self._organizer_http_request,
+                        workspace=workspace, ocr_parser=self._ocr_parser)
                 else:
                     self._organizer.configure(workspace.root, self.data_path, self._organizer_space_name(), workspace=workspace)
                 if (self._organizer_write_guard() is None
@@ -652,10 +676,10 @@ class ToolboxService:
             with SingleInstanceLock(self._engine.lock_path):
                 return self._organizer_sync_tasks()
         if command == "organizer_request":
-            from toolbox.organizer.server import OrganizerConflict, WRITE_ACTIONS
+            from toolbox.organizer.server import ACTION_ALIASES, OrganizerConflict, WRITE_ACTIONS
             if self._organizer is None:
                 raise ValueError("整理台未启动")
-            action, data = args["action"], args["data"]
+            action, data = ACTION_ALIASES.get(args["action"], args["action"]), args["data"]
             if action in WRITE_ACTIONS:
                 reason = self._organizer_write_guard()
                 if reason:
@@ -701,7 +725,7 @@ class ToolboxService:
                     return await asyncio.to_thread(write)
                 finally:
                     self._organizer_write_jobs -= 1
-            if action == "candidates":
+            if action in ("candidates", "chart_ocr"):
                 try:
                     self._idle()
                 except RuntimeError as exc:
@@ -787,6 +811,9 @@ class ToolboxService:
         if command == "open_visual_report":
             from toolbox.report.artifacts import run_directory
             run_id = args.get("run_id")
+            item_id = args.get("item_id")
+            if item_id is not None and (not isinstance(item_id, str) or not re.fullmatch(r"[0-9]+", item_id)):
+                raise ValueError("宝贝编号不合法")
             if not run_id and not args.get("path"):
                 runs = self._store.list_runs()
                 if not runs:
@@ -797,6 +824,12 @@ class ToolboxService:
             path = checked_path(self.data_path / "runs", path)
             if path.suffix.lower() != ".html" or not path.is_file():
                 raise ValueError("只能打开当前空间 runs 内的 HTML 画报")
+            if item_id:
+                html_text = await asyncio.to_thread(path.read_text, encoding="utf-8", errors="ignore")
+                anchored = ('id="item-{}"'.format(item_id) in html_text)
+                uri = path.as_uri() + ("#item-" + item_id if anchored else "")
+                await asyncio.to_thread(self._browser_opener, uri)
+                return {"path": str(path), "anchored": anchored, "item_id": item_id}
             await asyncio.to_thread(self._browser_opener, path.as_uri())
             return {"path": str(path)}
         if command == "export_diagnostics":
@@ -871,9 +904,16 @@ class ToolboxService:
                 self._save_settings({"material_root": str(args["root"])})
             return result
         if command in ("resolve", "reset"):
-            call = self._engine.resolve if command == "resolve" else self._engine.reset
-            value = args["outcome"] if command == "resolve" else args["modules"]
-            result = call(args["item_id"], value, args["reason"])
+            if command == "resolve":
+                source_run_id = args.get("source_run_id")
+                if not isinstance(source_run_id, str) or not source_run_id.strip():
+                    raise ValueError("桌面人工登记必须指定有效的核查批次编号（source_run_id）")
+                result = self._engine.resolve(
+                    args["item_id"], args["outcome"], args["reason"],
+                    expected_run_id=source_run_id.strip(),
+                )
+            else:
+                result = self._engine.reset(args["item_id"], args["modules"], args["reason"])
             self._precheck = None
             return result
         if command == "precheck":
@@ -906,6 +946,19 @@ class ToolboxService:
                 if not expected or (source_changed and not (
                         command == "invalidate_review" and args.get("allow_source_changed") is True)):
                     raise ValueError("尺码截图已变化，请重新识别并审核")
+                if command in ("save_review", "invalidate_review"):
+                    if "review_identity" not in args or args["review_identity"] is None:
+                        raise ValueError("审核写入必须携带有效的 review_identity")
+                    from toolbox.organizer.workspace import _validate_review_identity
+                    observed = _validate_review_identity(args["review_identity"])
+                    path = screenshot.parent / "尺码表.json"
+                    try:
+                        review_bytes = path.read_bytes()
+                    except FileNotFoundError:
+                        review_bytes = None
+                    actual = {"sha256": hashlib.sha256(review_bytes).hexdigest() if review_bytes is not None else None}
+                    if observed != actual:
+                        raise ValueError("磁盘审核身份已变化，请关闭后重新加载审核")
                 if command == "save_review":
                     path = save_reviewed_chart(screenshot, args["headers"], args["rows"],
                                                processing=args.get("processing"))
@@ -916,19 +969,8 @@ class ToolboxService:
                         self._write_json(path, data)
                         raise ValueError("保存期间尺码截图发生变化，请重新审核")
                 else:
-                    path = screenshot.parent / "尺码表.json"
-                    observed = args.get("review_identity")
-                    try:
-                        review_bytes = path.read_bytes()
-                    except FileNotFoundError:
-                        review_bytes = None
-                    actual = {"sha256": hashlib.sha256(review_bytes).hexdigest() if review_bytes is not None else None}
-                    if observed is not None and observed != actual:
-                        raise ValueError("磁盘审核身份已变化，请关闭后重新加载审核")
                     if review_bytes is not None:
                         data = json.loads(review_bytes.decode("utf-8"))
-                        if observed is None and data.get("screenshot_sha256") != expected:
-                            raise ValueError("磁盘审核身份已变化，请关闭后重新加载审核")
                         data["approved"] = False
                         self._write_json(path, data)
                 review_identity = {"sha256": content_fingerprint(path) if path.is_file() else None}
@@ -1030,6 +1072,7 @@ class ToolboxService:
         except Exception as exc:
             self.events.put({"type": "attention", "driver": self.driver_mode,
                              "action": phase,
+                             "submission_started": False if phase == "selfcheck" else None,
                              "error_type": getattr(exc, "kind", "selfcheck_failed"),
                              "message": sanitize(str(exc))})
             if phase == "selfcheck" and getattr(exc, "kind", "") in ATTENTION_KINDS.union({"close_failed"}):
@@ -1153,8 +1196,8 @@ class ToolboxService:
         context = "{}：绑定素材目录【{}】".format(task.item_id, task.material_dir)
         if not task.material_dir.is_dir():
             raise ValueError(context + "：素材目录不存在或不是文件夹，请重新扫描素材根目录，或手动添加同一宝贝ID并重新绑定正确目录")
-        paths = [task.material_dir / name for name in ("尺码表.png", "尺码表.jpg")
-                 if (task.material_dir / name).is_file()]
+        paths = [p for p in find_root_entries(task.material_dir, ("尺码表.png", "尺码表.jpg"))
+                 if p.is_file()]
         if not paths:
             raise ValueError(context + "：未找到尺码截图，请放入一张 尺码表.png 或 尺码表.jpg（仅支持这两个文件名）")
         if len(paths) > 1:

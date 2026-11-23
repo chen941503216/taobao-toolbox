@@ -2,10 +2,16 @@
 import base64
 import hashlib
 import json
+import os
 import threading
 from pathlib import Path
 
 from toolbox.core.validation import validate_item_id
+
+
+def _reliable_ctime():
+    # Windows Python 3.11 中 st_ctime_ns 是创建时间，原地等长同 mtime 覆写须用内容摘要兜底。
+    return os.name != "nt"
 
 
 class FingerprintCache:
@@ -20,11 +26,16 @@ class FingerprintCache:
         path = Path(path).resolve()
         before = self._signature(path)
         key = (str(path), before, max_image_bytes)
+        reliable_ctime = _reliable_ctime()
         with self._lock:
-            if key in self._image_checks:
-                return self._image_checks[key]
+            cached = self._image_checks.get(key)
+        if cached is not None:
+            if reliable_ctime:
+                return cached
+            if content_fingerprint(path) == cached[3] and self._signature(path) == before:
+                return cached
         value = validate()
-        if self._signature(path) != before:
+        if self._signature(path) != before or (not reliable_ctime and content_fingerprint(path) != value[3]):
             raise ValueError("{} 在图片校验期间发生变化，请重新预检".format(path.name))
         with self._lock:
             if len(self._image_checks) >= 4096:
@@ -41,10 +52,11 @@ class FingerprintCache:
     def fingerprint(self, path):
         path = Path(path).resolve()
         before = self._signature(path)
-        with self._lock:
-            cached = self._entries.get(path)
-            if cached is not None and cached[0] == before:
-                return cached[1]
+        if _reliable_ctime():
+            with self._lock:
+                cached = self._entries.get(path)
+                if cached is not None and cached[0] == before:
+                    return cached[1]
         digest = content_fingerprint(path)
         if self._signature(path) != before:
             with self._lock:

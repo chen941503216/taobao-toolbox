@@ -42,23 +42,27 @@ function item(name, revision) {
   modules.images_11 = {...modules.images_11,status:'ready',files:[info('main.jpg','images_11')],ordered_files:['main.jpg'],accepted_files:['main.jpg']};
   modules.detail = {...modules.detail,status:'ready',files:[info('a.jpg'),info('tall.jpg','detail',{too_tall:true}),info('b.jpg'),info('c.jpg'),info(attack)],ordered_files:['a.jpg','tall.jpg','b.jpg','c.jpg'],disabled_files:[attack],accepted_files:['a.jpg','b.jpg','c.jpg']};
   modules.size_chart.review_status = '无截图';
+  modules.size_chart.chart_summary = null;
   return {folder_name:name,revision,bound:true,item_id:name,note:attack,catalog_match:{title:attack,colors:['黑/白','黑色','RED','red','CON','点.']},candidates:[],loose_files:[],loose_count:0,png_count:0,untracked_count:0,modules};
 }
 const ids = {};
 const html = fs.readFileSync(process.argv[2].replace(/app.js$/, 'index.html'),'utf8');
 for (const [,tag,id] of html.matchAll(/<([a-z]+)[^>]*\bid="([^"]+)"/g)) ids[id] = new Element(tag);
 for (const value of ['all','draft','invalid','ready']) { const option = new Element('option'); option.value = value; ids.filter.appendChild(option); }
-ids.filter.value = 'all'; ids['crop-confirm'].disabled = true;
+ids.filter.value = 'all'; ids['crop-confirm'].disabled = true; ids['chart-review-approve'].disabled = true;
 const backend = {space_name:attack,root:'/tmp/materials',scope:'scope-a',csrf_token:'csrf',write_locked:false,catalog_count:12,rollback_conflicts:[],active_uploads:[],items:[item('款A','rev-1'),item('款B','rev-b1')]};
 const requests = [], confirms = [], sessions = new Map(); let orderGate = null, failOrder = false, failBatch = null, failUploadStatus = 400, rev = 1;
-let bindGate = null, failBind = false;
+let bindGate = null, failBind = false, approveGate = null, failChartConflict = false, onBatchBind = null, onBatchConvert = null, failNextRefresh = false, convertReusedOverride = 0;
 function currentBackend(body) { const row = backend.items.find(r => r.folder_name === body.folder_name); assert.ok(row, 'frozen folder exists'); return row; }
 function response(result, status = 200) { return {ok:status === 200,status,json:async () => clone(result)}; }
 const windows = new Element('window');
 const context = vm.createContext({document:{getElementById:id => ids[id] || find(ids.workspace,e => e.id === id), createElement:tag => new Element(tag),querySelector:selector => Object.values(ids).find(n => matches(n,selector)) || null},window:windows,confirm:text => { confirms.push(text); return true; },console,Uint8Array,btoa:raw => Buffer.from(raw,'binary').toString('base64'),
   fetch:async (url,options = {}) => {
     const body = options.body && JSON.parse(options.body); requests.push({url,options,body});
-    if (url === '/api/state' || url === '/api/state?fast=1') return response(backend);
+    if (url === '/api/state' || url === '/api/state?fast=1') {
+      if (failNextRefresh) { failNextRefresh = false; return Promise.reject(new Error('刷新同步失败')); }
+      return response(backend);
+    }
     if (url.startsWith('/api/item?')) { const name = new URL('http://local' + url).searchParams.get('folder_name'); return response(backend.items.find(r => r.folder_name === name)); }
     if (url.includes('catalog_search')) return response([]);
     if (url === '/api/size-chart/candidates') return response([info('b.jpg','detail',{hit_words:['尺码']})]);
@@ -66,8 +70,14 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
     if (!body) throw new Error('Unexpected GET ' + url);
     assert.equal(body.scope,'scope-a'); assert.equal(options.headers['X-Organizer-Token'],'csrf');
     if (url === '/api/batch_auto_organize') return response({organized_count:1,total_count:2,organized_folders:['款B']});
-    if (url === '/api/batch_bind') return response({bound_count:1,skipped_count:0,bound:[{from:'草稿',to:'1234_草稿',item_id:'1234'}]});
-    if (url === '/api/sync_tasks') return response({imported:backend.items.filter(r=>r.bound).length,errors:[]});
+    if (url === '/api/batch_bind') { const res = {bound_count:1,skipped_count:0,bound:[{from:'草稿',to:'1234_草稿',item_id:'1234'}]}; if (onBatchBind) { const fn = onBatchBind; onBatchBind = null; fn(); } return response(res); }
+    if (url === '/api/batch_convert_pngs') {
+      const reused = convertReusedOverride; convertReusedOverride = 0;
+      if (onBatchConvert) { const fn = onBatchConvert; onBatchConvert = null; fn(); }
+      backend.items.forEach(it => { it.png_count = 0; });
+      return response({converted_count:1,total_pngs:reused ? 0 : 3,reused_pngs:reused,converted_folders:['款B'],skipped_folders:[],errors:[]});
+    }
+    if (url === '/api/sync_tasks') return response({imported:backend.items.filter(r=>r.bound).length,unreviewed_chart_ids:[],errors:[]});
     if (url === '/api/sync_live_skus') {
       if (body.folder_name) {
         const liveRow = currentBackend(body);
@@ -78,6 +88,20 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
         return response({mode:'single',shop_name:'测试店',synced_count:1,skipped_count:0,total_bound:1,synced:[{folder_name:liveRow.folder_name,item_id:liveRow.item_id,title:'live',colors:['香槟金','星空灰']}],warnings:[],stopped_error:'',already_complete:false});
       }
       return response({mode:'batch',shop_name:'测试店',synced_count:1,skipped_count:1,total_bound:2,synced:[{folder_name:'款B',item_id:'款B',title:'live',colors:['香槟金','星空灰']}],warnings:[],stopped_error:'',already_complete:false});
+    }
+    if (url === '/api/size-chart/ocr') {
+      const r = currentBackend(body);
+      const fromSaved = !!r._savedProcessing && !body.force_ocr;
+      const proc = fromSaved ? clone(r._savedProcessing) : {version: 1, crop_box: null, weight_jin_to_kg: !!body.weight_jin_to_kg};
+      return response({
+        folder_name: r.folder_name, screenshot_name: '尺码表.png', screenshot_url: '/image?path=chart.png&v=1',
+        screenshot_sha256: 'sha-chart-1',
+        review_identity: {sha256: r._reviewSha || null},
+        headers: ['尺寸', '体重'],
+        rows: proc.weight_jin_to_kg ? [['S', '45-50'], ['M', '50-55']] : [['S', '90-100'], ['M', attack]],
+        suspicious_cells: [[1, 1]], approved: r.modules.size_chart.status === 'ready', from_saved: fromSaved,
+        processing: proc,
+      });
     }
     const row = currentBackend(body);
     if (url === '/api/upload_abort') { sessions.delete(body.batch_id); return response({aborted:true}); }
@@ -123,8 +147,19 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
         if (row.candidate_pool && Array.isArray(row.candidate_pool[a.target_module])) row.candidate_pool[a.target_module] = row.candidate_pool[a.target_module].filter(c => c.relpath !== a.relpath);
       });
     } else if (url === '/api/bind') { row.item_id = body.item_id; row.note = body.note; row.bound = true; }
+    else if (url === '/api/convert') { row.png_count = 0; }
     else if (url === '/api/auto_organize') { /* mock keeps row */ }
-    else if (url === '/api/size-chart/extract') { row.modules.size_chart.files = [info('尺码表.png')]; row.modules.size_chart.review_status = '已提取，待回桌面端「审核尺码」识别确认'; }
+    else if (url === '/api/size-chart/extract') { row.modules.size_chart.files = [info('尺码表.png')]; row.modules.size_chart.status = 'invalid'; row.modules.size_chart.review_status = '待审核尺码表'; row.modules.size_chart.chart_summary = null; }
+    else if (url === '/api/size-chart/approve') {
+      if (approveGate) { const gate = approveGate; approveGate = null; await gate; }
+      if (failChartConflict) { failChartConflict = false; row._reviewSha = 'external-chart-sha'; row.revision = 'external-chart-rev'; return response({error:'磁盘审核身份已变化'}, 409); }
+      assert.equal(body.screenshot_sha256, 'sha-chart-1');
+      assert.deepEqual(body.review_identity, {sha256: row._reviewSha || null});
+      row._reviewSha = 'chart-sha-' + (++rev);
+      row._savedProcessing = body.processing ? clone(body.processing) : null;
+      row.modules.size_chart.status = 'ready'; row.modules.size_chart.review_status = '已审核通过'; row.modules.size_chart.reasons = [];
+      row.modules.size_chart.chart_summary = {headers: body.headers, row_count: body.rows.length, sizes: body.rows.map(r => r[0])};
+    }
     else if (url === '/api/renumber') { /* fixture keeps names */ }
     else throw new Error('Unexpected write ' + url);
     row.revision = 'rev-' + (++rev); return response(row);
@@ -257,9 +292,8 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   await btn(moduleBox('images_11'),'清空本模块素材').click(); await idle(); const clear = requests.filter(r => r.url === '/api/clear').at(-1); assert.equal(clear.body.module,'images_11'); assert.ok(clear.body.expected_revision && clear.body.op_id); assert.match(confirms.at(-1),/1 个文件.*\.originals\/.*跑批跳过.*不删线上内容/);
   // Preview and left card locate each other.
   const phone = byClass(moduleBox('detail'),'phone'); await phone.children[0].click(); assert.ok(card(phone.children[0].alt).scrolled); const located = phone.children[0].alt; await card(located).querySelector('img').click(); assert.ok(find(byClass(moduleBox('detail'),'phone'),n => n.alt === located).scrolled);
-  // Three chart states, no table or Web review button. Visual crop waits for load.
-  for (const text of ['无截图','已提取，待回桌面端「审核尺码」识别确认','桌面端已审核通过']) { evaluate(`current.modules.size_chart.review_status = ${JSON.stringify(text)}; renderItem(true)`); assert.ok(moduleBox('size_chart').textContent.includes(text)); }
-  assert.ok(!walk(moduleBox('size_chart')).some(n => n.tagName === 'TABLE')); assert.ok(!walk(moduleBox('size_chart')).some(n => n.tagName === 'BUTTON' && /OCR|审核通过/.test(n.textContent)));
+  // Three chart states and in-page OCR review dialog; visual crop waits for load.
+  for (const text of ['无截图','待审核尺码表','已审核通过']) { evaluate(`current.modules.size_chart.review_status = ${JSON.stringify(text)}; renderItem(true)`); assert.ok(moduleBox('size_chart').textContent.includes(text)); }
   await btn(moduleBox('size_chart'),'框选提取').click(); assert.equal(ids['crop-dialog'].open,true); assert.equal(ids['crop-confirm'].disabled,true);
   ids['crop-image'].naturalWidth = 1000; ids['crop-image'].naturalHeight = 1500; ids['crop-image'].onload();
   await ids['crop-image'].fire('mousedown',{clientX:10,clientY:20}); await windows.fire('mousemove',{clientX:11,clientY:21}); assert.equal(ids['crop-confirm'].disabled,true);
@@ -272,6 +306,99 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   await ids['crop-cancel'].click();
   assert.equal(ids['crop-dialog'].open,false);
   assert.equal(ids['crop-image'].src,undefined);
+  // In-page size chart OCR review: todo chip opens dialog, XSS payload stays in input.value, edits/jin->kg/validation/approve work end-to-end.
+  assert.ok(ids.workspace.textContent.includes('尺码表未审核 · 立即识别核对'));
+  await btn(moduleBox('size_chart'), '识别并审核尺码表').click(); await tick();
+  assert.equal(ids['chart-review-dialog'].open, true);
+  assert.ok(requests.some(r => r.url === '/api/size-chart/ocr'));
+  const suspectCell = find(ids['chart-review-table-wrap'], n => n.tagName === 'INPUT' && n.dataset.row === '1' && n.dataset.col === '1');
+  assert.equal(suspectCell.value, attack); assert.ok(suspectCell.classList.contains('suspect'));
+  const sizeCell = find(ids['chart-review-table-wrap'], n => n.tagName === 'INPUT' && n.dataset.row === '0' && n.dataset.col === '0');
+  await sizeCell.click();
+  await ids['chart-del-col'].click();
+  assert.match(ids['chart-review-error'].textContent, /尺寸.*不可删除/);
+  await ids['chart-add-row'].click();
+  assert.equal(ids['chart-undo-del'].disabled, true);
+  const newSizeCell = find(ids['chart-review-table-wrap'], n => n.tagName === 'INPUT' && n.dataset.row === '2' && n.dataset.col === '0');
+  await newSizeCell.click();
+  await ids['chart-del-row'].click();
+  assert.equal(ids['chart-undo-del'].disabled, false);
+  await ids['chart-undo-del'].click();
+  assert.equal(ids['chart-undo-del'].disabled, true);
+  // 斤->kg 切换未重识别时禁用保存，重识别后允许保存
+  ids['chart-review-jin'].checked = true;
+  await ids['chart-review-jin'].fire('change');
+  assert.equal(ids['chart-review-approve'].disabled, true);
+  assert.match(ids['chart-review-error'].textContent, /重新识别/);
+  await ids['chart-review-reocr'].click(); await tick();
+  const reocrReq = requests.filter(r => r.url === '/api/size-chart/ocr').at(-1);
+  assert.equal(reocrReq.body.force_ocr, true); assert.equal(reocrReq.body.weight_jin_to_kg, true);
+  assert.equal(ids['chart-review-approve'].disabled, false);
+  assert.equal(find(ids['chart-review-table-wrap'], n => n.tagName === 'INPUT' && n.dataset.row === '0' && n.dataset.col === '1').value, '45-50');
+  // 列头规则拦阻本地校验，不发请求
+  const h0 = find(ids['chart-review-table-wrap'], n => n.tagName === 'INPUT' && n.dataset.row === '-1' && n.dataset.col === '0');
+  h0.value = '尺码'; await h0.fire('input');
+  const approveCountBefore = requests.filter(r => r.url === '/api/size-chart/approve').length;
+  await ids['chart-review-approve'].click();
+  assert.match(ids['chart-review-error'].textContent, /尺寸/);
+  assert.equal(requests.filter(r => r.url === '/api/size-chart/approve').length, approveCountBefore);
+  h0.value = '尺寸'; await h0.fire('input');
+  await ids['chart-review-approve'].click(); await idle();
+  const approveReq = requests.filter(r => r.url === '/api/size-chart/approve').at(-1);
+  assert.equal(approveReq.body.screenshot_sha256, 'sha-chart-1');
+  assert.deepEqual(approveReq.body.review_identity, {sha256: null});
+  assert.ok(approveReq.body.expected_revision && approveReq.body.op_id);
+  assert.equal(ids['chart-review-dialog'].open, false);
+  assert.equal(ids['chart-review-image'].src, undefined);
+  assert.equal(evaluate('current.modules.size_chart.status'), 'ready');
+  assert.ok(moduleBox('size_chart').textContent.includes('查看 / 修改尺码表'));
+  assert.ok(ids.workspace.textContent.includes('✓ 本款检查全部通过'));
+
+  // 切换到另一款时「斤转 kg」必须复位，不会把 kg 当斤减半；重开第一款从元数据恢复
+  backend.items[1].modules.size_chart.files = [info('尺码表.png')];
+  backend.items[1].modules.size_chart.status = 'invalid';
+  backend.items[1].modules.size_chart.review_status = '待审核尺码表';
+  await ids.refresh.click();
+  await ids.items.children[1].click();
+  await btn(moduleBox('size_chart'), '识别并审核尺码表').click(); await tick();
+  const itemBOcr = requests.filter(r => r.url === '/api/size-chart/ocr').at(-1);
+  assert.equal(itemBOcr.body.weight_jin_to_kg, false);
+  assert.equal(ids['chart-review-jin'].checked, false);
+
+  // 保存等待期间锁定输入并冻结载荷，拦截 Esc/取消；遇 409 冲突必须禁止重复提交并引导重载
+  let releaseApprove;
+  approveGate = new Promise(resolve => { releaseApprove = resolve; });
+  failChartConflict = true;
+  const bCell = find(ids['chart-review-table-wrap'], n => n.tagName === 'INPUT' && n.dataset.row === '0' && n.dataset.col === '1');
+  bCell.value = '92'; await bCell.fire('input');
+  const pendingApprove = ids['chart-review-approve'].click();
+  await tick();
+  assert.equal(bCell.disabled, true);
+  assert.equal(ids['chart-review-jin'].disabled, true);
+  assert.equal(ids['chart-review-cancel'].disabled, true);
+  let cancelPrevented = false;
+  await ids['chart-review-dialog'].fire('cancel', {preventDefault(){ cancelPrevented = true; }});
+  assert.equal(cancelPrevented, true);
+  bCell.value = '999';
+  releaseApprove(); await pendingApprove; await idle(); await tick();
+  assert.equal(requests.filter(r => r.url === '/api/size-chart/approve').at(-1).body.rows[0][1], '92');
+  assert.equal(ids['chart-review-dialog'].open, true);
+  assert.equal(ids['chart-review-approve'].disabled, true, 'stale review cannot re-submit to overwrite');
+  assert.equal(ids['chart-review-reload'].hidden, false);
+  const approveAfter409 = requests.filter(r => r.url === '/api/size-chart/approve').length;
+  await ids['chart-review-approve'].click();
+  assert.equal(requests.filter(r => r.url === '/api/size-chart/approve').length, approveAfter409);
+  await ids['chart-review-reload'].click(); await tick();
+  assert.equal(ids['chart-review-reload'].hidden, true);
+  await ids['chart-review-approve'].click(); await idle();
+  assert.equal(ids['chart-review-dialog'].open, false);
+
+  // 重开第一款恢复已保存的 jin_to_kg=true，之后关窗恢复默认状态
+  await ids.items.children[0].click();
+  await btn(moduleBox('size_chart'), '查看 / 修改尺码表').click(); await tick();
+  assert.equal(ids['chart-review-jin'].checked, true);
+  await ids['chart-review-cancel'].click();
+  assert.equal(ids['chart-review-dialog'].open, false);
   // Closing the preview releases its image URL too, including repeated opens.
   for (let i = 0; i < 2; i++) { await btn(card('a.jpg'),'放大').click(); assert.ok(ids['lightbox-image'].src && !ids['lightbox-image'].src.includes('&w=')); await ids['lightbox-close'].click(); assert.equal(ids['lightbox-image'].src,undefined); }
   await btn(card('a.jpg'),'放大').click();
@@ -338,6 +465,61 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.equal(quickChartReq.body.crop_box,undefined);
   await ids['batch-organize'].click(); await tick(); assert.ok(requests.some(r => r.url === '/api/batch_auto_organize'));
   await ids['batch-bind'].click(); await tick(); assert.ok(requests.some(r => r.url === '/api/batch_bind'));
+  // Smart organize + todo PNG conversion + untracked notice + scope pinning
+  backend.items[1].png_count = 2; backend.items[0].bound = false; await ids.refresh.click();
+  await ids.items.children[0].click();
+  assert.ok(ids.workspace.textContent.includes('未绑宝贝 ID'));
+  await ids.items.children[1].click();
+  await btn(ids.workspace, '含 2 张 PNG · 一键转白底 JPG').click(); await idle();
+  assert.ok(requests.some(r => r.url === '/api/convert'));
+  backend.items[1].png_count = 3; backend.items[0].bound = false; await ids.refresh.click();
+  await ids['smart-organize'].click(); await tick(); await tick();
+  assert.ok(requests.some(r => r.url === '/api/batch_convert_pngs'));
+  assert.match(ids.message.textContent, /一键智能整理完成.*新转白底 JPG/);
+
+  // 首步 batch_bind 期间或完成后切换店铺空间，一键智能整理必须立即停止且不得向新空间发写请求
+  backend.items[0].bound = false; backend.items[1].png_count = 2; await ids.refresh.click();
+  const orgBeforeSwitch = requests.filter(r => r.url === '/api/batch_auto_organize').length;
+  const convBeforeSwitch = requests.filter(r => r.url === '/api/batch_convert_pngs').length;
+  onBatchBind = () => { backend.scope = 'scope-b'; backend.csrf_token = 'csrf-b'; };
+  await ids['smart-organize'].click(); await tick(); await tick();
+  assert.equal(requests.filter(r => r.url === '/api/batch_auto_organize').length, orgBeforeSwitch);
+  assert.equal(requests.filter(r => r.url === '/api/batch_convert_pngs').length, convBeforeSwitch);
+  assert.match(ids.message.textContent, /已立即停止后续步骤.*已完成：绑定 ID/);
+  await ids['dismiss-message'].click();
+  backend.scope = 'scope-a'; backend.csrf_token = 'csrf'; backend.items[1].png_count = 0;
+
+  // 最后一步转换在 refresh 时切换空间，也必须立即报警并列出全部已完成步骤
+  backend.items[0].bound = true; backend.items[1].png_count = 2; await ids.refresh.click();
+  onBatchConvert = () => { backend.scope = 'scope-b'; backend.csrf_token = 'csrf-b'; };
+  await ids['smart-organize'].click(); await tick(); await tick(); await tick();
+  assert.match(ids.message.textContent, /已立即停止后续步骤.*已完成：归位 1\/2 款.*新转白底 JPG/);
+  await ids['dismiss-message'].click();
+  backend.scope = 'scope-a'; backend.csrf_token = 'csrf';
+
+  // POST 已提交但随后的 refresh 失败时，异常提示仍保留已提交步骤
+  backend.items[0].bound = false; backend.items[1].png_count = 0; await ids.refresh.click();
+  failNextRefresh = true;
+  await ids['smart-organize'].click(); await tick(); await tick();
+  assert.match(ids.message.textContent, /刷新同步失败.*已完成：绑定 ID/);
+  await ids['dismiss-message'].click();
+
+  // 批转区分“新转”与“复用已有 JPG”
+  convertReusedOverride = 1;
+  await ids['batch-convert'].click(); await tick();
+  assert.match(ids.message.textContent, /新转白底 JPG 0 张（复用已有 JPG 1 张/);
+
+  // 仅存在未确认新图（untracked_count > 0）时，待办条不能显示“全部通过”
+  backend.items[0].bound = true;
+  backend.items[0].untracked_count = 1;
+  backend.items[0].modules.detail.untracked_files = ['x.jpg'];
+  await ids.refresh.click(); await ids.items.children[0].click();
+  assert.ok(find(ids.workspace, n => n.id === 'item-todo').textContent.includes('新图未确认'));
+  assert.ok(!find(ids.workspace, n => n.id === 'item-todo').textContent.includes('✓ 本款检查全部通过'));
+  backend.items[0].untracked_count = 0;
+  backend.items[0].modules.detail.untracked_files = [];
+
+  backend.items[0].bound = true; await ids.refresh.click(); await ids.items.children[0].click();
   await ids['sync-live-skus'].click(); await tick(); await tick(); assert.ok(requests.some(r => r.url === '/api/sync_live_skus')); assert.match(ids.message.textContent,/后台只读同步完成/);
   await btn(moduleBox('sku_images'),'恢复索引/后台颜色').click(); await idle(); assert.equal(requests.filter(r => r.url === '/api/sku_targets').at(-1).body.reset_to_catalog,true);
   const skuNameInput = find(byClass(moduleBox('sku_images'),'sku-add-bar'), n => n.tagName === 'INPUT');
@@ -494,11 +676,12 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   const openingTag = id => html.match(new RegExp(`<[^>]+\\sid="${id}"[^>]*>`))[0];
   assert.match(openingTag('lightbox-dialog'),/\sclosedby="any"(?:\s|>)/);
   assert.doesNotMatch(openingTag('crop-dialog'),/\sclosedby(?:\s|=|>)/);
+  assert.doesNotMatch(openingTag('chart-review-dialog'),/\sclosedby(?:\s|=|>)/);
   assert.equal([...html.matchAll(/\sclosedby(?:\s|=|>)/gi)].length,1);
-  for (const id of ['crop-confirm','crop-cancel','lightbox-close']) {
+  for (const id of ['crop-confirm','crop-cancel','chart-review-approve','chart-review-cancel','chart-review-reload','lightbox-close']) {
     assert.match(openingTag(id),/\stype="button"(?:\s|>)/);
   }
-  for (const [id,dialog] of [['crop-cancel','crop-dialog'],['lightbox-close','lightbox-dialog']]) {
+  for (const [id,dialog] of [['crop-cancel','crop-dialog'],['chart-review-cancel','chart-review-dialog'],['lightbox-close','lightbox-dialog']]) {
     assert.match(openingTag(id),new RegExp(`\\scommandfor="${dialog}"(?:\\s|>)`));
     assert.match(openingTag(id),/\scommand="close"(?:\s|>)/);
   }

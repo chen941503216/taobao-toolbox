@@ -40,16 +40,18 @@ def select_tasks(store, tasks, plan, prechecker, scope="all", selected_ids=None)
         raise ValueError("请先选择任务列表中的链接；指定的宝贝ID不在任务列表或选择为空")
     latest = store.latest_run_items()
     unresolved = store.unresolved_submissions()
+    unknown_stage = store.unknown_stage_attentions()
     active = [m for m in MODULE_ORDER if plan["modules"][m]["enabled"]]
     result = []
     for task in tasks:
         if scope == "selected" and task.item_id not in selected:
             continue
         states = {m: store.get_module(task.item_id, m) for m in active}
-        held = task.item_id in unresolved or any(s["status"] == "attention" for s in states.values())
+        held = (task.item_id in unresolved or task.item_id in unknown_stage
+                or any(s["status"] == "attention" for s in states.values()))
         failed = (any(s["status"] in FAILED_STATUSES for s in states.values())
                   or latest.get(task.item_id, {}).get("status") in FAILED_STATUSES)
-        if scope == "failed" and task.item_id not in unresolved and not failed:
+        if scope == "failed" and task.item_id not in unresolved and task.item_id not in unknown_stage and not failed:
             continue
         checks = prechecker(task)
         done = {m for m in active if module_done(states[m], checks[m])}
@@ -57,7 +59,12 @@ def select_tasks(store, tasks, plan, prechecker, scope="all", selected_ids=None)
         if scope == "unfinished" and not held and complete:
             continue
         if held:
-            status, reason = "skipped", "待人工，须先登记核查结论或重置；本次跳过"
+            if task.item_id in unresolved:
+                status, reason = "skipped", "待人工，上次提交结果未确认；须先核对千牛并登记核查结论，不能直接重置，本次跳过"
+            elif task.item_id in unknown_stage:
+                status, reason = "skipped", "待人工，历史告警提交阶段未明；须先核对千牛并登记核查结论，不能直接重置，本次跳过"
+            else:
+                status, reason = "skipped", "待人工，须先登记核查结论或重置；本次跳过"
         elif any(checks[m].status == "invalid" for m in active):
             status, reason = "invalid", "启用模块素材不合格，不会打开编辑页"
         elif any(checks[m].status == "ready" and m not in done for m in active):

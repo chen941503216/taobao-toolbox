@@ -17,10 +17,10 @@ from toolbox.gui.presentation import (
 )
 from toolbox.gui.mode_policy import (
     REAL_MODE_CONFIRMATION, mode_identity, filter_real_plan, validate_mode_plan,
-    browser_form, selfcheck_text, attention_message, load_confirmation_chart,
+    browser_form, selfcheck_text, attention_message, is_pre_submit_attention, load_confirmation_chart,
 )
 from toolbox.gui.reader import GuiReader
-from toolbox.models import MODULE_LABELS, MODULE_ORDER, STATUS_LABELS
+from toolbox.models import MODULE_LABELS, MODULE_ORDER, STATUS_LABELS, parse_expected_modules
 
 MODES = {"逐品确认": "confirm", "演练（不提交）": "dry", "自动": "auto"}
 SCOPES = {"全部": "all", "选中的链接": "selected", "失败的链接": "failed", "未完成的链接": "unfinished"}
@@ -101,6 +101,17 @@ class ToolboxApp:
         self.receipt = None
         self.receipt_context = None
         self.review_window = None
+        self.pending_review_ids = []
+        self.pending_reviews_state = "unknown"
+        self._pending_reviews_inflight = False
+        self._pending_reviews_dirty = False
+        self._pending_reviews_seq = 0
+        self._pending_reviews_open_after = False
+        self._pending_reviews_futures = {}
+        self.last_run_id = None
+        self.last_run_attempt_seq = 0
+        self.last_run_scope_label = None
+        self.last_run_selected_ids = []
         self.weight_jin_to_kg = tk.BooleanVar(master=root, value=False)
         self.confirm_window = None
         self.confirm_request_id = None
@@ -122,9 +133,13 @@ class ToolboxApp:
         root.geometry("1240x850")
         root.minsize(960, 660)
         configure_display(root)
-        self.mode_banner = tk.Label(root, text="模拟模式：不会操作真实店铺", background="#fff2cc", foreground="#754500",
+        self.banner_frame = tk.Frame(root, background="#fff2cc")
+        self.banner_frame.pack(fill="x")
+        self.mode_banner = tk.Label(self.banner_frame, text="模拟模式：不会操作真实店铺", background="#fff2cc", foreground="#754500",
                                     anchor="w", padx=16, pady=10, font=font.nametofont("TkHeadingFont"))
-        self.mode_banner.pack(fill="x")
+        self.mode_banner.pack(side="left", fill="x", expand=True)
+        self.mode_switch_button = ttk.Button(self.banner_frame, text="切换到真实模式", command=self.quick_switch_mode)
+        self.mode_switch_button.pack(side="right", padx=12, pady=6)
         self.shop_bar = ttk.Frame(root, padding=(12, 6))
         ttk.Label(self.shop_bar, text="当前店铺空间").pack(side="left")
         self.shop_var = tk.StringVar()
@@ -137,6 +152,15 @@ class ToolboxApp:
         self.shop_rename_button.pack(side="left", padx=4)
         self.shop_binding = tk.StringVar()
         ttk.Label(self.shop_bar, textvariable=self.shop_binding).pack(side="left", padx=8)
+        self.guide_bar = ttk.Frame(root, padding=(12, 4))
+        self.guide_bar.pack(fill="x")
+        ttk.Button(self.guide_bar, text="① 整理素材 & 审尺码", command=lambda: self.notebook.select(self.tabs["任务"])).pack(side="left", padx=(0, 4))
+        ttk.Button(self.guide_bar, text="② 选内容 & 检查", command=lambda: self.notebook.select(self.tabs["方案"])).pack(side="left", padx=(0, 4))
+        ttk.Button(self.guide_bar, text="③ 运行 & 验收", command=lambda: self.notebook.select(self.tabs["运行"])).pack(side="left", padx=(0, 10))
+        self.guide_hint_var = tk.StringVar(value="第 1 步：点「① 打开素材整理台」整理图并就地审尺码")
+        ttk.Label(self.guide_bar, textvariable=self.guide_hint_var, foreground="#43546b").pack(side="left", fill="x", expand=True)
+        self.guide_review_btn = ttk.Button(self.guide_bar, text="一键审核待审尺码", command=self.open_pending_review)
+        self.guide_attention_btn = ttk.Button(self.guide_bar, text="处理待人工", command=lambda: self.notebook.select(self.tabs["待人工"]))
         self.notebook = ttk.Notebook(root)
         self.notebook.pack(fill="both", expand=True, padx=10, pady=8)
         self.tabs = {}
@@ -186,9 +210,26 @@ class ToolboxApp:
             if not future.done():
                 self.pending.append((future, callback, command))
                 continue
+            meta = getattr(self, "_pending_reviews_futures", {}).pop(future, None) if command == "pending_reviews" else None
             try:
                 callback(future.result())
             except Exception as exc:
+                if command == "pending_reviews":
+                    if meta is None or meta[0] != getattr(self, "_pending_reviews_seq", 0) or meta[1] != self._space_key():
+                        continue
+                    self._pending_reviews_inflight = False
+                    if getattr(self, "pending_reviews_state", "unknown") == "loading":
+                        self.pending_reviews_state = "unknown"
+                    open_after = getattr(self, "_pending_reviews_open_after", False)
+                    self._pending_reviews_open_after = False
+                    if getattr(self, "_pending_reviews_dirty", False) and not getattr(self, "closing", False):
+                        self._pending_reviews_dirty = False
+                        self._request_pending_reviews(open_after=open_after)
+                    elif open_after:
+                        self._error(exc)
+                    else:
+                        self.status.set("待审核尺码表检查失败：" + str(exc))
+                    continue
                 if command == "delete":
                     review = getattr(self, "review_window", None)
                     if review and not review.closed:
@@ -242,22 +283,24 @@ class ToolboxApp:
     def _build_tasks(self):
         tab = self.tabs["任务"]
         self.task_mode_var = tk.StringVar(value=mode_identity("fake")["tasks"])
-        ttk.Label(tab, textvariable=self.task_mode_var).pack(anchor="w", pady=(0, 8))
+        ttk.Label(tab, textvariable=self.task_mode_var).pack(anchor="w", pady=(0, 6))
+        organizer_bar = ttk.Frame(tab)
+        organizer_bar.pack(fill="x", pady=(0, 6))
+        ttk.Button(organizer_bar, text="① 打开素材整理台", command=self.open_organizer).pack(side="left", padx=(0, 6))
+        ttk.Button(organizer_bar, text="换一个素材目录", command=lambda: self.open_organizer(reselect=True)).pack(side="left", padx=(0, 6))
+        self.quick_review_button = ttk.Button(organizer_bar, text="② 一键审核待审尺码表", command=self.open_pending_review)
+        self.quick_review_button.pack(side="left", padx=(0, 6))
+        ttk.Button(organizer_bar, text="下一步：去选更换内容 →", command=lambda: self.notebook.select(self.tabs["方案"])).pack(side="right")
         bar = ttk.Frame(tab)
         bar.pack(fill="x")
-        for label, callback in (("扫描素材根目录", self.scan), ("导入表格", self.import_table), ("手动添加", self.add_task), ("删除所选任务", self.delete_tasks), ("刷新", self.refresh)):
+        for label, callback in (("扫描素材根目录", self.scan), ("导入表格", self.import_table), ("手动添加", self.add_task), ("导入商品索引", self.import_catalog), ("删除所选任务", self.delete_tasks), ("刷新", self.refresh)):
             ttk.Button(bar, text=label, command=callback).pack(side="left", padx=(0, 6))
         self.filter_var = tk.StringVar(value="全部")
         combo = ttk.Combobox(bar, textvariable=self.filter_var, values=list(FILTERS), state="readonly", width=9)
         combo.pack(side="right")
         ttk.Label(bar, text="筛选").pack(side="right", padx=(8, 5))
         combo.bind("<<ComboboxSelected>>", lambda event: self.refresh())
-        organizer_bar = ttk.Frame(tab)
-        organizer_bar.pack(fill="x", pady=(6, 0))
-        ttk.Button(organizer_bar, text="打开素材整理台", command=self.open_organizer).pack(side="left", padx=(0, 6))
-        ttk.Button(organizer_bar, text="重选素材目录并整理", command=lambda: self.open_organizer(reselect=True)).pack(side="left", padx=(0, 6))
-        ttk.Button(organizer_bar, text="导入商品索引", command=self.import_catalog).pack(side="left")
-        ttk.Label(tab, text="用 Ctrl（Mac 用 Command）多选，Shift 连选；双击查看详情、追加备注或强制重跑模块。").pack(anchor="w", pady=5)
+        ttk.Label(tab, text="平时只用点上方「① 打开素材整理台」（整理台内也可直接识别和核对尺码表）；同步后会自动刷新。双击表格行可看详情。").pack(anchor="w", pady=5)
         columns = [("item_id", "宝贝ID", 140), ("note", "备注", 110)]
         columns += [(m, MODULE_LABELS[m], 92) for m in MODULE_ORDER]
         columns += [("latest", "最近结果", 230)]
@@ -314,7 +357,7 @@ class ToolboxApp:
             path = filedialog.askdirectory(parent=self.root, title="选择素材整理根目录", initialdir=path or None)
         if path:
             self.last_root = path
-            self._send("open_organizer", lambda result: self.status.set("素材整理台已打开；同步任务后点击刷新"), root=path)
+            self._send("open_organizer", lambda result: self.status.set("素材整理台已打开；点「完成整理，同步到桌面」后会自动刷新任务列表"), root=path)
 
     def import_catalog(self):
         if not self._idle():
@@ -387,12 +430,25 @@ class ToolboxApp:
         self.snapshot = self.reader.snapshot()
         selected = self.selected_ids()
         self.tasks_tree.delete(*self.tasks_tree.get_children())
-        tasks = filter_tasks(self.snapshot["tasks"], self.snapshot["modules"], self.snapshot["latest"],
-                             mode=FILTERS[self.filter_var.get()], unresolved=self.snapshot["unresolved"])
+        tasks = filter_tasks(
+            self.snapshot["tasks"],
+            self.snapshot["modules"],
+            self.snapshot["latest"],
+            mode=FILTERS[self.filter_var.get()],
+            unresolved=self.snapshot["unresolved"],
+            unknown_stage=self.snapshot.get("unknown_stage"),
+        )
         latest = {row["item_id"]: row for row in self.snapshot["latest"]}
+        unknown_stage_opt = self.snapshot.get("unknown_stage")
+        unknown_stage = unknown_stage_opt or {}
         for task in tasks:
-            row = task_row(task, self.snapshot["modules"], latest.get(task.item_id))
-            if task.item_id in self.snapshot["unresolved"]:
+            row = task_row(
+                task,
+                self.snapshot["modules"],
+                latest.get(task.item_id),
+                stage_unknown=(task.item_id in unknown_stage) if unknown_stage_opt is not None else None,
+            )
+            if task.item_id in self.snapshot["unresolved"] or task.item_id in unknown_stage:
                 row["tag"] = "attention"
             self.tasks_tree.insert("", "end", iid=task.item_id, values=row["values"], tags=(row["tag"],))
         self.tasks_tree.selection_set([item for item in selected if self.tasks_tree.exists(item)])
@@ -403,6 +459,94 @@ class ToolboxApp:
         if runs and not self.current_run:
             self.run_var.set(runs[0]["run_id"])
             self.select_report()
+        if (hasattr(self, "quick_review_button") and hasattr(self, "service")
+                and self.service is not None and not getattr(self, "closing", False)):
+            self._request_pending_reviews()
+        self._update_guide_bar()
+
+    def _space_key(self):
+        service = getattr(self, "service", None)
+        data_path = str(getattr(service, "data_path", "")) if service is not None else ""
+        active_shop = ((getattr(self, "shop", None) or {}).get("shop_id")
+                       or getattr(self, "settings", {}).get("active_shop_id")
+                       or (getattr(service, "active_shop_id", "") if service is not None else ""))
+        return [getattr(self, "driver_mode", "fake"), active_shop or "", data_path]
+
+    def _request_pending_reviews(self, open_after=False):
+        if open_after:
+            self._pending_reviews_open_after = True
+        if getattr(self, "_pending_reviews_inflight", False):
+            self._pending_reviews_dirty = True
+            return
+        self._pending_reviews_inflight = True
+        self._pending_reviews_dirty = False
+        if getattr(self, "pending_reviews_state", "unknown") == "unknown":
+            self.pending_reviews_state = "loading"
+        seq = getattr(self, "_pending_reviews_seq", 0) + 1
+        self._pending_reviews_seq = seq
+        expected_space = self._space_key()
+        future = self._send("pending_reviews", lambda result, s=seq, sk=expected_space: self._pending_reviews_loaded(result, s, sk))
+        if future is not None:
+            if not hasattr(self, "_pending_reviews_futures"):
+                self._pending_reviews_futures = {}
+            self._pending_reviews_futures[future] = (seq, expected_space)
+
+    def _pending_reviews_loaded(self, result, seq=None, space_key=None):
+        if seq is not None and seq != getattr(self, "_pending_reviews_seq", 0):
+            return
+        if space_key is not None and space_key != self._space_key():
+            return
+        result_space = (result or {}).get("space_key")
+        if result_space is not None and list(result_space) != self._space_key():
+            return
+        self._pending_reviews_inflight = False
+        open_after = getattr(self, "_pending_reviews_open_after", False)
+        self._pending_reviews_open_after = False
+        self.pending_review_ids = list((result or {}).get("item_ids", []))
+        self.pending_reviews_state = "loaded"
+        if hasattr(self, "quick_review_button"):
+            count = len(self.pending_review_ids)
+            self.quick_review_button.configure(text="② 一键审核待审尺码表 ({})".format(count) if count else "② 一键审核待审尺码表")
+        self._update_guide_bar()
+        if getattr(self, "_pending_reviews_dirty", False) and not getattr(self, "closing", False):
+            self._pending_reviews_dirty = False
+            self._request_pending_reviews(open_after=open_after)
+            return
+        if open_after:
+            self.open_pending_review()
+
+    def _update_guide_bar(self):
+        if not hasattr(self, "guide_bar"):
+            return
+        pending_reviews = list(getattr(self, "pending_review_ids", []))
+        attention_count = len(getattr(self, "attention_by_id", {}))
+        task_count = len(getattr(self, "snapshot", {}).get("tasks", []))
+        summary = (getattr(self, "precheck_result", None) or {}).get("summary") or {}
+        if attention_count:
+            self.guide_hint_var.set("当前有 {} 条待人工记录需要核对，请点右侧按钮查看操作指引。".format(attention_count))
+        elif pending_reviews:
+            self.guide_hint_var.set("还有 {} 个尺码表待审核，点右侧「一键审核」或直接在整理台核对。".format(len(pending_reviews)))
+        elif not task_count:
+            self.guide_hint_var.set("第 1 步：点「① 打开素材整理台」整理图，再同步到桌面端。")
+        elif getattr(self, "pending_reviews_state", "unknown") == "loading":
+            self.guide_hint_var.set("正在后台检查待审核尺码表，请稍候；也可先去方案页选要更换的内容。")
+        elif not getattr(self, "receipt", None):
+            self.guide_hint_var.set("已有 {} 个任务，点「② 选内容 & 检查」勾选要换的项目并一键检查。".format(task_count))
+        elif summary.get("runnable", 0) <= 0:
+            self.guide_hint_var.set("本次预检可运行数为 0（共 {} 条，不合格 {}、跳过 {}），请先按预检页提示处理或调整运行范围。".format(
+                summary.get("total", 0), summary.get("invalid", 0), summary.get("skipped", 0)))
+        else:
+            self.guide_hint_var.set("素材检查已就绪（可运行 {} 条）！勾选预检页「我已查看…」即可开始运行。".format(summary.get("runnable", 0)))
+        if pending_reviews:
+            self.guide_review_btn.configure(text="审 {} 个尺码表".format(len(pending_reviews)))
+            self.guide_review_btn.pack(side="right", padx=(6, 0))
+        else:
+            self.guide_review_btn.pack_forget()
+        if attention_count:
+            self.guide_attention_btn.configure(text="⚠ 处理 {} 条待人工".format(attention_count))
+            self.guide_attention_btn.pack(side="right", padx=(6, 0))
+        else:
+            self.guide_attention_btn.pack_forget()
 
     def show_detail(self):
         ids = self.selected_ids()
@@ -448,7 +592,47 @@ class ToolboxApp:
 
     def _build_plan(self):
         tab = self.tabs["方案"]
-        bar = ttk.Frame(tab)
+        quick_bar = ttk.Frame(tab)
+        quick_bar.pack(fill="x", pady=(0, 8))
+        ttk.Label(quick_bar, text="常用组合：").pack(side="left", padx=(0, 6))
+        for preset_name in ("全部更换", "只换主图", "只换详情", "只传尺码表", "只换视频"):
+            ttk.Button(quick_bar, text=preset_name, command=lambda n=preset_name: self._load_form(preset_plan(n))).pack(side="left", padx=(0, 6))
+        modules = ttk.LabelFrame(tab, text="要更换的内容（固定顺序；没勾的绝对不改）", padding=10)
+        modules.pack(fill="x", pady=6)
+        self.module_vars = {}
+        self.module_checks = {}
+        for i, module in enumerate(MODULE_ORDER):
+            var = tk.BooleanVar(value=True)
+            self.module_vars[module] = var
+            control = ttk.Checkbutton(modules, text=MODULE_LABELS[module], variable=var, command=self._invalidate)
+            control.grid(row=i // 4, column=i % 4, sticky="w", padx=15, pady=6)
+            self.module_checks[module] = control
+        self.mode_var = tk.StringVar(value="逐品确认")
+        self.no_entry_var = tk.StringVar(value="跳过并备注")
+        self.smart_discount_var = tk.StringVar(value=SMART_DISCOUNT_LABELS["decline"])
+        for label, var, values, tip in (
+                ("运行模式", self.mode_var, list(MODES), "推荐「逐品确认」：每款填好后先弹窗给你瞄一眼再保存"),
+                ("店铺智能优惠", self.smart_discount_var, list(SMART_DISCOUNT_LABELS.values()), "保持默认放弃即可，如需开启需本人已在千牛签协议")):
+            row = ttk.Frame(tab)
+            row.pack(fill="x", pady=5)
+            ttk.Label(row, text=label, width=18).pack(side="left")
+            combo = ttk.Combobox(row, textvariable=var, values=values, state="readonly", width=24)
+            combo.pack(side="left")
+            combo.bind("<<ComboboxSelected>>", lambda event: self._mode_changed())
+            ttk.Label(row, text=tip, foreground="#667085").pack(side="left", padx=10)
+        self.auto_var = tk.BooleanVar(value=False)
+        self.auto_label = ttk.Checkbutton(tab, text="我确认使用自动模式：本批符合条件的模拟链接将自动提交", variable=self.auto_var)
+        self.auto_label.pack(anchor="w", pady=6)
+        self.plan_error = tk.StringVar()
+        tk.Label(tab, textvariable=self.plan_error, foreground="#b42318", justify="left", wraplength=1000).pack(anchor="w")
+        next_bar = ttk.Frame(tab)
+        next_bar.pack(fill="x", pady=(6, 8))
+        ttk.Button(next_bar, text="下一步：检查素材并准备开跑 →", command=self.goto_precheck).pack(side="left")
+        self.advanced_plan_open = False
+        self.advanced_toggle_btn = ttk.Button(next_bar, text="▸ 高级防风控与重试参数（默认已配好，一般勿改）", command=self.toggle_advanced_plan)
+        self.advanced_toggle_btn.pack(side="right")
+        self.advanced_plan_frame = ttk.LabelFrame(tab, text="高级参数、无入口策略与自定义方案", padding=10)
+        bar = ttk.Frame(self.advanced_plan_frame)
         bar.pack(fill="x")
         self.preset_var = tk.StringVar(value="全部更换")
         ttk.Combobox(bar, textvariable=self.preset_var, values=list(PRESETS), state="readonly", width=16).pack(side="left")
@@ -459,11 +643,12 @@ class ToolboxApp:
         ttk.Button(bar, text="读取已存方案", command=self.load_saved_plan).pack(side="left", padx=6)
         ttk.Button(bar, text="另存方案", command=self.save_plan).pack(side="left")
         ttk.Button(bar, text="刷新可用功能", command=lambda: self._send("capabilities", self._capabilities_loaded)).pack(side="left", padx=6)
+        ttk.Button(bar, text="校验方案", command=self.validate_form).pack(side="left", padx=6)
         self.form_vars = {}
         self.pacing_warning_labels = {}
         fields = (("name", "方案名称"), ("max_attempts", "总尝试次数（含第一次）"), ("backoff_seconds", "重试等待秒数（逗号分隔）"), ("gap_min", "链接间隔最小秒数"), ("gap_max", "链接间隔最大秒数"), ("items_per_batch", "每批实际开页数量"), ("batch_gap_min", "批次间隔最小秒数"), ("batch_gap_max", "批次间隔最大秒数"), ("daily_limit", "每日上限"), ("stop_after_consecutive_failures", "连续失败停批阈值"))
-        grid = ttk.Frame(tab)
-        grid.pack(fill="x", pady=14)
+        grid = ttk.Frame(self.advanced_plan_frame)
+        grid.pack(fill="x", pady=10)
         for i, (key, label) in enumerate(fields):
             self.form_vars[key] = tk.StringVar()
             ttk.Label(grid, text=label).grid(row=i // 2, column=(i % 2) * 2, sticky="w", padx=5, pady=5)
@@ -480,38 +665,42 @@ class ToolboxApp:
                 ttk.Entry(grid, textvariable=self.form_vars[key], width=24).grid(row=i // 2, column=(i % 2) * 2 + 1, sticky="ew", padx=5)
         grid.columnconfigure(1, weight=1)
         grid.columnconfigure(3, weight=1)
-        modules = ttk.LabelFrame(tab, text="要更换的内容（固定顺序）", padding=10)
-        modules.pack(fill="x", pady=6)
-        self.module_vars = {}
-        self.module_checks = {}
-        for i, module in enumerate(MODULE_ORDER):
-            var = tk.BooleanVar(value=True)
-            self.module_vars[module] = var
-            control = ttk.Checkbutton(modules, text=MODULE_LABELS[module], variable=var, command=self._invalidate)
-            control.grid(row=i // 4, column=i % 4, sticky="w", padx=15, pady=6)
-            self.module_checks[module] = control
-        self.mode_var = tk.StringVar(value="逐品确认")
-        self.no_entry_var = tk.StringVar(value="跳过并备注")
-        self.smart_discount_var = tk.StringVar(value=SMART_DISCOUNT_LABELS["decline"])
-        for label, var, values in (("运行模式", self.mode_var, list(MODES)), ("没有入口时", self.no_entry_var, ["跳过并备注", "中止这个链接"]),
-                                   ("店铺智能优惠", self.smart_discount_var, list(SMART_DISCOUNT_LABELS.values()))):
-            row = ttk.Frame(tab)
-            row.pack(fill="x", pady=6)
-            ttk.Label(row, text=label, width=18).pack(side="left")
-            combo = ttk.Combobox(row, textvariable=var, values=values, state="readonly", width=24)
-            combo.pack(side="left")
-            combo.bind("<<ComboboxSelected>>", lambda event: self._mode_changed())
-        self.auto_var = tk.BooleanVar(value=False)
-        self.auto_label = ttk.Checkbutton(tab, text="我确认使用自动模式：本批符合条件的模拟链接将自动提交", variable=self.auto_var)
-        self.auto_label.pack(anchor="w", pady=10)
-        self.plan_error = tk.StringVar()
-        tk.Label(tab, textvariable=self.plan_error, foreground="#b42318", justify="left", wraplength=1000).pack(anchor="w")
-        ttk.Button(tab, text="校验方案", command=self.validate_form).pack(anchor="w", pady=5)
-        ttk.Label(tab, text="默认节奏保留。方案保存到数据目录；关闭的模块不会执行或核对。", wraplength=1000).pack(anchor="w")
+        no_entry_row = ttk.Frame(self.advanced_plan_frame)
+        no_entry_row.pack(fill="x", pady=4)
+        ttk.Label(no_entry_row, text="没有入口时", width=18).pack(side="left")
+        no_entry_combo = ttk.Combobox(no_entry_row, textvariable=self.no_entry_var, values=["跳过并备注", "中止这个链接"], state="readonly", width=24)
+        no_entry_combo.pack(side="left")
+        no_entry_combo.bind("<<ComboboxSelected>>", lambda event: self._mode_changed())
+        ttk.Label(self.advanced_plan_frame, text="默认节奏保留。方案保存到数据目录；关闭的模块不会执行或核对。", wraplength=1000).pack(anchor="w")
         for var in self.form_vars.values():
             var.trace_add("write", lambda *args: self._invalidate())
         for key in PACING_FIELDS:
             self.form_vars[key].trace_add("write", lambda *args: self._refresh_pacing_warnings())
+
+    def toggle_advanced_plan(self, open_state=None):
+        if not hasattr(self, "advanced_plan_frame"):
+            return
+        self.advanced_plan_open = (not self.advanced_plan_open) if open_state is None else bool(open_state)
+        if self.advanced_plan_open:
+            self.advanced_plan_frame.pack(fill="x", pady=6)
+            self.advanced_toggle_btn.configure(text="▾ 收起高级防风控与重试参数")
+        else:
+            self.advanced_plan_frame.pack_forget()
+            self.advanced_toggle_btn.configure(text="▸ 高级防风控与重试参数（默认已配好，一般勿改）")
+
+    def goto_precheck(self):
+        if not self._idle():
+            return
+        try:
+            self._plan()
+        except PlanError:
+            if hasattr(self, "advanced_plan_frame") and not getattr(self, "advanced_plan_open", False):
+                self.toggle_advanced_plan(True)
+            return
+        if (hasattr(self, "scope_var") and self.scope_var.get() == "选中的链接"
+                and not self.selected_ids() and getattr(self, "snapshot", {}).get("tasks")):
+            self.scope_var.set("未完成的链接")
+        self.precheck()
 
     def _refresh_pacing_warnings(self):
         warnings = pacing_warnings({key: self.form_vars[key].get() for key in PACING_FIELDS})
@@ -521,6 +710,8 @@ class ToolboxApp:
                 label.grid()
             else:
                 label.grid_remove()
+        if warnings and hasattr(self, "advanced_plan_frame") and not getattr(self, "advanced_plan_open", False):
+            self.toggle_advanced_plan(True)
 
     def _mode_changed(self):
         self.auto_var.set(False)
@@ -592,6 +783,7 @@ class ToolboxApp:
         combo.pack(side="left", padx=8)
         combo.bind("<<ComboboxSelected>>", lambda event: self._invalidate())
         ttk.Button(bar, text="预检 / 重新预检素材", command=self.precheck).pack(side="left")
+        ttk.Button(bar, text="一键检查全部未完成", command=self.precheck_unfinished).pack(side="left", padx=(6, 0))
         ttk.Label(bar, text="筛选").pack(side="left", padx=(20, 6))
         self.precheck_filter_var = tk.StringVar(value="全部")
         check_filter = ttk.Combobox(bar, textvariable=self.precheck_filter_var,
@@ -600,6 +792,9 @@ class ToolboxApp:
         check_filter.bind("<<ComboboxSelected>>", lambda event: self._render_precheck())
         self.check_summary = tk.StringVar(value="尚未预检。先在任务页选择链接、在方案页设置方案。")
         ttk.Label(tab, textvariable=self.check_summary, wraplength=1060).pack(anchor="w", pady=10)
+        self.precheck_fix_slot = ttk.Frame(tab)
+        self.precheck_fix_slot.pack(fill="x")
+        self.precheck_fix_bar = ttk.Frame(self.precheck_fix_slot, padding=(0, 0, 0, 6))
         ttk.Label(tab, text="一行一个链接，点击左侧箭头展开模块；有问题的链接默认展开。筛选只改变显示，不改变运行范围。").pack(anchor="w")
         self.precheck_tree = table(tab, [("note", "备注", 110), ("status", "结论 / 预检", 100), ("reason", "原因 / 文件", 650)], 14)
         self.precheck_tree.configure(show="tree headings")
@@ -623,6 +818,122 @@ class ToolboxApp:
         if hasattr(self, "seen_var"):
             self.seen_var.set(False)
             self.check_summary.set("任务或方案已变动，请重新预检。")
+        if hasattr(self, "precheck_fix_bar"):
+            self._update_precheck_fix_bar()
+        self._update_guide_bar()
+
+    def precheck_unfinished(self):
+        if not self._idle():
+            return
+        if hasattr(self, "scope_var"):
+            self.scope_var.set("未完成的链接")
+        self.precheck()
+
+    def _resolve_resume_scope(self, source_run_id=None, attempt_seq=None, require_run_id=False):
+        scope_by_key = {key: label for label, key in SCOPES.items()}
+        if require_run_id and not source_run_id:
+            return None, None, "该待人工记录缺少来源批次信息，无法确定原始运行范围；请回任务页重新选择后预检，或点「改为检查全部未完成」。"
+        if source_run_id:
+            if getattr(self, "last_run_id", None) == source_run_id and getattr(self, "last_run_scope_label", None) in SCOPES:
+                return self.last_run_scope_label, list(getattr(self, "last_run_selected_ids", [])), None
+            run_row = getattr(self, "runs_by_id", {}).get(source_run_id)
+            if run_row is None:
+                reader = getattr(self, "reader", None)
+                store = getattr(reader, "store", None) if reader is not None else None
+                if store is not None:
+                    run_row = store.get_run(source_run_id)
+            if not isinstance(run_row, dict) or run_row.get("scope") not in scope_by_key:
+                return None, None, "无法读取来源批次（{}）的原始运行范围，已中止按原范围重检；请回任务页重新选择后预检，或点「改为检查全部未完成」。".format(source_run_id)
+            scope_label = scope_by_key[run_row["scope"]]
+            if run_row["scope"] == "selected":
+                raw_ids = run_row.get("selected_ids")
+                if not isinstance(raw_ids, list) or not raw_ids:
+                    return None, None, "来源批次（{}）未记录原选中宝贝列表，已中止按原范围重检；请回任务页重新选择后预检，或点「改为检查全部未完成」。".format(source_run_id)
+                return scope_label, list(raw_ids), None
+            return scope_label, [], None
+        if attempt_seq is not None and attempt_seq != getattr(self, "last_run_attempt_seq", None):
+            return None, None, "运行空间或批次上下文已变化，原告警对应的范围已失效；请到任务页重新确认运行范围后再预检。"
+        last_scope = getattr(self, "last_run_scope_label", None)
+        if last_scope not in SCOPES:
+            return None, None, "无法确定上次运行的原始范围（可能已重启或切换空间），已中止按原范围重检；请回任务页重新选择后预检，或点「改为检查全部未完成」。"
+        return last_scope, list(getattr(self, "last_run_selected_ids", [])), None
+
+    def resume_precheck(self, source_run_id=None, attempt_seq=None, require_run_id=False):
+        if not self._idle():
+            return
+        last_scope, expected_ids, error_msg = self._resolve_resume_scope(
+            source_run_id=source_run_id, attempt_seq=attempt_seq, require_run_id=require_run_id,
+        )
+        if error_msg:
+            self._error(error_msg)
+            return
+        if last_scope == "选中的链接":
+            if not hasattr(self, "tasks_tree"):
+                self._error("任务列表未就绪，无法恢复原选中链接范围，已中止按原范围重检。")
+                return
+            if not expected_ids:
+                self._error("无法确定上次选中的链接，请回任务页重新选择后预检。")
+                return
+            missing = [iid for iid in expected_ids if not self.tasks_tree.exists(iid)]
+            if missing and hasattr(self, "filter_var") and self.filter_var.get() != "全部":
+                self.filter_var.set("全部")
+                self.refresh()
+                missing = [iid for iid in expected_ids if not self.tasks_tree.exists(iid)]
+            if missing:
+                self._error("原选中的 {} 个链接当前不在任务列表中（{}），已中止按原范围重检；请回到任务页核对选择，或点「改为检查全部未完成」。".format(
+                    len(missing), "、".join(missing)))
+                return
+            self.last_selection = tuple(sorted(expected_ids))
+            self.tasks_tree.selection_set(expected_ids)
+            if hasattr(self.tasks_tree, "update_idletasks"):
+                try:
+                    self.tasks_tree.update_idletasks()
+                except tk.TclError:
+                    pass
+            if sorted(self.selected_ids()) != sorted(expected_ids):
+                self._error("无法完整恢复原选中的 {} 个链接，已中止按原范围重检；请回任务页重新选择。".format(len(expected_ids)))
+                return
+            self.last_selection = tuple(sorted(expected_ids))
+        if hasattr(self, "scope_var"):
+            self.scope_var.set(last_scope)
+        self.precheck()
+
+    def _update_precheck_fix_bar(self):
+        if not hasattr(self, "precheck_fix_bar"):
+            return
+        for child in list(self.precheck_fix_bar.winfo_children()):
+            child.destroy()
+        self.precheck_fix_bar.pack_forget()
+        result = getattr(self, "precheck_result", None)
+        if not self.receipt or not result:
+            return
+        summary = result.get("summary", {})
+        if (summary.get("total", 0) == 0 and getattr(self, "scope_var", None)
+                and self.scope_var.get() == "选中的链接" and getattr(self, "snapshot", {}).get("tasks")):
+            ttk.Label(self.precheck_fix_bar, text="任务表里没有选中行，所以预检结果为 0 条：", foreground="#a63f00").pack(side="left", padx=(0, 8))
+            ttk.Button(self.precheck_fix_bar, text="改为检查全部未完成链接", command=self.precheck_unfinished).pack(side="left")
+            self.precheck_fix_bar.pack(fill="x")
+            return
+        chart_fix_ids, other_invalid = [], False
+        for row in result.get("rows", []):
+            if row.get("status") != "invalid":
+                continue
+            if row.get("module") == "size_chart":
+                text = "；".join(str(r) for r in row.get("reasons", []))
+                if any(word in text for word in ("没有审核结果", "尚未审核", "未审核", "重新审核")):
+                    if row["item_id"] not in chart_fix_ids:
+                        chart_fix_ids.append(row["item_id"])
+                    continue
+            other_invalid = True
+        if not chart_fix_ids and not other_invalid:
+            return
+        ttk.Label(self.precheck_fix_bar, text="快速处理不合格项：", foreground="#b42318").pack(side="left", padx=(0, 8))
+        if chart_fix_ids:
+            ttk.Button(self.precheck_fix_bar, text="一键审核这 {} 个未审尺码表".format(len(chart_fix_ids)),
+                       command=lambda ids=list(chart_fix_ids): self._open_review_for(ids, False)).pack(side="left", padx=(0, 6))
+        if other_invalid:
+            ttk.Button(self.precheck_fix_bar, text="去素材整理台修复素材", command=self.open_organizer).pack(side="left")
+        self.precheck_fix_bar.pack(fill="x")
 
     def _context(self, plan):
         scope = SCOPES[self.scope_var.get()]
@@ -649,6 +960,8 @@ class ToolboxApp:
             self._render_precheck()
             summary = result["summary"]
             self.check_summary.set("共 {total} 个链接；可以跑 {runnable}；会跳过 {skipped}；不合格 {invalid}。店铺智能优惠：{discount}。素材改动后请重新预检，运行前引擎还会复查。".format(discount=SMART_DISCOUNT_LABELS[context["plan"]["smart_discount"]], **summary))
+            self._update_precheck_fix_bar()
+            self._update_guide_bar()
             self.notebook.select(self.tabs["预检"])
             self.refresh()
         self._send("precheck", ready, **context)
@@ -685,6 +998,7 @@ class ToolboxApp:
         ttk.Label(tab, textvariable=self.progress_var).pack(anchor="w")
         ttk.Label(tab, textvariable=self.countdown_var).pack(anchor="w", pady=6)
         self.alert_label = tk.Label(tab, textvariable=self.alert_var, foreground="#b42318", background="#fff2cc", justify="left", wraplength=1050, padx=8, pady=8)
+        self.alert_action_bar = ttk.Frame(tab, padding=(0, 2, 0, 6))
         bar = ttk.Frame(tab)
         self.run_controls = bar
         bar.pack(fill="x", pady=8)
@@ -719,6 +1033,48 @@ class ToolboxApp:
             self.alert_label.pack(fill="x", before=self.run_controls)
         else:
             self.alert_label.pack_forget()
+            if hasattr(self, "alert_action_bar"):
+                for child in list(self.alert_action_bar.winfo_children()):
+                    child.destroy()
+                self.alert_action_bar.pack_forget()
+
+    def _show_alert_action(self, event):
+        if not hasattr(self, "alert_action_bar"):
+            return
+        for child in list(self.alert_action_bar.winfo_children()):
+            child.destroy()
+        is_pre_submit = is_pre_submit_attention(event)
+        if is_pre_submit:
+            is_selfcheck = event.get("action") == "selfcheck"
+            src_run_id = event.get("run_id")
+            if is_selfcheck:
+                lead = "放心：自检阶段本批尚未开始，线上商品没有改动。处理好后点按钮继续："
+            else:
+                item_hint = event.get("item_id") or "该"
+                lead = "放心：当前宝贝 {} 尚未点提交，该条线上未改动（前面已完成的宝贝仍按原结果保留）。去浏览器处理好后点按钮继续：".format(item_hint)
+            ttk.Label(self.alert_action_bar, text=lead, foreground="#167044").pack(side="left", padx=(0, 8))
+            if is_selfcheck or src_run_id:
+                ttk.Button(
+                    self.alert_action_bar,
+                    text="已处理好，按原范围重新预检",
+                    command=lambda rid=src_run_id, seq=getattr(self, "last_run_attempt_seq", None), req=(not is_selfcheck): self.resume_precheck(
+                        source_run_id=rid, attempt_seq=seq, require_run_id=req
+                    ),
+                ).pack(side="left", padx=(0, 6))
+            ttk.Button(self.alert_action_bar, text="改为检查全部未完成", command=self.precheck_unfinished).pack(side="left")
+        else:
+            ttk.Label(self.alert_action_bar, text="注意：已点过提交或提交状态未明，请勿盲目重跑！",
+                      foreground="#b42318").pack(side="left", padx=(0, 8))
+            ttk.Button(self.alert_action_bar, text="去「待人工」核对并登记 →",
+                       command=lambda iid=event.get("item_id"): self._jump_to_attention(iid)).pack(side="left")
+        self.alert_action_bar.pack(fill="x", before=self.run_controls)
+
+    def _jump_to_attention(self, item_id=None):
+        if item_id and hasattr(self, "attention_tree") and self.attention_tree.exists(item_id):
+            self.attention_tree.selection_set([item_id])
+            self._update_attention_guide()
+        if hasattr(self, "notebook") and hasattr(self, "tabs") and "待人工" in self.tabs:
+            self.notebook.select(self.tabs["待人工"])
 
     def _control_run(self, command):
         def requested(result):
@@ -744,6 +1100,14 @@ class ToolboxApp:
             self._error("请先对当前方案和范围重新预检，并勾选“我已查看本次预检结果”。")
             return
         token = self.receipt
+        self.last_run_attempt_seq = getattr(self, "last_run_attempt_seq", 0) + 1
+        self.last_run_id = None
+        self.last_run_scope_label = (
+            self.scope_var.get()
+            if hasattr(self, "scope_var")
+            else next((label for label, key in SCOPES.items() if key == context.get("scope")), None)
+        )
+        self.last_run_selected_ids = list(context.get("selected_ids") or [])
         self._invalidate()
         self.running = True
         self._shop_controls()
@@ -761,6 +1125,28 @@ class ToolboxApp:
         if event.get("type") == "organizer_mutated":
             self._changed()
             self.status.set("素材整理已更新，请重新预检")
+            return
+        if event.get("type") == "organizer_synced":
+            ev_space = event.get("space_key")
+            if ev_space is not None and list(ev_space) != self._space_key():
+                return
+            count = event.get("imported", 0)
+            if "unreviewed_chart_ids" in event and not event.get("pending_reviews_deferred"):
+                self.pending_review_ids = list(event.get("unreviewed_chart_ids") or [])
+                self.pending_reviews_state = "loaded"
+                self._changed()
+                pending = len(self.pending_review_ids)
+                if pending:
+                    self.status.set("已从整理台同步 {} 个任务；其中 {} 个尺码表待审核，可点「一键审核待审尺码表」。".format(count, pending))
+                else:
+                    self.status.set("已从整理台同步 {} 个任务；可点「下一步：去选更换内容」。".format(count))
+            else:
+                self.pending_review_ids = []
+                self.pending_reviews_state = "loading"
+                if hasattr(self, "quick_review_button"):
+                    self.quick_review_button.configure(text="② 正在检查待审尺码表…")
+                self._changed()
+                self.status.set("已从整理台同步 {} 个任务；正在后台检查待审核尺码表，也可先点「下一步：去选更换内容」。".format(count))
             return
         kind = event.get("type", "")
         if kind in ("ready", "closed", "mode_changed", "shops_changed"):
@@ -818,6 +1204,7 @@ class ToolboxApp:
             self.progress_var.set("第 {} / {} 个 · 当前链接 {} · {}".format(position, getattr(self, "run_total", 0), event.get("item_id", ""), MODULE_LABELS.get(event.get("module"), "正在检查")))
         if event.get("run_id"):
             self.current_run = event["run_id"]
+            self.last_run_id = event["run_id"]
         if kind == "waiting":
             remaining = event.get("remaining_seconds")
             self.countdown_var.set("下一个：还需 {} 秒".format(int(remaining + 0.999)) if remaining is not None else "已暂停，等待继续")
@@ -826,6 +1213,7 @@ class ToolboxApp:
             self.countdown_var.set("下一个：无等待")
         if kind in ("attention", "save_unknown", "close_failed"):
             self._set_alert(attention_message(event, getattr(self, "driver_mode", "fake")))
+            self._show_alert_action(event)
         if kind == "run_finished" and self.confirm_window:
             self.confirm_window.destroy()
             self.confirm_window = None
@@ -888,6 +1276,8 @@ class ToolboxApp:
             self.confirm_window = None
             self.confirm_request_id = None
         self.current_run = result.get("run_id")
+        if result.get("run_id"):
+            self.last_run_id = result.get("run_id")
         self.report_path = result.get("report_path")
         summary = batch_result_text(result)
         self.summary_var.set(summary)
@@ -917,8 +1307,15 @@ class ToolboxApp:
             return
         self._send("export", lambda result: (setattr(self, "report_path", result["path"]), self.status.set("报告已导出")), run_id=run_id)
 
-    def open_visual_report(self):
-        self._send("open_visual_report", lambda result: None, run_id=self.run_var.get() or None)
+    def open_visual_report(self, run_id=None, item_id=None):
+        target_run = run_id if run_id is not None else (self.run_var.get() or None)
+        kwargs = {"run_id": target_run}
+        if item_id:
+            kwargs["item_id"] = item_id
+        def opened(result):
+            if item_id and isinstance(result, dict) and result.get("anchored") is False and hasattr(self, "status"):
+                self.status.set("已打开原批次画报顶部；该历史画报无直达锚点，请在画报搜索框输入宝贝 ID {} 查找。".format(item_id))
+        self._send("open_visual_report", opened, **kwargs)
 
     def export_diagnostics(self):
         if not self._idle():
@@ -934,23 +1331,161 @@ class ToolboxApp:
         tab = self.tabs["待人工"]
         self.attention_help_label = ttk.Label(tab, text=ATTENTION_HELP, wraplength=1040)
         self.attention_help_label.pack(anchor="w")
-        self.attention_tree = table(tab, [("item_id", "宝贝ID", 140), ("modules", "涉及模块", 200), ("reason", "原因", 360), ("platform", "平台原文", 300)], 14)
+        self.attention_tree = table(tab, [("item_id", "宝贝ID", 140), ("modules", "涉及模块", 200), ("reason", "原因", 360), ("platform", "平台原文", 300)], 11)
+        self.attention_tree.bind("<<TreeviewSelect>>", lambda event: self._update_attention_guide())
         bar = ttk.Frame(tab)
         bar.pack(fill="x")
-        ttk.Button(bar, text="登记核查结论（已保存 / 未保存）", command=lambda: self.attention_action("resolve")).pack(side="left", padx=5)
-        ttk.Button(bar, text="将模块重置为待办", command=lambda: self.attention_action("reset")).pack(side="left", padx=5)
-        ttk.Button(bar, text="刷新", command=self.refresh).pack(side="left")
+        self.attention_resolve_btn = ttk.Button(bar, text="登记核查结论（已保存 / 未保存）", command=lambda: self.attention_action("resolve"))
+        self.attention_resolve_btn.pack(side="left", padx=5)
+        self.attention_reset_btn = ttk.Button(bar, text="将模块重置为待办", command=lambda: self.attention_action("reset"))
+        self.attention_reset_btn.pack(side="left", padx=5)
+        self.attention_refresh_btn = ttk.Button(bar, text="刷新", command=self.refresh)
+        self.attention_refresh_btn.pack(side="left")
+        self._sync_attention_toolbar(False, False)
+        self.attention_guide_frame = ttk.LabelFrame(tab, text="当前选中项 · 下一步怎么做", padding=10)
+        self.attention_guide_frame.pack(fill="x", pady=(10, 0))
+        self.attention_guide_var = tk.StringVar(value="当前没有待人工处理的链接。")
+        ttk.Label(self.attention_guide_frame, textvariable=self.attention_guide_var, wraplength=1000, justify="left").pack(anchor="w", pady=(0, 6))
+        self.attention_guide_actions = ttk.Frame(self.attention_guide_frame)
+        self.attention_guide_actions.pack(fill="x")
+
+    def _sync_attention_toolbar(self, allow_resolve, allow_reset):
+        refresh_btn = getattr(self, "attention_refresh_btn", None)
+        resolve_btn = getattr(self, "attention_resolve_btn", None)
+        reset_btn = getattr(self, "attention_reset_btn", None)
+        for btn in (resolve_btn, reset_btn):
+            if btn is None:
+                continue
+            try:
+                btn.pack_forget()
+            except (AttributeError, tk.TclError):
+                pass
+        for btn, allowed in ((resolve_btn, bool(allow_resolve)), (reset_btn, bool(allow_reset))):
+            if btn is None:
+                continue
+            try:
+                btn.configure(state="normal" if allowed else "disabled")
+            except (AttributeError, tk.TclError):
+                pass
+            if allowed:
+                pack_kwargs = {"side": "left", "padx": 5}
+                if refresh_btn is not None:
+                    pack_kwargs["before"] = refresh_btn
+                try:
+                    btn.pack(**pack_kwargs)
+                except (AttributeError, tk.TclError):
+                    pass
+
+    def _copy_item_id(self, item_id, feedback_var=None):
+        if hasattr(self, "root") and hasattr(self.root, "clipboard_clear"):
+            self.root.clipboard_clear()
+            self.root.clipboard_append(str(item_id))
+        if feedback_var is not None:
+            feedback_var.set("已复制 {}".format(item_id))
+        if hasattr(self, "status"):
+            self.status.set("已复制宝贝 ID：{}（可去千牛后台搜索核对）".format(item_id))
+
+    def _update_attention_guide(self):
+        if not hasattr(self, "attention_guide_frame"):
+            return
+        for child in list(self.attention_guide_actions.winfo_children()):
+            child.destroy()
+        rows = getattr(self, "attention_by_id", {})
+        if not rows:
+            self._sync_attention_toolbar(False, False)
+            self.attention_guide_var.set("太好了，当前没有需要人工处理的链接。")
+            return
+        selected = self.attention_tree.selection()
+        if len(selected) != 1 or selected[0] not in rows:
+            self._sync_attention_toolbar(False, False)
+            self.attention_guide_var.set("请在上方列表点击选中 1 条记录，这里会直接提示下一步怎么处理。")
+            return
+        row = rows[selected[0]]
+        item_id = row["item_id"]
+        if row["pre_submit"]:
+            self._sync_attention_toolbar(False, False)
+            if row.get("error_type") == "mandatory_fields":
+                self.attention_guide_var.set(
+                    "【无需登记结论】宝贝 {} 在点击提交前因平台必填项或协议条件未满足而中止，线上商品完全没有改动。请先点「复制宝贝 ID」去千牛补齐必填属性或完成相应设置，再点下方按钮继续即可。".format(item_id)
+                )
+                ttk.Button(self.attention_guide_actions, text="复制宝贝 ID", command=lambda iid=item_id: self._copy_item_id(iid)).pack(side="left", padx=(0, 6))
+            else:
+                self.attention_guide_var.set(
+                    "【无需登记结论】宝贝 {} 在点击提交前停下，线上商品完全没有改动。去浏览器完成验证、扫码登录或切回正确店铺后，点下方按钮继续即可。".format(item_id)
+                )
+            src_run_id = row.get("source_run_id")
+            if src_run_id:
+                ttk.Button(
+                    self.attention_guide_actions,
+                    text="已处理好，按原范围重新预检",
+                    command=lambda rid=src_run_id: self.resume_precheck(source_run_id=rid, require_run_id=True),
+                ).pack(side="left", padx=(0, 6))
+            ttk.Button(self.attention_guide_actions, text="改为检查全部未完成", command=self.precheck_unfinished).pack(side="left")
+        elif row["unresolved"]:
+            self._sync_attention_toolbar(True, False)
+            src_run_id = row.get("source_run_id") or (getattr(self, "snapshot", {}).get("unresolved", {}).get(item_id) or {}).get("run_id")
+            self.attention_guide_var.set(
+                "【必须先去千牛卖家后台核对再登记】宝贝 {} 已点过提交但结果不明，千万别直接重跑！\n"
+                "① 点「复制宝贝 ID」去千牛卖家后台确认线上当前是否已保存为新图；\n"
+                "② 辅助画报仅保留更换前留底或失败截图（不含本次回读证据，不能仅凭画报确认已保存）；\n"
+                "③ 核对后再点「去登记核查结论」，按千牛实际状态明确选择已保存或未保存。".format(item_id)
+            )
+            ttk.Button(self.attention_guide_actions, text="复制宝贝 ID", command=lambda iid=item_id: self._copy_item_id(iid)).pack(side="left", padx=(0, 6))
+            ttk.Button(self.attention_guide_actions, text="去登记核查结论", command=lambda: self.attention_action("resolve")).pack(side="left", padx=(0, 6))
+            if src_run_id:
+                ttk.Button(self.attention_guide_actions, text="查看该批次辅助画报",
+                           command=lambda rid=src_run_id, iid=item_id: self.open_visual_report(run_id=rid, item_id=iid)).pack(side="left")
+        elif row.get("stage_unknown"):
+            src_run_id = row.get("source_run_id")
+            has_run = isinstance(src_run_id, str) and bool(src_run_id.strip())
+            self._sync_attention_toolbar(has_run, False)
+            self.attention_guide_var.set(
+                "【提交阶段未明，请先去千牛核对】宝贝 {} 的历史告警缺少提交阶段标记，无法确认是否已点过提交，请勿直接重跑或直接重置！\n"
+                "请点「复制宝贝 ID」去千牛卖家后台确认线上实际状态后再决定后续操作。".format(item_id)
+            )
+            ttk.Button(self.attention_guide_actions, text="复制宝贝 ID", command=lambda iid=item_id: self._copy_item_id(iid)).pack(side="left", padx=(0, 6))
+            if has_run:
+                ttk.Button(self.attention_guide_actions, text="去登记核查结论", command=lambda: self.attention_action("resolve")).pack(side="left", padx=(0, 6))
+                ttk.Button(self.attention_guide_actions, text="查看该批次辅助画报",
+                           command=lambda rid=src_run_id, iid=item_id: self.open_visual_report(run_id=rid, item_id=iid)).pack(side="left")
+        else:
+            src_run_id = row.get("source_run_id")
+            has_run = isinstance(src_run_id, str) and bool(src_run_id.strip())
+            self._sync_attention_toolbar(has_run, True)
+            self.attention_guide_var.set(
+                "【去千牛处理后再重置】宝贝 {} 因平台提示中止。请查看上方「平台原文」并在千牛后台补齐/处理好，再点「将模块重置为待办」准备重跑。".format(item_id)
+            )
+            ttk.Button(self.attention_guide_actions, text="复制宝贝 ID", command=lambda iid=item_id: self._copy_item_id(iid)).pack(side="left", padx=(0, 6))
+            ttk.Button(self.attention_guide_actions, text="将模块重置为待办", command=lambda: self.attention_action("reset")).pack(side="left")
 
     def _refresh_attention(self):
         selected = self.attention_tree.selection()
         self.attention_tree.delete(*self.attention_tree.get_children())
-        rows = attention_rows(self.snapshot["tasks"], self.snapshot["modules"], self.snapshot["latest"], self.snapshot["unresolved"])
+        rows = attention_rows(
+            self.snapshot["tasks"],
+            self.snapshot["modules"],
+            self.snapshot["latest"],
+            self.snapshot["unresolved"],
+            resolve_targets=self.snapshot.get("resolve_targets"),
+            unknown_stage=self.snapshot.get("unknown_stage"),
+        )
         self.attention_by_id = {row["item_id"]: row for row in rows}
         for row in rows:
             values = list(row["values"])
             values[2] += "；" + row["guidance"]
             self.attention_tree.insert("", "end", iid=row["item_id"], values=values, tags=("attention",))
-        self.attention_tree.selection_set([item for item in selected if self.attention_tree.exists(item)])
+        kept = [item for item in selected if self.attention_tree.exists(item)]
+        if kept:
+            self.attention_tree.selection_set(kept)
+        elif rows and self.attention_tree.exists(rows[0]["item_id"]):
+            self.attention_tree.selection_set([rows[0]["item_id"]])
+        if hasattr(self, "notebook") and hasattr(self, "tabs") and "待人工" in self.tabs:
+            try:
+                self.notebook.tab(self.tabs["待人工"], text="待人工 ({})".format(len(rows)) if rows else "待人工")
+            except (AttributeError, tk.TclError):
+                pass
+        self._update_attention_guide()
+        self._update_guide_bar()
 
     def attention_action(self, action):
         ids = self.attention_tree.selection()
@@ -962,51 +1497,186 @@ class ToolboxApp:
             extra = "本次是模拟场景，可切换到“正常成功”后重新预检运行。" if getattr(self, "driver_mode", "fake") == "fake" else "请到浏览器处理验证、登录或店铺问题，再重新预检运行。"
             self._error("此链接在提交前中止，没有需要核查的提交结果。" + row["guidance"] + extra)
             return
-        self.manual_dialog(ids[0], action, row["modules"])
+        if row.get("stage_unknown"):
+            if action == "reset":
+                self._error("该历史告警缺少提交阶段标记，无法确认是否已点过提交，禁止直接重置为待办；请先去千牛卖家后台核对线上实际状态。")
+                return
+            src_run_id = row.get("source_run_id")
+            if not isinstance(src_run_id, str) or not src_run_id.strip():
+                self._error("该历史告警缺少提交阶段标记与来源批次编号，无法在界面按批次核销；请先去千牛卖家后台核对线上实际状态并核查历史运行记录。")
+                return
+        elif row.get("unresolved") and action == "reset":
+            self._error("上次提交结果未确认，请先登记已保存或未保存的核查结论，禁止直接重置为待办。")
+            return
+        self.manual_dialog(ids[0], action, row["modules"], source_run_id=row.get("source_run_id"))
 
-    def manual_dialog(self, item_id, action, modules):
+    def manual_dialog(self, item_id, action, modules, source_run_id=None):
         if not self._idle():
             return
-        if action == "reset" and item_id in self.snapshot["unresolved"]:
+        snapshot = self.snapshot if isinstance(getattr(self, "snapshot", None), dict) else {}
+        unresolved_map = snapshot.get("unresolved") if isinstance(snapshot.get("unresolved"), dict) else {}
+        targets_map = snapshot.get("resolve_targets") if isinstance(snapshot.get("resolve_targets"), dict) else {}
+        unknown_stage_map = snapshot.get("unknown_stage") if isinstance(snapshot.get("unknown_stage"), dict) else {}
+        pending_entry = unresolved_map.get(item_id) if isinstance(unresolved_map, dict) else None
+        unknown_entry = unknown_stage_map.get(item_id) if isinstance(unknown_stage_map, dict) else None
+        target = targets_map.get(item_id) if isinstance(targets_map, dict) else None
+        is_stage_unknown = bool(
+            unknown_entry is not None
+            or getattr(self, "attention_by_id", {}).get(item_id, {}).get("stage_unknown")
+            or (isinstance(target, dict) and target.get("stage_unknown"))
+        )
+        no_reset_allowed = bool(is_stage_unknown or item_id in unresolved_map)
+        if action == "reset" and item_id in unresolved_map:
             self._error("上次提交结果未确认，请到“待人工”先登记已保存或未保存的核查结论，再决定是否重置。")
             return
+        if action == "reset" and is_stage_unknown:
+            self._error("该历史告警缺少提交阶段标记，无法确认是否已点过提交，不能直接重置为待办；请先去千牛卖家后台核对线上实际状态。")
+            return
+        if action == "resolve" and isinstance(target, dict):
+            pinned_run_id = source_run_id or target.get("run_id") or ((unknown_entry or {}).get("run_id") if isinstance(unknown_entry, dict) else None)
+            target_names = set(target.get("module_names") or ())
+            resolved_modules = [m for m in MODULE_ORDER if m in target_names]
+            can_save = False if is_stage_unknown else bool(target.get("can_save") and resolved_modules and pinned_run_id)
+        else:
+            pinned_run_id = (
+                source_run_id
+                or ((pending_entry or {}).get("run_id") if isinstance(pending_entry, dict) else None)
+                or ((unknown_entry or {}).get("run_id") if isinstance(unknown_entry, dict) else None)
+            )
+            raw_expected = (pending_entry or {}).get("expected_modules") if isinstance(pending_entry, dict) else None
+            parsed_mods, all_valid = parse_expected_modules(raw_expected)
+            resolved_modules = [m["module"] for m in parsed_mods]
+            can_save = False if is_stage_unknown else bool(
+                action == "resolve" and isinstance(pending_entry, dict) and all_valid and resolved_modules and pinned_run_id
+            )
+            if not resolved_modules:
+                resolved_modules = [m for m in MODULE_ORDER if m in (modules or ())]
+        if resolved_modules:
+            module_labels_text = "、".join(MODULE_LABELS[m] for m in resolved_modules if m in MODULE_LABELS) or "当前待人工模块"
+        else:
+            module_labels_text = "本条链接（无待人工模块，仅解除阶段未明挂起）" if action == "resolve" else "当前待人工模块"
         win = tk.Toplevel(self.root)
         self.task_windows.append(win)
         win.title("登记核查结论" if action == "resolve" else "重置为待办")
-        win.geometry("670x420")
+        win.geometry("740x520")
         frame = ttk.Frame(win, padding=15)
         frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text="宝贝ID：" + item_id).pack(anchor="w")
-        outcome = tk.StringVar(value="未保存")
+        id_row = ttk.Frame(frame)
+        id_row.pack(fill="x")
+        id_text = "宝贝ID：" + item_id + ("（核查批次：{}）".format(pinned_run_id) if pinned_run_id else "")
+        ttk.Label(id_row, text=id_text).pack(side="left")
+        copied_var = tk.StringVar()
+        ttk.Button(id_row, text="复制宝贝 ID", command=lambda: self._copy_item_id(item_id, copied_var)).pack(side="left", padx=8)
+        ttk.Label(id_row, textvariable=copied_var, foreground="#167044").pack(side="left")
+        outcome = tk.StringVar(value="")
         module_vars = {}
         if action == "resolve":
-            ttk.Label(frame, text="已保存：按上次提交的素材标记完成。未保存：退回待办，下次重新预检。\n这里登记人工结论，不自动访问页面；请核对本次模式和上次提交结果。", wraplength=620).pack(anchor="w", pady=8)
-            ttk.Combobox(frame, textvariable=outcome, values=["已保存", "未保存"], state="readonly").pack(anchor="w")
+            ttk.Label(
+                frame,
+                text="本次提交涉及模块（选「已保存」将一并结案为已完成）：{}".format(module_labels_text),
+                wraplength=680,
+                foreground="#27465a",
+            ).pack(anchor="w", pady=(8, 2))
+            if not can_save:
+                hint_text = (
+                    "该记录提交阶段未明或提交结果尚未确认，已禁用「已保存」；请核对千牛线上确为旧内容后再登记「未保存」（当前状态禁止直接重置）。"
+                    if no_reset_allowed else
+                    "当前无法确认原提交批次的完整模块与期望指纹，已禁用「已保存」；请选择「未保存」或改用「将模块重置为待办」。"
+                )
+                ttk.Label(
+                    frame,
+                    text=hint_text,
+                    wraplength=680,
+                    foreground="#b42318",
+                ).pack(anchor="w", pady=(0, 4))
+            ttk.Label(frame, text="请先在千牛卖家后台核对线上商品当前状态，再明确选择核查结果（不会自动改线上商品）：", wraplength=680).pack(anchor="w", pady=(2, 4))
+            ttk.Radiobutton(
+                frame,
+                text="上述全部模块在线上均已生效（登记为「已保存」；若仅部分生效请勿选此项）",
+                variable=outcome,
+                value="已保存",
+                state="normal" if can_save else "disabled",
+            ).pack(anchor="w", pady=2)
+            ttk.Radiobutton(frame, text="上述模块线上仍为旧内容 / 未生效（登记为「未保存」，退回待办下次重跑）", variable=outcome, value="未保存").pack(anchor="w", pady=2)
         else:
             ttk.Label(frame, text="勾选要重新更换的模块。不会立即保存页面；下次运行才处理。").pack(anchor="w", pady=8)
             group = ttk.Frame(frame)
             group.pack(fill="x")
             for i, module in enumerate(MODULE_ORDER):
-                var = tk.BooleanVar(value=module in modules)
+                var = tk.BooleanVar(value=module in resolved_modules)
                 module_vars[module] = var
                 ttk.Checkbutton(group, text=MODULE_LABELS[module], variable=var).grid(row=i // 3, column=i % 3, sticky="w", padx=7, pady=4)
-        ttk.Label(frame, text="核查依据 / 重置原因（必填）").pack(anchor="w", pady=(12, 4))
+        ttk.Label(frame, text="核查依据 / 重置原因（必填，可点下方常用语句快捷填入）").pack(anchor="w", pady=(12, 4))
+        quick_bar = ttk.Frame(frame)
+        quick_bar.pack(fill="x", pady=(0, 4))
         reason = tk.Text(frame, height=4, width=65)
+        def fill_reason(text, preset_outcome=None):
+            reason.delete("1.0", "end")
+            reason.insert("1.0", text)
+            if preset_outcome is not None:
+                outcome.set(preset_outcome)
+        if action == "resolve":
+            presets = [("已看千牛：全部仍为旧内容", "已在千牛后台核对，以下模块线上仍为旧内容未保存：" + module_labels_text, "未保存")]
+            if can_save:
+                presets.insert(0, ("已看千牛：全部已生效", "已在千牛后台核对，以下全部模块均已保存为新内容：" + module_labels_text, "已保存"))
+        else:
+            presets = [
+                ("已补齐必填属性", "已在千牛补齐必填属性，准备重跑", None),
+                ("已修正本地素材", "已修正本地素材，准备重新更换", None),
+                ("确认需要重新覆盖", "确认需要重新覆盖线上素材", None),
+            ]
+        for label, text, preset_outcome in presets:
+            ttk.Button(quick_bar, text=label, command=lambda t=text, o=preset_outcome: fill_reason(t, o)).pack(side="left", padx=(0, 6))
         reason.pack(fill="x")
         errors = tk.StringVar()
         tk.Label(frame, textvariable=errors, foreground="#b42318", wraplength=620).pack(anchor="w")
         def save():
             chosen = [m for m, var in module_vars.items() if var.get()]
-            result = "saved" if outcome.get() == "已保存" else "not_saved"
+            result = {"已保存": "saved", "未保存": "not_saved"}.get(outcome.get())
             why = reason.get("1.0", "end").strip()
             problems = validate_attention_action(action, item_id, why, modules=chosen, outcome=result if action == "resolve" else None, unresolved=item_id in self.snapshot["unresolved"])
             if problems:
                 errors.set("；".join(problems))
                 return
             kwargs = {"item_id": item_id, "reason": why}
-            kwargs.update(outcome=result) if action == "resolve" else kwargs.update(modules=chosen)
+            if action == "resolve":
+                if not isinstance(pinned_run_id, str) or not pinned_run_id.strip():
+                    errors.set(
+                        "缺少明确的核查批次编号，无法登记核查结论；请先核对千牛线上实际状态并刷新「待人工」后重试。"
+                        if no_reset_allowed else
+                        "缺少明确的核查批次编号，无法登记核查结论；请刷新「待人工」后重试或改用「将模块重置为待办」。"
+                    )
+                    return
+                if result == "saved" and not can_save:
+                    errors.set("当前无法确认原提交批次的完整模块与期望指纹，禁止登记「已保存」。")
+                    return
+                kwargs["outcome"] = result
+                kwargs["source_run_id"] = pinned_run_id.strip()
+            else:
+                kwargs["modules"] = chosen
             self._send(action, lambda value: (win.destroy(), self._changed()), **kwargs)
         ttk.Button(frame, text="登记", command=save).pack(anchor="e", pady=8)
+
+    def open_pending_review(self):
+        if not self._idle():
+            return
+        state = getattr(self, "pending_reviews_state", "unknown")
+        if state == "loading":
+            if getattr(self, "_pending_reviews_inflight", False):
+                self._pending_reviews_open_after = True
+                self.status.set("正在检查待审核尺码表，检查完成后将自动打开。")
+            elif hasattr(self, "service") and self.service is not None and hasattr(self.service, "submit"):
+                self._request_pending_reviews(open_after=True)
+            else:
+                self.status.set("正在检查待审核尺码表，请稍候再试。")
+            return
+        ids = list(getattr(self, "pending_review_ids", []))
+        if ids:
+            return self._open_review_for(ids, False)
+        if state == "unknown" and hasattr(self, "service") and self.service is not None and hasattr(self.service, "submit"):
+            self._request_pending_reviews(open_after=True)
+            return
+        self._error("当前任务中没有待审核的尺码表；若刚在整理台新增了尺码截图，请先在整理台点「完成整理，同步到桌面」。")
 
     def open_review(self, include_reviewed):
         if not self._idle():
@@ -1014,11 +1684,14 @@ class ToolboxApp:
         if not self.selected_ids():
             self._error("请先在任务表选中有尺码截图的链接。")
             return
+        return self._open_review_for(self.selected_ids(), include_reviewed)
+
+    def _open_review_for(self, item_ids, include_reviewed):
         if self.review_window and not self.review_window.closed:
             self.review_window.window.lift()
             return
         from toolbox.gui.review import ReviewWindow
-        self.review_window = ReviewWindow(self.root, self.service, self.selected_ids(), on_saved=self._changed, include_reviewed=include_reviewed,
+        self.review_window = ReviewWindow(self.root, self.service, item_ids, on_saved=self._changed, include_reviewed=include_reviewed,
                                           weight_option_getter=self.weight_jin_to_kg.get)
 
     def _build_settings(self):
@@ -1097,6 +1770,9 @@ class ToolboxApp:
         self._update_mode_view()
 
     def _shop_controls(self):
+        if hasattr(self, "mode_switch_button"):
+            idle = not self.running and not self.mode_switching and not self.closing
+            self.mode_switch_button.configure(state="normal" if idle else "disabled")
         if not hasattr(self, "shop_combo"):
             return
         available = self.driver_mode == "real" and not self.running and not self.mode_switching and not self.closing
@@ -1151,6 +1827,11 @@ class ToolboxApp:
             self.status.set("浏览器设置已保存，下次运行先自检并确认店铺。")
         self._send("settings_save", saved, settings=dict(self.settings, browser=browser))
 
+    def quick_switch_mode(self):
+        target = "fake" if getattr(self, "driver_mode", "fake") == "real" else "real"
+        self.driver_var.set(target)
+        self.switch_mode()
+
     def switch_mode(self):
         current = getattr(self, "driver_mode", "fake")
         requested = self.driver_var.get()
@@ -1191,6 +1872,18 @@ class ToolboxApp:
         self.report_path = None
         self.processed = set()
         self.last_selection = ()
+        self.pending_review_ids = []
+        self.pending_reviews_state = "unknown"
+        self._pending_reviews_inflight = False
+        self._pending_reviews_dirty = False
+        self._pending_reviews_open_after = False
+        self._pending_reviews_seq = getattr(self, "_pending_reviews_seq", 0) + 1
+        self.last_run_id = None
+        self.last_run_attempt_seq = getattr(self, "last_run_attempt_seq", 0) + 1
+        self.last_run_scope_label = None
+        self.last_run_selected_ids = []
+        if hasattr(self, "quick_review_button"):
+            self.quick_review_button.configure(text="② 一键审核待审尺码表")
         self.tasks_tree.selection_set([])
         self.precheck_result = None
         self._invalidate()
@@ -1229,6 +1922,10 @@ class ToolboxApp:
         identity = mode_identity(self.driver_mode, self.confirmed_shop, getattr(self, "shop", None))
         self.root.title(identity["title"])
         self.mode_banner.configure(text=identity["banner"], background=identity["background"], foreground=identity["foreground"])
+        if hasattr(self, "banner_frame"):
+            self.banner_frame.configure(background=identity["background"])
+        if hasattr(self, "mode_switch_button"):
+            self.mode_switch_button.configure(text="切回模拟模式" if self.driver_mode == "real" else "切换到真实模式")
         self.task_mode_var.set(identity["tasks"])
         self.driver_var.set(self.driver_mode)
         self.data_path_var.set("当前模式数据目录：{}\n状态库、运行记录、留底、报告和预传台账分别保存；方案、窗口设置共用。".format(self.service.db_path.parent))
@@ -1236,7 +1933,8 @@ class ToolboxApp:
             self.practice_frame.pack_forget()
             self.browser_frame.pack(fill="x", pady=12)
             if hasattr(self, "shop_bar"):
-                self.shop_bar.pack(fill="x", after=self.mode_banner)
+                anchor = getattr(self, "banner_frame", self.mode_banner)
+                self.shop_bar.pack(fill="x", after=anchor)
                 self.shop_settings_label.pack(anchor="w", pady=6)
         else:
             self.practice_frame.pack(fill="x", after=self.run_controls, pady=(0, 6))

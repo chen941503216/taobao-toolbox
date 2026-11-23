@@ -115,13 +115,16 @@ class ReviewDraft:
             raise ValueError("\n".join(errors))
         if not self.screenshot_sha256:
             raise ValueError("缺少截图指纹，请重新识别后审核")
-        return {
+        payload = {
             "item_id": self.item_id,
             "screenshot_sha256": self.screenshot_sha256,
             "headers": list(self.headers),
             "rows": [list(row) for row in self.rows],
             "processing": copy.deepcopy(self.processing),
         }
+        if self.review_identity is not None:
+            payload["review_identity"] = copy.deepcopy(self.review_identity)
+        return payload
 
     def mark_saved(self, revision):
         """A late reply must not approve edits made after clicking approval."""

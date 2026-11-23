@@ -209,7 +209,7 @@ def upload_payload(server, **changes):
 
 @pytest.mark.parametrize('action', ['bind', 'convert', 'route', 'order', 'renumber', 'sku',
                                     'sku_targets', 'place', 'auto_organize',
-                                    'size-chart/extract', 'clear', 'upload'])
+                                    'size-chart/extract', 'size-chart/approve', 'clear', 'upload'])
 @pytest.mark.parametrize('revision', [None, '', '  ', 123])
 def test_all_single_item_http_writes_require_nonempty_string_revision(server, action, revision):
     data = {'folder_name': '1234567890123', 'expected_revision': revision}
@@ -386,3 +386,205 @@ def test_http_sku_targets_copy_sku_place_auto_organize_and_batch_actions(server)
     assert status == 200 and json.loads(body)['bound_count'] == 1
     assert draft.is_dir()
     assert server.workspace.inspect_item(draft.name)['item_id'] == '1000000000099'
+
+
+def test_http_size_chart_ocr_approve_idempotency_and_batch_convert_pngs(server):
+    from sizechart.parse_chart import Chart
+    root = server.workspace.root
+    item_dir = root / '1234567890123'
+    Image.new('RGB', (100, 100), 'white').save(item_dir / '尺码表.png')
+    Image.new('RGBA', (80, 80), (255, 0, 0, 0)).save(item_dir / '主图1x1/extra.png')
+
+    def fake_ocr(path):
+        chart = Chart(['尺寸', '胸围'], [['S', '98'], ['M', '102']])
+        chart.suspects.add((0, 1))
+        return chart
+
+    server.ocr_parser = fake_ocr
+    assert request(server, 'GET', '/api/size-chart/ocr?folder_name=1234567890123')[0] == 400
+    status, _, body = request(server, 'POST', '/api/size-chart/ocr', {
+        'scope': server.scope, 'folder_name': '1234567890123',
+    })
+    assert status == 200
+    ocr = json.loads(body)
+    assert ocr['headers'] == ['尺寸', '胸围'] and ocr['suspicious_cells'] == [[0, 1]]
+    assert ocr['approved'] is False and ocr['screenshot_sha256']
+    assert ocr['review_identity'] == {'sha256': None}
+
+    rev = server.workspace.inspect_item('1234567890123')['revision']
+    assert request(server, 'POST', '/api/size-chart/approve', {
+        'scope': server.scope, 'folder_name': '1234567890123', 'expected_revision': rev,
+        'op_id': 'op-chart-missing-id', 'screenshot_sha256': ocr['screenshot_sha256'],
+        'headers': ['尺寸', '胸围'], 'rows': [['S', '98']],
+    })[0] == 400
+    bad_approve = {
+        'scope': server.scope, 'folder_name': '1234567890123', 'expected_revision': rev,
+        'op_id': 'op-chart-bad', 'screenshot_sha256': ocr['screenshot_sha256'],
+        'review_identity': ocr['review_identity'],
+        'headers': ['尺码', '胸围'], 'rows': [['S', '98']],
+    }
+    assert request(server, 'POST', '/api/size-chart/approve', bad_approve)[0] == 400
+
+    approve_payload = dict(bad_approve, op_id='op-chart-ok', headers=['尺寸', '胸围'], rows=[['S', '98'], ['M', '102']])
+    s1, _, b1 = request(server, 'POST', '/api/size-chart/approve', approve_payload)
+    assert s1 == 200
+    approved = json.loads(b1)
+    assert approved['modules']['size_chart']['status'] == 'ready'
+    assert approved['modules']['size_chart']['review_status'] == '已审核通过'
+    # 幂等重放仍返 200 且 revision 不变
+    s2, _, b2 = request(server, 'POST', '/api/size-chart/approve', approve_payload)
+    assert s2 == 200 and json.loads(b2)['revision'] == approved['revision']
+
+    # 使用过期 review_identity（即便携带最新 expected_revision）必须返 409
+    s_stale, _, _ = request(server, 'POST', '/api/size-chart/approve', {
+        'scope': server.scope, 'folder_name': '1234567890123',
+        'expected_revision': approved['revision'],
+        'op_id': 'op-chart-stale-identity', 'screenshot_sha256': ocr['screenshot_sha256'],
+        'review_identity': {'sha256': None},
+        'headers': ['尺寸', '胸围'], 'rows': [['S', '77']],
+    })
+    assert s_stale == 409
+
+    # 已通过后再次 GET/POST ocr (force_ocr=False) 不触发 OCR
+    server.ocr_parser = lambda p: (_ for _ in ()).throw(AssertionError('should load saved chart'))
+    s3, _, b3 = request(server, 'POST', '/api/size-chart/ocr', {'scope': server.scope, 'folder_name': '1234567890123'})
+    assert s3 == 200 and json.loads(b3)['from_saved'] is True and json.loads(b3)['approved'] is True
+    assert json.loads(b3)['review_identity']['sha256']
+
+    sb, _, bb = request(server, 'POST', '/api/batch_convert_pngs', {'scope': server.scope, 'op_id': 'op-b-png'})
+    assert sb == 200 and json.loads(bb)['total_pngs'] == 1
+    assert (item_dir / '主图1x1/extra.jpg').is_file() and (item_dir / '尺码表.png').is_file()
+
+
+def test_server_read_image_invalidates_thumb_cache_on_same_size_mtime_overwrite(server):
+    import os
+    from PIL import PngImagePlugin
+    rel = '1234567890123/主图1x1/thumb_test.png'
+    target = server.workspace.root / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    p1 = PngImagePlugin.PngInfo(); p1.add_text('pad', 'A' * 32)
+    Image.new('RGB', (400, 400), 'red').save(target, pnginfo=p1)
+    thumb1, _ = server.read_image(rel, max_width=320)
+    st1 = target.stat()
+
+    tmp_alt = server.workspace.root.parent / 'alt_thumb.png'
+    b2 = b''
+    for pad_len in range(16, 64):
+        p2 = PngImagePlugin.PngInfo(); p2.add_text('pad', 'B' * pad_len)
+        Image.new('RGB', (400, 400), 'blue').save(tmp_alt, pnginfo=p2)
+        cand = tmp_alt.read_bytes()
+        if len(cand) == st1.st_size:
+            b2 = cand
+            break
+    assert len(b2) == st1.st_size
+    with target.open('r+b') as fh:
+        fh.seek(0); fh.write(b2); fh.truncate()
+    os.utime(target, ns=(st1.st_atime_ns, st1.st_mtime_ns))
+    thumb2, _ = server.read_image(rel, max_width=320)
+    assert thumb2 != thumb1
+
+
+def test_server_read_image_invalidates_on_unreliable_ctime_overwrite(server, monkeypatch):
+    import os
+    from PIL import PngImagePlugin
+    import toolbox.organizer.server as server_module
+
+    monkeypatch.setattr(server_module, '_reliable_ctime', lambda: False)
+    rel = '1234567890123/主图1x1/win_overwrite.png'
+    target = server.workspace.root / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    p1 = PngImagePlugin.PngInfo(); p1.add_text('pad', 'A' * 32)
+    Image.new('RGB', (400, 400), 'red').save(target, pnginfo=p1)
+    thumb1, _ = server.read_image(rel, max_width=320)
+    full1, _ = server.read_image(rel)
+    st1 = target.stat()
+
+    tmp_alt = server.workspace.root.parent / 'win_alt.png'
+    b2 = b''
+    for pad_len in range(16, 64):
+        p2 = PngImagePlugin.PngInfo(); p2.add_text('pad', 'B' * pad_len)
+        Image.new('RGB', (400, 400), 'blue').save(tmp_alt, pnginfo=p2)
+        cand = tmp_alt.read_bytes()
+        if len(cand) == st1.st_size:
+            b2 = cand
+            break
+    assert len(b2) == st1.st_size
+    with target.open('r+b') as fh:
+        fh.seek(0); fh.write(b2); fh.truncate()
+    os.utime(target, ns=(st1.st_atime_ns, st1.st_mtime_ns))
+    thumb2, _ = server.read_image(rel, max_width=320)
+    full2, _ = server.read_image(rel)
+    assert thumb2 != thumb1 and full2 != full1 and full2 == b2
+
+    # 同一文件内容未再改变时，二次读取命中摘要缓存而不重新解码像素
+    open_calls = 0
+    orig_open = Image.open
+    def spy_open(*args, **kwargs):
+        nonlocal open_calls
+        open_calls += 1
+        return orig_open(*args, **kwargs)
+    monkeypatch.setattr(server_module.Image, 'open', spy_open)
+    thumb2_again, _ = server.read_image(rel, max_width=320)
+    assert thumb2_again == thumb2 and open_calls == 0
+
+
+def test_server_read_image_concurrent_format_swap_does_not_poison_thumb_digest_cache(server, monkeypatch):
+    import io
+    rel = '1234567890123/主图1x1/race_swap.jpg'
+    target = server.workspace.root / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    Image.new('RGB', (120, 120), 'red').save(target, format='JPEG')
+    # 预热 _verified_images，使后续请求以 JPEG 进入 verified 命中路径
+    raw_full, mime_full = server.read_image(rel)
+    assert mime_full == 'image/jpeg' and raw_full.startswith(b'\xff\xd8')
+
+    png_buf = io.BytesIO()
+    Image.new('RGB', (120, 120), 'blue').save(png_buf, format='PNG')
+    png_bytes = png_buf.getvalue()
+
+    swapped = False
+    path_cls = type(target)
+    orig_read_bytes = path_cls.read_bytes
+
+    def racing_read_bytes(self):
+        nonlocal swapped
+        if not swapped and self == target:
+            swapped = True
+            target.write_bytes(png_bytes)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(path_cls, 'read_bytes', racing_read_bytes)
+    thumb1, mime1 = server.read_image(rel, max_width=320)
+    # 若曾把 PNG 字节标为 image/jpeg，这里会返回 PNG 头；正确实现必须转码或使用与字节一致的 MIME
+    assert mime1 == 'image/jpeg' and thumb1.startswith(b'\xff\xd8')
+    thumb2, mime2 = server.read_image(rel, max_width=320)
+    assert (thumb2, mime2) == (thumb1, mime1)
+
+
+def test_server_read_image_fullsize_concurrent_format_swap_updates_mime(server, monkeypatch):
+    import io
+    rel = '1234567890123/主图1x1/full_race.jpg'
+    target = server.workspace.root / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    Image.new('RGB', (120, 120), 'red').save(target, format='JPEG')
+    raw_full, mime_full = server.read_image(rel)
+    assert mime_full == 'image/jpeg' and raw_full.startswith(b'\xff\xd8')
+
+    png_buf = io.BytesIO()
+    Image.new('RGB', (120, 120), 'green').save(png_buf, format='PNG')
+    png_bytes = png_buf.getvalue()
+
+    swapped = False
+    path_cls = type(target)
+    orig_read_bytes = path_cls.read_bytes
+
+    def racing_full_read(self):
+        nonlocal swapped
+        if not swapped and self == target:
+            swapped = True
+            target.write_bytes(png_bytes)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(path_cls, 'read_bytes', racing_full_read)
+    raw_swapped, mime_swapped = server.read_image(rel)
+    assert raw_swapped == png_bytes and mime_swapped == 'image/png'

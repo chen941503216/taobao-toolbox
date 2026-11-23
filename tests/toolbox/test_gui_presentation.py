@@ -147,16 +147,64 @@ def test_confirmation_size_chart_does_not_call_two_data_files_two_pictures():
 def test_attention_rows_cover_module_hold_unresolved_and_pre_submit():
     modules = states(A, images_11="attention") + states(B) + states(C)
     modules[1].update(reason="平台要求补属性", platform_text="面料不能为空")
-    latest = [{"item_id": C, "status": "attention", "error_type": "login_expired", "reason": "登录过期", "platform_text": "请登录"}]
+    latest = [{"item_id": C, "status": "attention", "error_type": "login_expired", "submission_started": False, "reason": "登录过期", "platform_text": "请登录"}]
     pending = {B: {"expected_modules": {"video": "old"}, "reason": "上次提交未确认"}}
     rows = attention_rows([task(A), task(B), task(C)], modules, latest, pending)
     assert len(rows) == 3
     assert rows[0]["platform_text"] == "面料不能为空"
     assert rows[0]["modules"] == ["images_11"]
+    assert rows[0]["can_save"] is False
     assert rows[1]["unresolved"] and rows[1]["modules"] == ["video"]
     assert "先核查" in rows[1]["guidance"]
     assert rows[2]["pre_submit"] and "无需登记" in rows[2]["guidance"]
     assert rows[2]["values"] == (C, "链接级检查", "登录过期", "请登录")
+
+
+def test_attention_rows_marks_missing_submission_started_as_stage_unknown_and_uses_resolve_targets():
+    modules = states(A, images_11="attention", video="pending") + states(B)
+    latest = [{"item_id": B, "status": "attention", "error_type": "captcha", "run_id": "run-old", "reason": "历史验证码"}]
+    resolve_targets = {
+        A: {"run_id": "run-rejected", "source_run_id": "run-rejected", "module_names": ["images_11", "video"], "can_save": True},
+    }
+    rows = attention_rows([task(A), task(B)], modules, latest, unresolved={}, resolve_targets=resolve_targets)
+    assert len(rows) == 2
+    assert rows[0]["item_id"] == A
+    assert rows[0]["modules"] == ["images_11", "video"]
+    assert rows[0]["expected_modules"] == ["images_11", "video"]
+    assert rows[0]["source_run_id"] == "run-rejected"
+    assert rows[0]["can_save"] is True
+    assert rows[1]["item_id"] == B
+    assert rows[1]["pre_submit"] is False
+    assert rows[1]["stage_unknown"] is True
+    assert "请先到千牛核对" in rows[1]["guidance"]
+    assert "无需登记" not in rows[1]["guidance"]
+
+    # 即使同时存在待人工模块，缺 submission_started 时也不能关闭 stage_unknown 保护
+    rows_with_held = attention_rows(
+        [task(B)],
+        states(B, images_11="attention"),
+        [{"item_id": B, "status": "attention", "error_type": "captcha", "run_id": "run-old", "reason": "缺阶段"}],
+        unresolved={},
+    )
+    assert len(rows_with_held) == 1
+    assert rows_with_held[0]["pre_submit"] is False
+    assert rows_with_held[0]["stage_unknown"] is True
+    assert "请勿直接重跑或直接重置" in rows_with_held[0]["guidance"]
+
+    # 当权威快照明确传入空 unknown_stage={} 时，已核销的阶段未明历史告警不得由原始 latest 复活
+    assert attention_rows([task(B)], states(B), [{"item_id": B, "status": "attention", "error_type": "captcha", "run_id": "run-old"}], unresolved={}, unknown_stage={}) == []
+    assert filter_tasks([task(B)], states(B), [{"item_id": B, "status": "attention", "error_type": "captcha", "run_id": "run-old"}], mode="attention", unresolved={}, unknown_stage={}) == []
+    assert task_row(task(B), states(B), {"item_id": B, "status": "attention", "error_type": "captcha"}, stage_unknown=False)["tag"] != "attention"
+
+    # 提交前必填项中止进入 pre_submit；缺 submission_started 的历史必填项拒绝不能误归入 stage_unknown
+    pre_mand = [{"item_id": B, "status": "attention", "error_type": "mandatory_fields", "submission_started": False, "run_id": "run-pre-m", "reason": "风格为必填项", "platform_text": "风格为必填项"}]
+    rows_mand = attention_rows([task(B)], states(B), pre_mand, unresolved={}, unknown_stage={})
+    assert len(rows_mand) == 1
+    assert rows_mand[0]["pre_submit"] is True and rows_mand[0]["error_type"] == "mandatory_fields"
+    assert "补齐必填属性" in rows_mand[0]["guidance"]
+    legacy_mand = [{"item_id": B, "status": "attention", "error_type": "mandatory_fields", "submission_started": None, "run_id": "run-old-m", "reason": "旧必填拒收"}]
+    assert attention_rows([task(B)], states(B), legacy_mand, unresolved={}, unknown_stage={}) == []
+    assert attention_rows([task(B)], states(B), legacy_mand, unresolved={}) == []
 
 
 @pytest.mark.parametrize("action,kwargs,expected", [

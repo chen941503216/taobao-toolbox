@@ -4,8 +4,9 @@ from datetime import datetime
 import re
 from collections.abc import Mapping
 
+from toolbox.engine.driver import ATTENTION_KINDS
 from toolbox.engine.plan import PlanError, checked_plan, default_plan
-from toolbox.models import MODULE_LABELS, MODULE_ORDER, STATUS_LABELS
+from toolbox.models import MODULE_LABELS, MODULE_ORDER, STATUS_LABELS, parse_expected_modules
 
 MODE_LABELS = {"dry": "演练（不提交）", "confirm": "逐品确认", "auto": "自动"}
 NO_ENTRY_LABELS = {"skip_note": "跳过并备注", "abort_item": "中止这个链接"}
@@ -16,7 +17,8 @@ STATUS_COLORS = {"pending": "#43546B", "no_material": "#667085", "invalid": "#B4
 PRECHECK_LABELS = {"ready": "可做", "no_material": "无素材", "invalid": "不合格"}
 RESULT_LABELS = dict(STATUS_LABELS, dry="演练通过（未保存）", completed="批次结束",
                      stopped="已停止", running="运行中")
-PRE_SUBMIT_KINDS = {"captcha", "slider", "login_expired", "account_mismatch", "attention"}
+STAGE_UNKNOWN_KINDS = set(ATTENTION_KINDS)
+PRE_SUBMIT_KINDS = set(ATTENTION_KINDS) | {"mandatory_fields"}
 ATTENTION_HELP = (
     "登记核查结论：先核对上次提交的内容，再选择“已保存”或“未保存”。已保存会将上次提交涉及的模块记为完成；"
     "未保存会把它们退回待办。\n"
@@ -250,18 +252,26 @@ def _latest_index(latest_items):
 
 
 def _pre_submit_attention(latest):
-    return (latest.get("status") == "attention" and not latest.get("submission_started")
+    return (isinstance(latest, Mapping) and latest.get("status") == "attention"
+            and latest.get("submission_started") is False
             and latest.get("error_type") in PRE_SUBMIT_KINDS)
 
 
-def task_row(task, modules, latest=None):
+def _unknown_stage_attention(latest):
+    return (isinstance(latest, Mapping) and latest.get("status") == "attention"
+            and latest.get("submission_started") is None
+            and latest.get("error_type") in STAGE_UNKNOWN_KINDS)
+
+
+def task_row(task, modules, latest=None, *, stage_unknown=None):
     """返回 Treeview 所需文字和行颜色标签；七个模块始终按固定顺序。"""
     item_id = _get(task, "item_id")
     index = _module_index(modules)
     latest = latest or {}
     states = {module: index.get((item_id, module), index.get(("", module), {})).get("status", "pending")
               for module in MODULE_ORDER}
-    if "attention" in states.values() or _pre_submit_attention(latest):
+    latest_unknown = _unknown_stage_attention(latest) if stage_unknown is None else bool(stage_unknown)
+    if "attention" in states.values() or _pre_submit_attention(latest) or latest_unknown:
         tag = "attention"
     elif any(status in ("failed", "invalid") for status in states.values()) or latest.get("status") in ("failed", "invalid"):
         tag = "failed"
@@ -276,17 +286,22 @@ def task_row(task, modules, latest=None):
             "values": (item_id, _get(task, "note", "")) + tuple(STATUS_LABELS.get(states[m], states[m]) for m in MODULE_ORDER) + (result,)}
 
 
-def filter_tasks(tasks, modules, latest_items=(), mode="all", unresolved=None):
+def filter_tasks(tasks, modules, latest_items=(), mode="all", unresolved=None, unknown_stage=None):
     if mode not in FILTER_LABELS:
         raise ValueError("未知筛选条件：" + str(mode))
     latest = _latest_index(latest_items)
     unresolved = unresolved or {}
+    unknown_stage_explicit = unknown_stage is not None
+    unknown_stage_map = unknown_stage or {}
     output = []
     for task in tasks:
         item_id = _get(task, "item_id")
-        row = task_row(task, modules, latest.get(item_id))
+        current_latest = latest.get(item_id, {})
+        is_unknown_stage = (item_id in unknown_stage_map) if unknown_stage_explicit else _unknown_stage_attention(current_latest)
+        row = task_row(task, modules, current_latest, stage_unknown=is_unknown_stage)
         states = row["statuses"].values()
-        held = item_id in unresolved or "attention" in states or _pre_submit_attention(latest.get(item_id, {}))
+        held = (item_id in unresolved or is_unknown_stage or "attention" in states
+                or _pre_submit_attention(current_latest))
         failed = any(s in ("failed", "invalid") for s in states) or latest.get(item_id, {}).get("status") in ("failed", "invalid")
         unfinished = held or any(s not in ("done", "no_material", "skipped") for s in states)
         if mode == "all" or {"failed": failed, "attention": held, "unfinished": unfinished}.get(mode):
@@ -569,9 +584,27 @@ def confirmation_text(evidence):
     return "\n".join(lines)
 
 
-def attention_rows(tasks, modules, latest_items=(), unresolved=None):
+def _expected_module_names(pending):
+    raw = (pending or {}).get("expected_modules") if isinstance(pending, Mapping) else None
+    if isinstance(raw, Mapping):
+        return set(raw)
+    if isinstance(raw, (list, tuple, set)):
+        found = set()
+        for entry in raw:
+            if isinstance(entry, Mapping) and entry.get("module"):
+                found.add(entry["module"])
+            elif isinstance(entry, str):
+                found.add(entry)
+        return found
+    return set()
+
+
+def attention_rows(tasks, modules, latest_items=(), unresolved=None, resolve_targets=None, unknown_stage=None):
     latest = _latest_index(latest_items)
     unresolved = unresolved or {}
+    resolve_targets = resolve_targets or {}
+    unknown_stage_explicit = unknown_stage is not None
+    unknown_stage_map = unknown_stage or {}
     index = _module_index(modules)
     result = []
     for task in tasks:
@@ -580,23 +613,64 @@ def attention_rows(tasks, modules, latest_items=(), unresolved=None):
                 if index.get((item_id, m), {}).get("status") == "attention"]
         current = latest.get(item_id, {})
         pending = unresolved.get(item_id)
-        if not held and pending is None and not _pre_submit_attention(current):
+        unknown_entry = unknown_stage_map.get(item_id)
+        target = resolve_targets.get(item_id)
+        target_stage_unknown = bool(isinstance(target, Mapping) and target.get("stage_unknown"))
+        pre_submit_latest = _pre_submit_attention(current)
+        if unknown_stage_explicit:
+            unknown_latest = bool(unknown_entry is not None or target_stage_unknown)
+        else:
+            unknown_latest = bool(target_stage_unknown or _unknown_stage_attention(current))
+        if not held and pending is None and not pre_submit_latest and not unknown_latest:
             continue
-        reason_rows = held or [pending or current]
+        reason_rows = held or [pending or unknown_entry or current]
         reasons = list(dict.fromkeys(str(row.get("reason", row.get("message", ""))) for row in reason_rows if row.get("reason") or row.get("message")))
         platform = list(dict.fromkeys(str(row["platform_text"]) for row in reason_rows if row.get("platform_text")))
         if not platform and current.get("platform_text"):
             platform = [str(current["platform_text"])]
         names = [row["module"] for row in held]
-        if pending:
-            names = [m for m in MODULE_ORDER if m in pending.get("expected_modules", {}) or m in names]
-        is_pre_submit = not held and pending is None
-        result.append({"item_id": item_id, "modules": names, "reason": "；".join(reasons),
+        if isinstance(target, Mapping):
+            expected_mods = set(target.get("module_names") or ())
+            target_modules = [m for m in MODULE_ORDER if m in expected_mods]
+            can_save = False if unknown_latest else bool(target.get("can_save") and target_modules)
+            source_run_id = target.get("run_id")
+        else:
+            parsed_mods, all_valid = parse_expected_modules(
+                (pending or {}).get("expected_modules") if isinstance(pending, Mapping) else None
+            )
+            expected_mods = {m["module"] for m in parsed_mods}
+            target_modules = [m for m in MODULE_ORDER if m in expected_mods] if expected_mods else list(names)
+            can_save = False if unknown_latest else bool(pending is not None and all_valid and expected_mods)
+            source_run_id = (
+                pending.get("run_id") if pending is not None else
+                unknown_entry.get("run_id") if isinstance(unknown_entry, Mapping) else
+                current.get("run_id")
+            )
+        if expected_mods:
+            names = [m for m in MODULE_ORDER if m in expected_mods or m in names]
+        is_pre_submit = not held and pending is None and not unknown_latest and pre_submit_latest
+        is_stage_unknown = pending is None and not is_pre_submit and unknown_latest
+        if is_pre_submit:
+            if current.get("error_type") == "mandatory_fields":
+                guidance = "提交前必填项未满足：先在千牛补齐必填属性或完成协议设置，再重新预检运行，无需登记结论或重置。"
+            else:
+                guidance = "提交前中止：处理现场后重新运行，无需登记结论或重置。"
+        elif is_stage_unknown:
+            guidance = "提交阶段未明（历史告警缺少阶段标记）：请先到千牛核对当前线上状态，确认后再处理，请勿直接重跑或直接重置。"
+        elif pending is not None:
+            guidance = "先核查上次提交结果，再登记已保存或未保存；未确认提交不能直接重置。"
+        else:
+            guidance = "核查后登记结论，或将指定模块重置为待办。"
+        result.append({"item_id": item_id, "modules": names,
+                       "expected_modules": target_modules,
+                       "can_save": can_save,
+                       "reason": "；".join(reasons),
                        "platform_text": "；".join(platform), "unresolved": pending is not None,
                        "pre_submit": is_pre_submit,
-                       "guidance": ("提交前中止：处理现场后重新运行，无需登记结论或重置。" if is_pre_submit else
-                                    "先核查上次提交结果，再登记已保存或未保存；未确认提交不能直接重置。" if pending is not None else
-                                    "核查后登记结论，或将指定模块重置为待办。"),
+                       "stage_unknown": is_stage_unknown,
+                       "error_type": current.get("error_type", ""),
+                       "source_run_id": source_run_id,
+                       "guidance": guidance,
                        "values": (item_id, "、".join(MODULE_LABELS[m] for m in names) or "链接级检查",
                                   "；".join(reasons), "；".join(platform))})
     return result

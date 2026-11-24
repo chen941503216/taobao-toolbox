@@ -5,13 +5,13 @@ const API = '/api/console/';
 const FILTERS = ['all', 'unfinished', 'attention', 'failed'];
 const RUN_SCOPES = ['all', 'unfinished', 'failed', 'selected'];
 const SHORT = ['3:4', '1:1', '长图', '视频', '详情', 'SKU', '尺码'];
-const CAPABILITIES = {verified: '已验证', authorized: '已授权', dry: '仅演练', unavailable: '未接入'};
+const CAPABILITIES = {verified: '已实店验证', authorized: '可运行 · 未实店验证', dry: '仅可演练', unavailable: '未接入'};
 const FIELD_IDS = {name: 'plan-name', run_mode: 'run-mode', no_entry: 'no-entry', smart_discount: 'smart-discount'};
 const ADVANCED = {
   gap_min: '链接最小间隔（秒）', gap_max: '链接最大间隔（秒）',
   batch_gap_min: '批次最小间隔（秒）', batch_gap_max: '批次最大间隔（秒）',
   items_per_batch: '每批数量', daily_limit: '每日上限',
-  stop_after_consecutive_failures: '连续失败停批阈值', max_attempts: '最多尝试次数',
+  stop_after_consecutive_failures: '连续失败多少次后停止本批（需重新检查再开跑）', max_attempts: '最多尝试次数',
   backoff_seconds: '重试等待（秒，逗号分隔）',
 };
 let state, receipt, cursor = 0, taskFilter = 'all', rootDirty = false;
@@ -39,6 +39,14 @@ function checked(id) { return $(id).checked; }
 function value(id) { return $(id).value; }
 function disabled(id, off) { $(id).disabled = Boolean(off); }
 
+function webMessage(text) {
+  return String(text ?? '').replaceAll('重新预检', '重新检查素材').replaceAll('预检页', '第②步')
+    .replaceAll('预检结果', '素材检查结果').replaceAll('预检', '检查素材')
+    .replaceAll('回读', '保存后复查').replaceAll('熔断', '停止本批').replaceAll('停批', '停止本批')
+    .replaceAll('缺入口策略', '页面上找不到这个功能时').replaceAll('review_identity', '审核稿版本')
+    .replaceAll('source_run_id', '来源批次');
+}
+
 function notice(text, isError = false) {
   put('notice', text);
   visible('notice', Boolean(text));
@@ -51,8 +59,8 @@ function dialogError(text) {
 }
 
 function showError(error) {
-  if ($('dialog').open && !$('decision-dialog').open) dialogError(error.message);
-  else notice(error.message, true);
+  if ($('dialog').open && !$('decision-dialog').open) dialogError(webMessage(error.message));
+  else notice(webMessage(error.message), true);
 }
 
 async function perform(action) {
@@ -116,7 +124,23 @@ async function get(path) {
   return body;
 }
 
+let pendingWrites = 0;
+function protectWrite(event) {
+  event.preventDefault();
+  event.returnValue = '';
+}
+
 async function send(action, payload = {}) {
+  const protectedWrite = ['save_review', 'invalidate_review', 'start', 'resolve', 'reset'].includes(action) ||
+    (action === 'note' && Boolean(payload.source_run_id));
+  if (protectedWrite && ++pendingWrites === 1) window.addEventListener('beforeunload', protectWrite);
+  try { return await post(action, payload); }
+  finally {
+    if (protectedWrite && --pendingWrites === 0) window.removeEventListener('beforeunload', protectWrite);
+  }
+}
+
+async function post(action, payload = {}) {
   if (!state) throw new Error('主控台正在连接本地后台，请稍候。');
   const result = await fetch(API + action, {
     method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json', 'X-Console-Token': state.csrf_token},
@@ -128,7 +152,7 @@ async function send(action, payload = {}) {
 }
 
 function changeStep(step) {
-  if (step === 3 && !canStart() && !state?.running && !state?.last_run_result && !state?.latest_attention) return;
+  if (step === 3 && !canStart() && !busy() && !state?.last_run_result && !state?.latest_attention) return;
   for (let index = 1; index <= 3; index++) {
     toggleActive('step-' + index, index === step);
     visible('panel-' + index, index === step);
@@ -153,21 +177,21 @@ function syncControls() {
   }
   disabled('mode-fake', offline || running || !isReal());
   disabled('mode-real', offline || running || isReal());
-  disabled('scan', offline || running || !currentRoot());
-  disabled('open-organizer', offline || running || !currentRoot());
-  disabled('save-root', offline || running || !rootDirty || !currentRoot());
+  disabled('scan', offline || running || rootDirty || !currentRoot());
+  disabled('open-organizer', offline || running || rootDirty || !currentRoot());
+  disabled('empty-scan', offline || running || rootDirty || !currentRoot());
+  disabled('empty-organize', offline || running || rootDirty || !currentRoot());
   disabled('task-delete', offline || running || !selected.size);
   disabled('pending-review-open', offline || running);
   disabled('precheck', offline || running || checkRequest || rootDirty || reviewing);
   disabled('start', !receiptReady);
-  disabled('next-run', !receiptReady);
   disabled('step-3', !receiptReady && !running && !state?.last_run_result && !state?.latest_attention);
   disabled('pause', !state?.running || state.paused);
   disabled('resume', !state?.running || !state.paused);
   disabled('stop', !state?.running);
   put('scope-selected-label', '仅已勾选 ' + selected.size + ' 项');
   put('selection-summary', '已勾选 ' + selected.size + ' 项');
-  put('step-plan-summary', receipt ? '已预检 · 可运行 ' + receipt.summary.runnable + ' 项' : '检查素材和运行范围');
+  put('step-plan-summary', receipt ? '已检查 · 可运行 ' + receipt.summary.runnable + ' 项' : '检查素材和运行范围');
 }
 
 function filteredTasks() {
@@ -206,7 +230,10 @@ function dots(row) {
 function renderTasks() {
   const rows = filteredTasks();
   visible('task-empty', !rows.length);
-  put('task-empty', state?.tasks.length ? '没有符合当前筛选条件的任务。' : '暂无任务。扫描素材目录、导入任务表或手动添加。');
+  const found = !rootDirty && !state.tasks.length && state.ready_folder_count > 0;
+  visible('empty-actions', found);
+  put('empty-text', found ? '发现 ' + state.ready_folder_count + ' 个符合「宝贝ID」或「宝贝ID_备注」命名规则的目录' :
+    state.tasks.length ? '没有符合当前筛选条件的任务。' : '暂无任务。选择素材根目录后，可打开整理台整理或读取已有款。');
   $('tasks').replaceChildren(...rows.map(row => {
     const mark = control('select-' + row.item_id, '', 'checkbox');
     mark.checked = selected.has(row.item_id);
@@ -221,7 +248,7 @@ function renderTasks() {
       append(node('td'), mark),
       append(node('td'), node('strong', row.item_id, 'item-id'), note),
       append(node('td'), dots(row)),
-      append(node('td'), node('span', row.values.at(-1), resultClass)),
+      append(node('td'), node('span', webMessage(row.values.at(-1)), resultClass)),
       append(node('td'), append(node('div', undefined, 'actions'), organize, review,
         button('详情', () => taskDetail(row.item_id)), button('备注', () => editNote(row)))));
   }));
@@ -239,6 +266,8 @@ function renderHeader(resetRoot) {
   visible('real-shop', isReal());
   visible('simulation', !isReal());
   visible('scenario-area', !isReal());
+  put('dry-option', isReal() ? '演练（会预传素材、可能留草稿，不提交商品）' : '演练（不提交）');
+  put('start', isReal() ? '确认并开始（先只读自检）' : '确认并开始');
   put('simulation', info.identity.banner);
   toggleActive('mode-fake', !isReal());
   toggleActive('mode-real', isReal());
@@ -254,6 +283,15 @@ function renderHeader(resetRoot) {
   options($('plans'), [['', '已保存方案'], ...state.plans.map(name => [name, name])]);
 }
 
+function capabilityBadge(key) {
+  const status = state.capabilities.modules[key] || 'unavailable';
+  const badge = node('small', CAPABILITIES[status], 'capability ' + status);
+  if (status === 'authorized') {
+    badge.title = '已允许提交，但尚无真实保存与回读证据，建议先逐品确认小批试跑';
+  }
+  return badge;
+}
+
 function renderPlan(form) {
   for (const [key, id] of Object.entries(FIELD_IDS)) $(id).value = form[key] ?? '';
   for (const key of Object.keys(ADVANCED)) $('adv-' + key).value = form[key] ?? '';
@@ -265,7 +303,7 @@ function renderPlan(form) {
     input.disabled = isReal() && status === 'unavailable';
     input.addEventListener('change', planChanged);
     return append(label, input, node('strong', state.module_labels[key]),
-      node('small', isReal() ? CAPABILITIES[status] : '模拟可用'));
+      capabilityBadge(key));
   }));
   $('confirm-auto').checked = false;
   updatePlanHints();
@@ -303,21 +341,50 @@ function invalidate() {
   if (state) state.precheck_token = null;
   draftRevision++;
   $('precheck-seen').checked = false;
+  $('confirm-auto').checked = false;
   renderPrecheck();
   syncControls();
 }
 
+function duration(seconds) {
+  const value = Math.ceil(seconds);
+  if (value < 60) return value + ' 秒';
+  return Math.floor(value / 60) + ' 分 ' + (value % 60) + ' 秒';
+}
+
+function renderStartCard() {
+  // Badges describe real-store evidence in both modes; the simulation banner names the active driver.
+  const info = state.mode_info;
+  const mode = {confirm: '逐品确认（推荐）', dry: isReal() ? '演练（会预传素材、可能留草稿，不提交商品）' : '演练（不提交）', auto: '自动（无人值守提交）'};
+  const summary = receipt.summary;
+  $('start-context').replaceChildren(
+    node('p', (isReal() ? '真实店铺' : '模拟练习') + ' · ' + (info.shop?.display_name || info.active_shop_id) +
+      ' · ' + (info.shop?.bound_shop_name || '首次自检后绑定')),
+    node('p', '可运行 ' + summary.runnable + ' · 会跳过 ' + summary.skipped + ' · 不合格 ' + summary.invalid),
+    node('p', mode[value('run-mode')] + ' · 店铺智能优惠：' + (value('smart-discount') === 'enable' ? '开启智能优惠' : '放弃机会')));
+  $('start-modules').replaceChildren(...state.module_order.filter(key => checked('module-' + key)).map(key =>
+    append(node('span', state.module_labels[key] + ' '), capabilityBadge(key))));
+  const e = receipt.estimate;
+  if (!e) { put('estimate-text', '暂无耗时估算'); return; }
+  const basis = e.estimated ? '按启用模块数估算' : '按同类历史 ' + e.sample_count + ' 项的处理时长中位数';
+  put('estimate-text', (isReal() ? '' : '模拟模式极速运行，以下为按当前节奏换算的真实参考耗时。') +
+    '预计耗时 ' + e.seconds.map(duration).join(' 至 ') + '（' + basis + '，每品 ' + e.per_item_range.join('–') + ' 秒）。' +
+    (e.truncated ? '达到每日上限（' + e.daily_limit + '）后停止本批。' : ''));
+}
+
 function renderPrecheck() {
+  visible('start-card', Boolean(receipt));
+  if (receipt) renderStartCard();
   visible('precheck-seen-label', Boolean(receipt));
   const blocked = Boolean(receipt && !receipt.summary.runnable);
   visible('precheck-blocked', blocked);
   put('precheck-blocked', blocked ? (receipt.summary.total
-    ? '本次没有可运行链接（已全部完成或存在不合格项），请检查预检结果。'
+    ? '本次没有可运行链接（已全部完成或存在不合格项），请查看素材检查结果。'
     : '所选范围没有任务。') : '');
   $('precheck-summary').replaceChildren();
   $('precheck-groups').replaceChildren();
   if (!receipt) {
-    put('precheck-summary', rootDirty ? '请先应用素材根目录或扫描目录，再执行预检。' : '尚无适用于当前方案和范围的预检结果。');
+    put('precheck-summary', rootDirty ? '请先保存素材根目录，再检查素材。' : '尚无适用于当前方案和范围的检查结果。');
     return;
   }
   const labels = {runnable: '可以跑', skipped: '会跳过', invalid: '不合格'};
@@ -332,20 +399,26 @@ function renderPrecheck() {
     const task = state.tasks.find(row => row.item_id === group.item_id);
     const modules = node('ul');
     for (const child of group.children) {
-      const row = node('li', child.text + ' · ' + child.values.slice(1).filter(Boolean).join(' · '));
+      const row = node('li', webMessage(child.text + ' · ' + child.values.slice(1).filter(Boolean).join(' · ')));
       if (task && child.tag !== 'done') {
         row.appendChild(button(child.module === 'size_chart' ? '尺码审核' : '整理', () =>
           child.module === 'size_chart' ? openReview([task.item_id]) : openOrganizer(task, child.module)));
       }
       modules.appendChild(row);
     }
-    return append(detail, node('summary', [group.item_id, ...group.values].filter(Boolean).join(' · ')), modules);
+    return append(detail, node('summary', webMessage([group.item_id, ...group.values].filter(Boolean).join(' · '))), modules);
   }));
 }
 
 function renderPending() {
   visible('pending-review', pendingIds.length > 0);
-  put('pending-review-text', pendingIds.length + ' 项尺码表待人工审核。核对通过后才可上传。');
+  const task = state?.tasks.find(row => row.item_id === pendingIds[0]);
+  const folder = task?.material_dir.replaceAll('\\', '/').replace(/\/$/, '') || '';
+  const root = currentRoot().replaceAll('\\', '/').replace(/\/$/, '');
+  const separate = folder && folder.substring(0, folder.lastIndexOf('/')) !== root;
+  put('pending-review-text', pendingIds.length + ' 项尺码表待审核。' +
+    (separate ? '将切到该款所在上级目录，定位到对应尺码表。' : '去整理台逐格核对后保存。'));
+  put('pending-review-open', '去整理台审核（' + pendingIds.length + '）');
   syncControls();
 }
 
@@ -355,6 +428,27 @@ async function refreshPending() {
   if (state.space_key.join('|') !== space || result.space_key.join('|') !== space) return;
   pendingIds = result.item_ids;
   renderPending();
+}
+
+function runEtaText(runtime) {
+  if (runtime.paused) return '已暂停，继续后重新计算预计完成时间';
+  if (runtime.active_selfcheck_confirmation || runtime.active_item_confirmation) {
+    return '等待人工确认，确认后重新计算预计完成时间';
+  }
+  const {remaining_seconds: remaining, eta_range_ms: eta, overrun} = runtime.progress;
+  if (!remaining) return '预计剩余 / 预计完成时间（本机时间）将在开始后显示';
+  if (!runtime.running) return '本批已结束';
+  const now = Date.now();
+  if (overrun || (eta && eta[1] <= now)) return '当前链接处理中，用时已超过初始估算，请耐心等待';
+  let completion = '开始处理链接后显示预计完成时间（本机时间）';
+  if (remaining[1] === 0) return completion;
+  const upperOnly = remaining[0] === 0 || (eta && eta[0] <= now);
+  const durationText = upperOnly ? duration(remaining[1]) + '以内' : remaining.map(duration).join(' 至 ');
+  if (eta) {
+    const localTime = ms => new Date(ms).toLocaleTimeString();
+    completion = '预计完成时间（本机时间）' + (upperOnly ? localTime(eta[1]) + ' 前' : eta.map(localTime).join(' 至 '));
+  }
+  return (isReal() ? '' : '按真实节奏换算 · ') + '预计剩余 ' + durationText + ' · ' + completion;
 }
 
 function applyRuntime(runtime) {
@@ -369,20 +463,21 @@ function applyRuntime(runtime) {
     invalidate();
     changeStep(3);
   }
-  put('run-status', runtime.status_text);
+  put('run-status', webMessage(runtime.status_text));
   put('step-run-summary', runtime.running ? (runtime.paused ? '已暂停' : '正在运行') : runtime.stopped ? '本批已停止' : runtime.last_run_result ? '本批已结束' : '等待开始');
   const progress = runtime.progress;
   $('run-progress').max = Math.max(1, progress.total);
   $('run-progress').value = runtime.last_run_result && !runtime.stopped ? progress.total : progress.processed;
   put('progress-count', progress.total ? progress.processed + ' / ' + progress.total : '');
-  put('progress-label', [progress.item_id, progress.module].filter(Boolean).join(' · ') || runtime.status_text);
+  put('progress-label', [progress.item_id, progress.module].filter(Boolean).join(' · ') || webMessage(runtime.status_text));
+  put('run-eta', runEtaText(runtime));
   const wait = runtime.wait_state;
   visible('wait-area', wait.active);
   put('wait-label', wait.action_label + (wait.remaining_seconds == null ? '' : ' · ' + Math.ceil(wait.remaining_seconds) + ' 秒'));
   $('wait-progress').max = Math.max(1, wait.total_seconds || 1);
   $('wait-progress').value = wait.remaining_seconds || 0;
   visible('batch-alert', Boolean(runtime.attention_message));
-  put('batch-alert-text', runtime.attention_message);
+  put('batch-alert-text', webMessage(runtime.attention_message));
   const batchAttention = state.attention_rows.some(row => row.item_id === runtime.latest_attention?.item_id ||
     (row.source_run_id === runtime.progress.run_id && (row.unresolved || row.stage_unknown)));
   visible('batch-attention', Boolean(runtime.attention_message) && batchAttention);
@@ -399,7 +494,7 @@ function renderResult() {
   visible('result-banner', Boolean(result));
   if (!result) return;
   $('result-banner').classList.toggle('warning', state.stopped);
-  put('result-text', result.text);
+  put('result-text', webMessage(result.text));
   const run = state.runs.find(row => row.run_id === result.run_id);
   if ($('result-actions').dataset.run === (run?.visual_url || '') + (run?.xlsx_url || '') + (result.run_id || '')) return;
   $('result-actions').dataset.run = (run?.visual_url || '') + (run?.xlsx_url || '') + (result.run_id || '');
@@ -412,9 +507,10 @@ function renderResult() {
 function applyState(next) {
   const first = !state;
   const spaceChanged = first || next.space_key.join('|') !== state.space_key.join('|');
+  const capabilitiesChanged = !first && JSON.stringify(state.capabilities) !== JSON.stringify(next.capabilities);
   const nextRuntime = Object.fromEntries(['running', 'paused', 'stopped', 'wait_state',
     'active_selfcheck_confirmation', 'active_item_confirmation', 'latest_attention',
-    'attention_message', 'last_run_result', 'status_text', 'progress', 'cursor', 'runtime_space_key'].map(key => [key, next[key]]));
+    'attention_message', 'last_run_result', 'status_text', 'batch', 'progress', 'cursor', 'runtime_space_key'].map(key => [key, next[key]]));
   if (first) state = {...next, running: false};
   else {
     for (const [key, value] of Object.entries(next)) if (!(key in nextRuntime)) state[key] = value;
@@ -426,12 +522,22 @@ function applyState(next) {
     for (const filter of FILTERS) toggleActive('filter-' + filter, filter === 'all');
     rootDirty = false;
     invalidate();
-    renderPlan(state.plan_form);
+    for (const scope of RUN_SCOPES) $('scope-' + scope).checked = scope === 'unfinished';
+    if (next.running && next.batch) {
+      for (const scope of RUN_SCOPES) $('scope-' + scope).checked = scope === next.batch.scope;
+      for (const id of next.batch.selected_ids) selected.add(id);
+    }
+    renderPlan(next.running && next.batch?.form ? next.batch.form : state.plan_form);
     if (!first) {
       closeDialog();
       $('log-list').replaceChildren();
     }
   } else {
+    if (capabilitiesChanged) {
+      const form = readForm();
+      invalidate();
+      renderPlan(form);
+    }
     const ids = new Set(state.tasks.map(row => row.item_id));
     for (const id of selected) if (!ids.has(id)) selected.delete(id);
     if (receipt && receipt.token !== state.precheck_token) invalidate();
@@ -440,6 +546,14 @@ function applyState(next) {
   applyRuntime(nextRuntime);
   renderTasks();
   renderPending();
+  if (first) {
+    const sync = /^#synced=(\d+)&pending=(\d+)$/.exec(location.hash);
+    if (sync) {
+      changeStep(2);
+      notice('已同步 ' + sync[1] + ' 个任务。待审尺码表 ' + sync[2] + ' 个。');
+      window.history.replaceState(null, '', '/console');
+    }
+  }
   if (spaceChanged || first) perform(refreshPending);
 }
 
@@ -460,10 +574,9 @@ async function poll() {
     for (const event of result.events) {
       if (event.type === 'run_accepted' || event.type === 'mode_changed' || event.type === 'shops_changed') $('log-list').replaceChildren();
       if (event.type === 'organizer_synced' || event.type === 'organizer_mutated') {
-        invalidate();
         pendingNeeded = true;
       }
-      for (const line of event.text || []) $('log-list').appendChild(node('div', line));
+      for (const line of event.text || []) $('log-list').appendChild(node('div', webMessage(line)));
       refreshNeeded ||= event.refresh;
     }
     while ($('log-list').childNodes.length > 500) $('log-list').firstChild.remove();
@@ -473,7 +586,7 @@ async function poll() {
     else applyRuntime(await get('state?runtime=1'));
     if (pendingNeeded) perform(refreshPending);
   } catch (error) {
-    notice(error.message, true);
+    notice(webMessage(error.message), true);
   } finally {
     loading = false;
   }
@@ -509,10 +622,18 @@ function renderDecision() {
   decisionSent = false;
   put('decision-title', selfcheck ? '真实模式 · 确认店铺及只读自检' :
     (isReal() ? '逐品确认 · 真实店铺' : '逐品确认 · 模拟练习'));
-  put('decision-text', pending.text);
+  const evidence = pending.evidence || {};
+  const skipped = (evidence.modules || []).filter(row => row.entry === false).map(row => state.module_labels[row.module]);
+  const highlights = [];
+  if (selfcheck && evidence.shop && !evidence.shop.bound_shop_name)
+    highlights.push('首次绑定店铺提醒：确认后将本空间绑定到「' + evidence.shop_name + '」。');
+  if (selfcheck && skipped.length) highlights.push('自检发现以下模块没有入口，将跳过：' + skipped.join('、'));
+  put('selfcheck-highlights', highlights.join('\n'));
+  visible('selfcheck-highlights', Boolean(highlights.length));
+  put('decision-text', webMessage(pending.text));
   put('decision-chart', pending.chart_preview || '');
   visible('decision-chart', Boolean(pending.chart_preview));
-  put('decision-error', pending.chart_error || '');
+  put('decision-error', webMessage(pending.chart_error));
   visible('decision-error', Boolean(pending.chart_error));
   put('decision-reject', selfcheck ? '取消，不运行' : '跳过本链接');
   put('decision-accept', selfcheck ? '确认店铺，开始本批运行' : '确认提交');
@@ -539,7 +660,7 @@ async function answerDecision(decision) {
   } catch (error) {
     if (currentDecision?.pending.request_id !== pending.request_id) return;
     decisionSent = false;
-    put('decision-error', error.message);
+    put('decision-error', webMessage(error.message));
     visible('decision-error', true);
     disabled('decision-accept', Boolean(pending.chart_error));
     disabled('decision-reject', false);
@@ -586,13 +707,29 @@ async function pick(kind, purpose) {
 function rootChanged() {
   rootDirty = currentRoot() !== (state?.settings.material_root || '');
   invalidate();
+  renderTasks();
 }
 
+let savingRoot = false;
 async function applyRoot() {
-  await send('settings_save', {settings: {material_root: currentRoot()}});
-  rootDirty = false;
-  await refresh();
-  notice('已应用素材根目录。请重新预检。');
+  if (!rootDirty || savingRoot || busy() || !currentRoot()) return;
+  const space = state.space_key.join('|');
+  savingRoot = true;
+  try {
+    const path = currentRoot();
+    const saved = await send('settings_save', {settings: {material_root: path}});
+    if (space !== state.space_key.join('|')) return;
+    state.settings.material_root = saved.material_root;
+    state.ready_folder_count = saved.ready_folder_count;
+    if (currentRoot() === path) {
+      $('material-root').value = saved.material_root;
+      rootDirty = false;
+      notice('素材根目录已保存。');
+    }
+    renderTasks();
+    syncControls();
+  } finally { savingRoot = false; }
+  if (rootDirty && space === state.space_key.join('|') && document.activeElement !== $('material-root')) await applyRoot();
 }
 
 function taskForm(action, title, row) {
@@ -697,7 +834,7 @@ async function runPrecheck() {
   checkRequest = true;
   invalidate();
   const revision = draftRevision;
-  const scope = RUN_SCOPES.find(name => checked('scope-' + name)) || 'all';
+  const scope = RUN_SCOPES.find(name => checked('scope-' + name)) || 'unfinished';
   const selectedIds = scope === 'selected' ? Array.from(selected).sort() : [];
   try {
     if (scope === 'selected' && !selectedIds.length) throw new Error('请先勾选至少一个任务。');
@@ -721,7 +858,9 @@ async function startRun() {
   syncControls();
   try {
     await send('start', args);
+    notice('');
     awaitingRun = true;
+    changeStep(3);
     $('confirm-auto').checked = false;
     invalidate();
     await poll();
@@ -738,7 +877,7 @@ async function startRun() {
 function openAttention() {
   const rows = state.attention_rows;
   popup('待人工核查', rows.length ? rows.map(row => append(node('div', undefined, 'listing actions'),
-    node('strong', row.item_id, 'item-id'), node('span', row.guidance),
+    node('strong', row.item_id, 'item-id'), node('span', webMessage(row.guidance)),
     button('核查', () => attentionDialog(row.item_id)))) : [node('p', '当前没有待人工核查的任务。')]);
 }
 
@@ -746,57 +885,97 @@ function attentionDialog(itemId, reset = false) {
   const current = state.attention_rows.find(row => row.item_id === itemId);
   if (!current && !reset) return openAttention();
   const row = current || {expected_modules: [], item_id: itemId};
-  const reason = node('textarea');
-  reason.id = 'attention-reason';
-  reason.rows = 3;
-  const choice = node('select');
-  choice.id = 'attention-outcome';
-  const unresolved = Boolean(row.unresolved || row.stage_unknown);
-  const active = !busy() && !row.pre_submit;
-  const canReset = active && !unresolved;
-  const canResolve = active && Boolean(row.source_run_id);
-  options(choice, [['', '请选择核查结论'], ...(row.can_save && !row.stage_unknown ? [['saved', '已保存']] : []), ['not_saved', '未保存']]);
-  const controls = state.module_order.map(module => {
-    const check = control('reset-' + module, '', 'checkbox');
-    check.checked = row.expected_modules.includes(module);
-    return {module, check, label: append(node('label', undefined, 'module-card'), check, node('span', state.module_labels[module]))};
-  });
   const fields = [];
-  if (row.guidance) fields.push(node('p', row.guidance, 'warning-text'));
-  if (row.reason) fields.push(node('pre', row.reason));
+  const actions = [button('返回列表', openAttention)];
+  if (row.reason) fields.push(node('pre', webMessage(row.reason)));
   if (row.platform_text) fields.push(node('pre', row.platform_text));
   if (row.source_run_id) fields.push(node('p', '核查批次 · ' + row.source_run_id, 'muted'));
-  if (!active && !row.pre_submit) fields.push(node('p', '请等待批次结束后再处理。', 'warning-text'));
-  if (!row.pre_submit) {
-    fields.push(labelled('原因（必填）', reason));
-    if (reset) fields.push(append(node('div', undefined, 'module-grid'), ...controls.map(entry => entry.label)));
-    else if (canResolve) fields.push(labelled('核查结论', choice));
+  if (row.pre_submit) {
+    fields.unshift(node('h3', '已在浏览器处理好验证 / 登录 / 店铺了吗？'));
+    const recheck = button('已处理，按原范围重新检查', () => recheckOriginal(row), 'primary');
+    recheck.disabled = busy();
+    actions.push(recheck);
+  } else {
+    const unresolved = Boolean(row.unresolved || row.stage_unknown);
+    const canReset = !busy() && !unresolved;
+    const reason = node('textarea');
+    reason.id = 'attention-reason';
+    reason.rows = 2;
+    reason.placeholder = '填写亲眼看到的新旧内容、部分保存情况或重置原因';
+    fields.push(labelled('核查依据（必填）', reason));
+    if (reset && canReset) {
+      const inputs = state.module_order.map(key => {
+        const check = control('reset-' + key, '', 'checkbox');
+        check.checked = row.expected_modules.includes(key);
+        fields.push(labelled(state.module_labels[key], check));
+        return [key, check];
+      });
+      const modules = () => inputs.filter(([, check]) => check.checked).map(([key]) => key);
+      const save = button('重置所选模块', async () => {
+        if (!reason.value.trim() || !modules().length || busy()) return;
+        await send('reset', {item_id:itemId, reason:reason.value.trim(), modules:modules()});
+        invalidate(); await refresh(); openAttention();
+        notice('已将所选模块重置为待办。');
+      }, 'danger');
+      const update = () => { save.disabled = !reason.value.trim() || !modules().length; };
+      inputs.forEach(([, check]) => check.addEventListener('change', update));
+      reason.addEventListener('input', update);
+      update(); actions.push(save);
+    } else if (!reset) {
+      fields.unshift(node('h3', '请到千牛打开宝贝 ' + itemId + '，看到的是本次新内容吗？'),
+        button('复制 ID', async () => { await navigator.clipboard.writeText(itemId); notice('已复制宝贝 ID'); }));
+      const answers = node('div', undefined, 'answers');
+      const options = [['saved', '是，已全部保存'], ['not_saved', '不是，仍是旧内容'], ['note', '看不出来 / 部分是新的']];
+      const controls = [];
+      let posting = false;
+      const allowed = key => !posting && !busy() && reason.value.trim() && row.source_run_id &&
+        (key !== 'saved' || (row.can_save && !row.stage_unknown));
+      const update = () => controls.forEach(([key, el]) => { el.disabled = !allowed(key); });
+      for (const [key, label] of options) {
+        const answer = node('button', label);
+        answer.type = 'button'; answer.id = 'answer-' + key;
+        answer.addEventListener('click', () => perform(async () => {
+          if (!allowed(key)) return;
+          posting = true; update();
+          try {
+            const basis = reason.value.trim();
+            const source = {item_id:itemId, source_run_id:row.source_run_id};
+            if (key === 'note') await send('note', {...source, text:basis});
+            else await send('resolve', {...source, outcome:key, reason:basis});
+            invalidate(); await refresh(); openAttention();
+            notice(key === 'note' ? '已追加核查备注，该记录仍待人工。' : '已登记核查结论。');
+          } finally { posting = false; update(); }
+        }));
+        controls.push([key, answer]); answers.appendChild(answer);
+      }
+      fields.push(answers);
+      if (!row.can_save || row.stage_unknown) fields.push(node('p', row.save_blocked_reason ||
+        row.guidance || '本次记录缺少可核对的提交证据。', 'warning-text'));
+      if (!row.source_run_id) fields.push(node('p', '缺少来源批次，请刷新待人工列表。', 'warning-text'));
+      if (busy()) fields.push(node('p', '请等待当前批次结束后再登记。', 'warning-text'));
+      reason.addEventListener('input', update); update();
+      if (canReset) actions.push(button('仅重置指定模块', () => attentionDialog(itemId, true)));
+    } else fields.push(node('p', '请先完成本次提交结果核查，再重置指定模块。', 'warning-text'));
   }
-  const actions = [button('返回列表', openAttention)];
-  const submit = button(reset ? '重置所选模块' : '登记核查结论', async () => {
-    const payload = {item_id: itemId, reason: reason.value.trim()};
-    if (reset) payload.modules = controls.filter(entry => entry.check.checked).map(entry => entry.module);
-    else Object.assign(payload, {outcome: choice.value, source_run_id: row.source_run_id});
-    await send(reset ? 'reset' : 'resolve', payload);
-    invalidate();
-    await refresh();
-    openAttention();
-    notice(reset ? '已将所选模块重置为待办。' : '已登记核查结论。');
-  }, reset ? 'danger' : 'primary');
-  submit.id = reset ? 'attention-reset-save' : 'attention-resolve';
-  const update = () => {
-    submit.disabled = !reason.value.trim() || (reset
-      ? !canReset || !controls.some(entry => entry.check.checked)
-      : !canResolve || !choice.value);
-  };
-  reason.addEventListener('input', update);
-  choice.addEventListener('change', update);
-  controls.forEach(entry => entry.check.addEventListener('change', update));
-  if (reset ? canReset : canResolve) actions.push(submit);
-  if (!reset && canReset) actions.push(button('重置模块…', () => attentionDialog(itemId, true)));
-  if (row.pre_submit) actions.push(button('回到预检', () => { closeDialog(); invalidate(); changeStep(2); }, 'primary'));
-  update();
   popup((reset ? '重置模块 · ' : '核查 · ') + itemId, fields, actions);
+}
+
+async function recheckOriginal(row) {
+  closeDialog(); invalidate(); changeStep(2);
+  await refresh();
+  const latest = state.attention_rows.find(entry => entry.item_id === row.item_id);
+  if (!row.source_run_id || !latest?.pre_submit || latest.source_run_id !== row.source_run_id) {
+    throw new Error('来源批次已变化或缺失，请刷新待人工列表后核对。');
+  }
+  const scope = latest.original_scope;
+  const ids = latest.selected_ids;
+  if (!RUN_SCOPES.includes(scope) || (scope === 'selected' && (!Array.isArray(ids) || !ids.length ||
+      ids.some(id => !state.tasks.some(task => task.item_id === id))))) {
+    throw new Error('无法完整恢复来源批次的范围，请重新选择范围后检查素材。');
+  }
+  for (const key of RUN_SCOPES) $('scope-' + key).checked = scope === key;
+  if (scope === 'selected') { selected.clear(); ids.forEach(id => selected.add(id)); }
+  renderTasks(); await runPrecheck();
 }
 
 async function openReview(ids) {
@@ -937,6 +1116,7 @@ function settingsDialog() {
   connection.addEventListener('change', connectionHint);
   connectionHint();
   popup('环境与设置', [
+    node('p', '需要经典窗口时，在本机守护小窗点「切换为经典桌面窗口（备用）」。'),
     node('h3', '浏览器连接'), labelled('连接方式', connection), addressField,
     node('h3', 'Webhook 通知'), append(node('label'), enabled, node('span', '启用通知')),
     labelled('通知渠道', provider), labelled('Webhook 地址（已保存凭据脱敏）', webhook),
@@ -1023,7 +1203,6 @@ function bindControls() {
   listen('next-plan', 'click', () => changeStep(2));
   listen('back-tasks', 'click', () => changeStep(1));
   listen('back-plan', 'click', () => changeStep(2));
-  listen('next-run', 'click', () => changeStep(3));
   listen('search', 'input', renderTasks);
   listen('select-all', 'change', () => {
     const on = checked('select-all');
@@ -1047,9 +1226,14 @@ function bindControls() {
   listen('material-root', 'input', rootChanged);
   listen('pick-root', 'click', async () => {
     const path = await pick('directory');
-    if (path) { $('material-root').value = path; rootChanged(); }
+    if (path) { $('material-root').value = path; rootChanged(); await applyRoot(); }
   });
-  listen('save-root', 'click', applyRoot);
+  listen('material-root', 'blur', applyRoot);
+  listen('material-root', 'keydown', e => {
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); return applyRoot(); }
+  });
+  listen('empty-scan', 'click', () => $('scan').click());
+  listen('empty-organize', 'click', () => openOrganizer());
   listen('scan', 'click', async () => {
     disabled('scan', true);
     try {
@@ -1070,14 +1254,25 @@ function bindControls() {
   listen('task-import-path', 'click', pathImport);
   listen('task-upload', 'change', e => upload(e.target, 'import_upload'));
   listen('catalog-upload', 'change', e => upload(e.target, 'catalog_import_upload'));
-  listen('pending-review-open', 'click', () => openReview(pendingIds));
-  listen('presets', 'change', async () => {
-    if (value('presets')) { renderPlan((await send('plan_load', {preset: value('presets')})).form); planChanged(); }
+  listen('pending-review-open', 'click', () => {
+    const task = state.tasks.find(row => row.item_id === pendingIds[0]);
+    if (task) return openOrganizer(task, 'size_chart');
+    return refreshPending();
   });
-  listen('plan-load', 'click', async () => {
+  const loadPlan = async payload => {
+    invalidate();
+    const revision = draftRevision;
+    const panel = $('panel-2');
+    panel.inert = true;
+    try {
+      const result = await send('plan_load', payload);
+      if (revision === draftRevision) { renderPlan(result.form); planChanged(); }
+    } finally { panel.inert = false; }
+  };
+  listen('presets', 'change', () => value('presets') && loadPlan({preset:value('presets')}));
+  listen('plan-load', 'click', () => {
     if (!value('plans')) throw new Error('请先选择已保存的方案。');
-    renderPlan((await send('plan_load', {name: value('plans')})).form);
-    planChanged();
+    return loadPlan({name:value('plans')});
   });
   listen('plan-save', 'click', savePlan);
   for (const scope of RUN_SCOPES) listen('scope-' + scope, 'change', invalidate);

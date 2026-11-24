@@ -37,6 +37,7 @@ class Element {
   get firstChild() { return this.children[0]; }
   remove() { this.parentNode.children = this.parentNode.children.filter(node => node !== this); }
   addEventListener(name, callback) { (this.listeners[name] ||= []).push(callback); }
+  removeEventListener(name, fn) { this.listeners[name] = (this.listeners[name] || []).filter(listener => listener !== fn); }
   setAttribute(key, value) { this[key] = value; }
   showModal() { this.open = true; }
   close() { this.open = false; }
@@ -76,7 +77,7 @@ const shop = {shop_id: 'default', display_name: '默认店铺', bound_shop_name:
 const state = {version: '0.7.8', mode_info: {driver: 'fake', identity: {title: '主控台', tasks: hostile, banner: '模拟练习'},
   active_shop_id: shop.shop_id, shop_name: '', shop, shops: [shop]}, space_key: ['fake', 'default', '/fake'],
   csrf_token: 'csrf', settings: {material_root: '', browser: {connection: 'launch'}, notification: {provider: 'wecom'}},
-  capabilities: {modules: Object.fromEntries(modules.map(key => [key, key === 'video' ? 'unavailable' : 'verified']))},
+  capabilities: {modules: Object.fromEntries(modules.map(key => [key, key === 'video' ? 'unavailable' : key === 'detail' ? 'authorized' : 'verified']))},
   module_order: modules, module_labels: labels, preset_names: ['预设'], plans: [], tasks: [], runs: [], attention_rows: [],
   plan_form: form, precheck_token: null};
 let precheckSerial = 0, runnable = 1;
@@ -142,8 +143,7 @@ function respond(url, options) {
       return reply({accepted: true});
     case 'selfcheck_confirm':
       assert.deepEqual([body.request_id, body.confirmed], ['read-only-1', true]);
-      event('confirmation', {active_selfcheck_confirmation: null,
-        active_item_confirmation: {request_id: 'item-1', text: hostile, chart_preview: '尺寸 | 体重\nS | 90-100'}});
+      event('run_started', {active_selfcheck_confirmation: null});
       return reply({confirmed: true});
     case 'confirm':
       assert.deepEqual([body.request_id, body.decision], ['item-1', 'skip']);
@@ -162,8 +162,12 @@ function respond(url, options) {
       assert.equal(body.path, null);
       state.runs[0].xlsx_url = '/console/runs/run-report/report.xlsx';
       return reply({path: '/real/runs/run-report/report.xlsx'});
+    case 'note':
+      assert.equal(body.text, '已核对');
+      assert.equal(body.source_run_id, 'run-attention');
+      return reply({recorded:true});
     case 'resolve':
-      assert.deepEqual([body.item_id, body.source_run_id, body.outcome, body.reason], [id, 'run-attention', 'not_saved', '已核对']);
+      assert.deepEqual([body.item_id, body.source_run_id, body.outcome, body.reason], [id, 'run-attention', state.attention_rows[0].can_save ? 'saved' : 'not_saved', '已核对']);
       state.attention_rows = [];
       return reply({resolved: true});
     case 'review_candidates': return reply({candidates: [{item_id: id}]});
@@ -178,7 +182,9 @@ function respond(url, options) {
       assert.deepEqual(body.rows, [['S', '45-50']]);
       return reply({path: '/material/尺码表.json'});
     case 'env_check': return reply({text: hostile});
-    case 'settings_save': return reply(state.settings);
+    case 'settings_save':
+      Object.assign(state.settings, body.settings);
+      return reply({...state.settings, ready_folder_count:1});
     case 'open_organizer':
       assert.equal(body.item_id, id);
       return reply({url: '/#folder=' + id + '&item_id=' + id});
@@ -208,13 +214,13 @@ function mount() {
   const location = {hash: '', assign(url) { this.destination = url; }, replace(url) { this.destination = url; }};
   const context = vm.createContext({
     document: {getElementById: lookup, createElement: tag => new Element(tag)},
-    location, window: {confirm: () => true}, fetch: async (url, options = {}) => respond(url, options),
+    location, navigator:{clipboard:{writeText:async text => { location.copied = text; }}}, window: Object.assign(new Element('window'), {confirm: () => true}), fetch: async (url, options = {}) => respond(url, options),
     setTimeout: () => 0, clearTimeout() {}, setInterval() {},
   });
   vm.runInContext(js, context, {filename: 'console.js'});
   const poll = () => vm.runInContext('poll()', context);
   const refresh = () => vm.runInContext('refresh()', context);
-  return {lookup, button, poll, refresh, location};
+  return {lookup, button, poll, refresh, location, context};
 }
 
 async function input(view, id, value, event = 'input') {
@@ -238,21 +244,47 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   let view = mount();
   let $ = view.lookup;
   await flush();
+  assert.ok($('scope-unfinished').checked);
+  for (const action of ['save_review', 'start', 'resolve', 'reset', 'note']) {
+    const guarded = vm.runInContext(`(async () => {
+      const saved = fetch;
+      let finish;
+      fetch = () => new Promise(resolve => { finish = resolve; });
+      const request = send('${action}', {source_run_id:'test-source'});
+      const during = window.listeners.beforeunload.length;
+      finish({ok:true, json:async () => ({})});
+      await request;
+      fetch = saved;
+      return during === 1 && window.listeners.beforeunload.length === 0;
+    })()`, view.context);
+    assert.ok(await guarded, action);
+  }
   assert.equal($('task-identity').textContent, hostile);
   assert.ok($('panel-3').hidden);
   await $('pick-root').click();
   assert.match($('notice').textContent, /填写本机路径/);
   await input(view, 'material-root', '/tmp/material');
+  assert.ok($('precheck').disabled && $('scan').disabled);
+  await $('material-root').fire('blur');
+  assert.equal($('empty-actions').hidden, false);
+  assert.equal($('empty-text').textContent, '发现 1 个符合「宝贝ID」或「宝贝ID_备注」命名规则的目录');
+  assert.match($('adv-stop_after_consecutive_failures').parentNode.textContent, /连续失败多少次后停止本批（需重新检查再开跑）/);
+  assert.equal(vm.runInContext("webMessage('熔断 / 停批')", view.context), '停止本批 / 停止本批');
   await $('scan').click();
   assert.ok($('tasks').textContent.includes(hostile));
   await $('next-plan').click();
   assert.ok(!$('panel-2').hidden);
-  assert.ok($('next-run').disabled);
+  assert.ok($('start').disabled);
 
   await $('mode-real').click();
   assert.equal(requests.some(call => call.action === 'mode_switch'), false);
   await view.button('dialog-actions', '确认切换至真实店铺').click();
   assert.ok(!$('real-shop').hidden && $('scenario-area').hidden);
+  assert.ok($('scope-unfinished').checked);
+  assert.match($('module-grid').textContent, /已实店验证/);
+  const badge = $('module-detail').parentNode.children.at(-1);
+  assert.equal(badge.textContent, '可运行 · 未实店验证');
+  assert.match(badge.title, /建议先逐品确认小批试跑/);
   assert.ok($('module-video').disabled);
   await $('shop-create').click();
   await input(view, 'shop-display-name', hostile);
@@ -263,6 +295,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   await view.button('dialog-actions', '保存').click();
   assert.equal(state.mode_info.shop.display_name, '第二空间');
 
+  assert.ok($('scope-unfinished').checked);
   await $('next-plan').click();
   await check(view, 'scope-selected');
   await $('precheck').click();
@@ -273,39 +306,85 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   await $('precheck').click();
   assert.ok($('precheck-groups').textContent.includes(hostile));
   await check(view, 'precheck-seen');
-  assert.equal($('next-run').disabled, false);
+  assert.equal($('start').disabled, false);
   for (const scope of ['unfinished', 'failed', 'all', 'selected']) {
     await check(view, 'scope-' + scope);
-    assert.ok($('next-run').disabled);
+    assert.ok($('start').disabled);
     assert.equal($('precheck-seen').checked, false);
     await $('precheck').click();
     const payload = requests.at(-1).body;
     assert.equal(payload.scope, scope);
     assert.deepEqual(payload.selected_ids, scope === 'selected' ? [id] : []);
     await check(view, 'precheck-seen');
-    assert.equal($('next-run').disabled, false);
+    assert.equal($('start').disabled, false);
   }
+  await input(view, 'run-mode', 'auto', 'change');
+  await $('precheck').click();
+  await check(view, 'precheck-seen');
+  assert.ok($('start').disabled);
+  await check(view, 'confirm-auto');
+  assert.ok(!$('start').disabled);
+  await check(view, 'scope-all');
+  assert.ok($('start-card').hidden && !$('precheck-seen').checked && !$('confirm-auto').checked);
+  await input(view, 'run-mode', 'confirm', 'change');
   runnable = 0;
   await $('precheck').click();
   await check(view, 'precheck-seen');
-  assert.ok($('next-run').disabled && $('start').disabled && !$('precheck-blocked').hidden);
+  assert.ok($('start').disabled && !$('precheck-blocked').hidden);
   assert.match($('precheck-blocked').textContent, /没有可运行链接/);
   runnable = 1;
   await input(view, 'adv-gap_min', '91');
-  assert.equal($('next-run').disabled, true);
+  assert.equal($('start').disabled, true);
   await $('precheck').click();
   await check(view, 'precheck-seen');
-  await $('next-run').click();
+  assert.equal($('start-card').hidden, false);
   await $('start').click();
   assert.equal($('decision-dialog').open, true);
   assert.equal($('decision-stop').hidden, true);
+  const waitingForConfirmation = '等待人工确认，确认后重新计算预计完成时间';
+  assert.equal($('run-eta').textContent, waitingForConfirmation);
+  assert.equal($('decision-text').textContent, hostile);
+  await $('decision-accept').click();
+  assert.equal($('decision-dialog').open, false);
 
+  const now = Date.now();
+  const etaRange = [now + 100000, now + 110000];
+  const eta = etaRange.map(ms => new Date(ms).toLocaleTimeString()).join(' 至 ');
+  Object.assign(runtime.progress, {remaining_seconds:[100,110], eta_range_ms:etaRange});
+  runtime.wait_state = {active:true, action_label:'链接间隔', remaining_seconds:90, total_seconds:90};
+  await view.poll();
+  assert.ok($('run-eta').textContent.includes('1 分 40 秒 至 1 分 50 秒'));
+  assert.ok($('run-eta').textContent.endsWith(eta));
+  runtime.progress.remaining_seconds = [15,25];
+  runtime.wait_state.remaining_seconds = 5;
   view = mount();
   $ = view.lookup;
   await flush();
-  assert.equal($('decision-dialog').open, true);
-  assert.equal($('decision-text').textContent, hostile);
-  await $('decision-accept').click();
+  assert.match($('wait-label').textContent, /5 秒/);
+  assert.match($('run-eta').textContent, /15 秒 至 25 秒/);
+  assert.ok($('run-eta').textContent.endsWith(eta));
+  runtime.paused = true;
+  await view.poll();
+  assert.equal($('run-eta').textContent, '已暂停，继续后重新计算预计完成时间');
+  runtime.paused = false;
+  runtime.wait_state = {active:false, action_label:''};
+  Object.assign(runtime.progress, {remaining_seconds:[0,10], eta_range_ms:[now, now + 10000]});
+  await view.poll();
+  assert.match($('run-eta').textContent, /预计剩余 10 秒以内/);
+  const overrun = '当前链接处理中，用时已超过初始估算，请耐心等待';
+  // A snapshot whose upper bound expired in transit must also hide the local timestamp.
+  Object.assign(runtime.progress, {remaining_seconds:[0,1], eta_range_ms:[now - 2000, now - 1000]});
+  await view.poll();
+  assert.equal($('run-eta').textContent, overrun);
+  Object.assign(runtime.progress, {remaining_seconds:[0,0], eta_range_ms:null, overrun:true});
+  await view.poll();
+  assert.equal($('run-eta').textContent, overrun);
+  event('confirmation', {active_item_confirmation: {
+    request_id: 'item-1', text: hostile, chart_preview: '尺寸 | 体重\nS | 90-100'}});
+  await view.poll();
+  assert.equal($('run-eta').textContent, waitingForConfirmation);
+  assert.equal(view.context.window.listeners.beforeunload?.length || 0, 0);
+  assert.ok(!$('panel-3').hidden);
   assert.match($('decision-chart').textContent, /S \| 90-100/);
   assert.equal($('decision-stop').hidden, false);
   const requestsBeforeEsc = requests.length;
@@ -325,18 +404,32 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   await $('attention').click();
   await view.button('dialog-body', '核查').click();
   assert.ok($('dialog-body').textContent.includes(hostile));
-  assert.deepEqual($('attention-outcome').children.map(node => node.value), ['', 'not_saved']);
-  assert.ok($('attention-resolve').disabled);
-  await input(view, 'attention-reason', '已核对');
-  await input(view, 'attention-outcome', 'not_saved', 'change');
-  await $('attention-resolve').click();
-  assert.match($('dialog-body').textContent, /没有待人工/);
-  state.attention_rows = [{item_id: id, guidance: '提交前中止', pre_submit: true, can_save: false, expected_modules: []}];
-  await view.refresh();
-  await $('attention').click();
-  await view.button('dialog-body', '核查').click();
-  assert.equal($('attention-resolve'), undefined);
-  await view.button('dialog-actions', '回到预检').click();
+  const sample = clone(state.attention_rows[0]);
+  for (const [canSave, unknown] of [[false, false], [false, true], [true, false]]) {
+    state.attention_rows = [{...sample, can_save:canSave, stage_unknown:unknown}];
+    await view.refresh(); await $('attention').click(); await view.button('dialog-body', '核查').click();
+    for (const key of ['saved', 'not_saved', 'note']) assert.ok($('answer-' + key).disabled);
+    await view.button('dialog-body', '复制 ID').click();
+    assert.equal(view.location.copied, id);
+    await input(view, 'attention-reason', '已核对');
+    assert.equal($('answer-saved').disabled, !canSave || unknown);
+    const n = requests.filter(x => x.action === 'reset').length;
+    await $('answer-note').click();
+    assert.equal(state.attention_rows.length, 1);
+    await view.button('dialog-body', '核查').click();
+    await input(view, 'attention-reason', '已核对');
+    await $(canSave ? 'answer-saved' : 'answer-not_saved').click();
+    assert.match($('dialog-body').textContent, /没有待人工/);
+    assert.equal(requests.filter(x => x.action === 'reset').length, n);
+  }
+  state.attention_rows = [{item_id:id, pre_submit:true, source_run_id:'run-original',
+    original_scope:'selected', selected_ids:[id], expected_modules:[]}];
+  await view.refresh(); await $('attention').click(); await view.button('dialog-body', '核查').click();
+  assert.equal($('answer-saved'), undefined);
+  await view.button('dialog-actions', '已处理，按原范围重新检查').click();
+  assert.ok(!$('panel-2').hidden && !$('precheck-seen').checked);
+  assert.deepEqual(requests.at(-1).body.selected_ids, [id]);
+  assert.equal(requests.at(-1).action, 'precheck');
 
   event('confirmation', {running: true, stopped: false, last_run_result: null,
     active_item_confirmation: {request_id: 'item-stop', text: '核对后提交'}});

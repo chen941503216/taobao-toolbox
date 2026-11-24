@@ -36,7 +36,7 @@ from toolbox.materials import media_meta
 from toolbox.materials.precheck import (MaterialPrechecker, MaterialSettings, _FOLDERS, _RATIOS,
     _choose, _image_check_info, _review_data, find_root_entries)
 from toolbox.materials.scan import ORGANIZER_STATE_FILE, read_organizer_state
-from toolbox.models import MODULE_ORDER, Precheck, Task, ScanResult
+from toolbox.models import MODULE_LABELS, MODULE_ORDER, Precheck, Task, ScanResult
 from .catalog import search_catalog
 
 
@@ -257,6 +257,12 @@ class _Transaction:
             raise OrganizerRollbackError('{}；部分文件回滚冲突：{}'.format(cause or '', conflicts), conflicts) from cause
 
 
+def is_item_ready(item):
+    statuses = [module.get("status") for module in item.get("modules", {}).values()]
+    return bool(item.get("bound") and item.get("item_id") and not item.get("error")
+                and not item.get("untracked_count") and "invalid" not in statuses and "ready" in statuses)
+
+
 class MaterialWorkspace:
     def __init__(self, material_root, *, settings=None, cleanup=True):
         self.root = validated_material_root(material_root)
@@ -266,6 +272,7 @@ class MaterialWorkspace:
         self._image_info_cache = {}
         self._fast_image_cache = {}
         self._item_view_cache = OrderedDict()
+        self._decode_failures = {}  # Folder -> revision that a header-only check missed.
         self._fast_local = threading.local()
         self._lock = threading.RLock()
         self.mutation_serial = 0
@@ -888,14 +895,15 @@ class MaterialWorkspace:
         view = None
         for _ in range(3):
             revision = self._revision(item)
-            cache_key = (item.name, revision, use_fast)
             with self._cache_lock:
+                check_headers = use_fast and self._decode_failures.get(item.name) != revision
+                cache_key = (item.name, revision, check_headers)
                 cached = self._item_view_cache.get(cache_key)
                 if cached is not None:
                     self._item_view_cache.move_to_end(cache_key)
                     view = copy.deepcopy(cached)
                     break
-            candidate = self._inspect_disk(item, item_id, note, revision, fast=use_fast)
+            candidate = self._inspect_disk(item, item_id, note, revision, fast=check_headers)
             if self._revision(item) == revision:
                 view = candidate
                 with self._cache_lock:
@@ -917,6 +925,7 @@ class MaterialWorkspace:
             for info in sku_mod['files']:
                 info.update(color_name=Path(info['name']).stem,
                             color_matches=Path(info['name']).stem in effective_colors)
+        view["is_ready"] = is_item_ready(view)
         return view
 
     def _revision(self, item):
@@ -973,7 +982,7 @@ class MaterialWorkspace:
             try:
                 return self.inspect_item(folder.name, catalog_entries, fast=use_fast)
             except (OSError, ValueError) as exc:
-                return {'folder_name': folder.name, 'bound': False, 'item_id': '', 'note': '',
+                return {'folder_name': folder.name, 'is_ready': False, 'bound': False, 'item_id': '', 'note': '',
                         'error': str(exc), 'modules': {m: {'status': 'invalid', 'reasons': [str(exc)]} for m in MODULE_ORDER},
                         'candidates': [], 'loose_count': 0, 'png_count': 0, 'untracked_count': 0, 'cleared_modules': [],
                         'candidate_pool': {'images_34': [], 'images_11': [], 'long_image': [], 'detail_groups': [], 'other': []}}
@@ -983,7 +992,9 @@ class MaterialWorkspace:
         with ThreadPoolExecutor(max_workers=min(8, len(folders)), thread_name_prefix='organizer-scan') as pool:
             return list(pool.map(inspect_one, folders))
 
-    def scan_bound_tasks(self):
+    def scan_bound_tasks(self, *, only_ready=False):
+        if type(only_ready) is not bool:
+            raise ValueError("only_ready 必须为布尔值")
         scan, groups = ScanResult(), {}
         if self.single_item_mode:
             folders = [self.root] if not system_file(self.root) else []
@@ -1009,6 +1020,27 @@ class MaterialWorkspace:
         for item_id, tasks in groups.items():
             if len(tasks) != 1:
                 scan.errors.append('重复宝贝ID {}，相关目录均未导入'.format(item_id))
+            elif only_ready:
+                task = tasks[0]
+                folder = task.material_dir.name
+                try:
+                    full = self.inspect_item(folder, fast=False)
+                    if full["is_ready"]:
+                        scan.tasks.append(task)
+                        continue
+                    # A prior disagreement for these exact files still explains
+                    # the rejection even though the refreshed list now shows red.
+                    with self._cache_lock:
+                        known_failure = self._decode_failures.get(folder) == full["revision"]
+                    if known_failure or self.inspect_item(folder, fast=True)["is_ready"]:
+                        reasons = ["{}：{}".format(MODULE_LABELS[key], "；".join(module["reasons"]))
+                                   for key, module in full["modules"].items() if module["status"] == "invalid"]
+                        scan.errors.append("{}：完整检查未通过，未同步（{}）".format(
+                            folder, "；".join(reasons) or "没有通过检查的素材模块"))
+                        with self._cache_lock:
+                            self._decode_failures[folder] = full["revision"]
+                except (ValueError, OSError) as exc:
+                    scan.errors.append("{}：{}".format(folder, exc))
             else:
                 scan.tasks.extend(tasks)
         return scan

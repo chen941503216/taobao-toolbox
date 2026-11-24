@@ -16,7 +16,12 @@ const queue = [], drafts = new Map(), histories = new Map(), selections = new Ma
 function el(tag, text, cls) { const n = document.createElement(tag); if (text !== undefined) n.textContent = text; if (cls) n.className = cls; return n; }
 function append(parent, ...children) { children.forEach(n => parent.appendChild(n)); return parent; }
 function input(value = '', placeholder = '') { const n = el('input'); n.value = value || ''; n.placeholder = placeholder; return n; }
-function message(text, error = false) { if (errorVisible && !error) return; errorVisible = error; $('message').textContent = text; $('message').className = error ? 'error' : ''; }
+function organizerMessage(text) {
+  const message = studioConsole ? String(text ?? '').replaceAll('桌面工具箱', '主控台').replaceAll('桌面端', '主控台') : String(text ?? '');
+  return message.replaceAll('.originals/', '原图备份').replaceAll('.order.json', '图片排序清单')
+    .replaceAll('review_identity', '审核稿版本').replaceAll('预检', '素材检查').replaceAll('回读', '保存后复查');
+}
+function message(text, error = false) { if (errorVisible && !error) return; errorVisible = error; $('message').textContent = organizerMessage(text); $('message').className = error ? 'error' : ''; }
 async function run(action) { try { return await action(); } catch (error) { message(error.message, true); } }
 function button(text, action, cls) { const n = el('button', text, cls); n.type = 'button'; n.addEventListener('click', () => run(action)); return n; }
 function busyButton(text, action, cls) {
@@ -87,7 +92,7 @@ async function api(action, data = null, target = null) {
   const response = await fetch('/api/' + action, options);
   if (response.headers?.get('X-Studio-Console') === '/console') showStudioNavigation();
   const result = await response.json();
-  if (!response.ok) { const error = new Error(result.error || '本地请求失败'); error.status = response.status; throw error; }
+  if (!response.ok) { const error = new Error(organizerMessage(result.error || '本地请求失败')); error.status = response.status; throw error; }
   return result;
 }
 function hasPending(target) { return queue.some(task => task.target.scope === target.scope && task.target.folder_name === target.folder_name); }
@@ -104,6 +109,7 @@ function updateItem(target, result) {
     if (fileSignature(old.modules[module]) !== fileSignature(result.modules[module])) { histories.delete(k); selections.delete(k); drafts.delete(k); }
   });
   state.items[index] = result;
+  renderSyncControls();
   if (current && current.folder_name === target.folder_name) current = result;
   if (result.folder_name !== target.folder_name) {
     const displayIndex = displayOrder.indexOf(target.folder_name);
@@ -140,7 +146,7 @@ function enqueueWrite({target, action, buildBody = () => ({}), execute = null, o
   try { assertWritable(frozen); } catch (error) { return Promise.reject(error); }
   const task = {target:frozen, action, buildBody, execute, onSuccess, opId:uniqueId(), expectedRevision};
   Object.assign(task, Promise.withResolvers());
-  queue.push(task); message('自动保存已排队…'); pump(); return task.promise;
+  queue.push(task); updateUnloadGuard(); message('自动保存已排队…'); pump(); return task.promise;
 }
 async function pump() {
   if (pumping) return;
@@ -158,7 +164,7 @@ async function pump() {
       const result = task.execute ? await task.execute(send, task) : await send(task.action, await task.buildBody());
       updateItem(target, result);
       const customMessage = task.onSuccess ? task.onSuccess(result) : null;
-      queue.shift();
+      queue.shift(); updateUnloadGuard();
       if (!hasPending(target)) for (const k of drafts.keys()) { const [scope, folder] = JSON.parse(k); if (scope === target.scope && folder === target.folder_name && !drafts.get(k).untracked.length) drafts.delete(k); }
       if (sameTarget(target)) {
         renderItems();
@@ -174,12 +180,12 @@ async function pump() {
           }
         }
       }
-      message(typeof customMessage === 'string' && customMessage ? customMessage : '已自动保存到本地。完成整理后同步任务并重新预检。'); task.resolve(result);
+      message(typeof customMessage === 'string' && customMessage ? customMessage : '已自动保存到本地。完成整理后同步任务并重新检查素材。'); task.resolve(result);
     } catch (error) {
       recovering.add(identity(target.scope, target.folder_name)); cancelWaiting(target); clearItemMemory(target);
-      try { if (sameTarget(target)) await recoverItem(target); } catch (refreshError) { error.message += '；回读失败：' + refreshError.message; }
+      try { if (sameTarget(target)) await recoverItem(target); } catch (refreshError) { error.message += '；重新读取失败：' + refreshError.message; }
       message((error.status === 409 ? '版本或写锁冲突：' : '') + error.message + ' 后续排队操作已取消，请核对最新状态。', true);
-      recovering.delete(identity(target.scope, target.folder_name)); queue.shift(); task.reject(error);
+      recovering.delete(identity(target.scope, target.folder_name)); queue.shift(); updateUnloadGuard(); task.reject(error);
     }
   }
   pumping = false;
@@ -190,7 +196,7 @@ async function globalWrite(action, body = {}, expected = null, hooks = null) {
   if (expected && (!state || state.scope !== expected.scope || csrf !== expected.token)) {
     throw new Error('店铺空间或素材目录已切换，后续操作已停止。');
   }
-  globalBusy = true;
+  globalBusy = true; updateUnloadGuard();
   const scope = expected ? expected.scope : state.scope, token = expected ? expected.token : csrf;
   try {
     const result = await api(action, {...body, scope, op_id:uniqueId(), fast:true}, {token});
@@ -199,18 +205,20 @@ async function globalWrite(action, body = {}, expected = null, hooks = null) {
     return result;
   }
   catch (error) { if (error.status === 409) await refresh(); throw error; }
-  finally { globalBusy = false; }
+  finally { globalBusy = false; updateUnloadGuard(); }
 }
-async function syncTasks() {
+async function syncTasks(onlyReady = false) {
   const control = $('sync-tasks');
-  if (!state || control.disabled) return;
+  if (!state || syncingTasks || (onlyReady ? $('sync-ready') : control).disabled) return;
   if (lastSyncError && $('message').textContent === lastSyncError) {
     errorVisible = false;
     message('');
   }
   lastSyncError = '';
   const scope = state.scope, token = csrf;
-  syncingTasks = true;
+  let destination = '';
+  $('sync-ready').disabled = true;
+  syncingTasks = true; updateUnloadGuard();
   control.disabled = true;
   try {
     while (queue.length) {
@@ -226,25 +234,32 @@ async function syncTasks() {
     });
     if (unsaved) throw new Error(`「${unsaved.folder_name}」的宝贝 ID 或备注尚未保存，请核对后再同步。`);
     control.textContent = '正在同步任务…';
-    const result = await globalWrite('sync_tasks');
-    const pendingCharts = Array.isArray(result.unreviewed_chart_ids)
-      ? result.unreviewed_chart_ids.length
-      : ((state && state.items) || []).filter(r => !r.error && r.bound && r.modules && r.modules.size_chart && r.modules.size_chart.status === 'invalid').length;
-    const extra = (result.errors || []).length ? '\n' + result.errors.join('\n') : '';
-    const nextTip = pendingCharts ? `其中 ${pendingCharts} 个尺码表待审核（点「识别并审核尺码表」或回桌面点「一键审核」）。` : '请回桌面端选要更换的内容并开跑。';
-    const synchronized = state.console_url === '/console'
-      ? `已同步 ${result.imported} 个任务。可点顶部「返回主控台」继续。${pendingCharts ? `其中 ${pendingCharts} 个尺码表待审核。` : ''}`
-      : `已同步 ${result.imported} 个任务到桌面端。${nextTip}`;
-    if (state.console_url === '/console') $('nav-console').textContent = '返回主控台';
-    message(synchronized + extra);
+    const result = await globalWrite('sync_tasks', {only_ready:onlyReady}, {scope, token});
+    if (result.errors?.length) {
+      lastSyncError = '已导入 ' + result.imported + ' 款，以下问题需处理：\n' + result.errors.join('\n');
+      message(lastSyncError, true);
+      return;
+    }
+    if (onlyReady && result.imported === 0) {
+      lastSyncError = '当前没有通过完整检查的就绪款可同步，请刷新并核对红点款项。';
+      message(lastSyncError, true);
+      return;
+    }
+    if (state.console_url === '/console') {
+      if (state.scope !== scope || csrf !== token) throw new Error('工作区已切换，请刷新任务。');
+      destination = '/console#synced=' + result.imported + '&pending=' + result.unreviewed_chart_ids.length;
+    } else {
+      message('已同步 ' + result.imported + ' 个任务到桌面端。请在桌面端继续检查方案。');
+    }
   } catch (error) {
     lastSyncError = error.message;
     throw error;
   } finally {
-    syncingTasks = false;
-    control.textContent = syncTasksLabel();
+    syncingTasks = false; updateUnloadGuard();
+    renderSyncControls();
     control.disabled = false;
   }
+  if (destination) window.location.assign(destination);
 }
 function parseHashParams(raw) {
   const text = typeof raw === 'string' ? raw.replace(/^#/, '') : '';
@@ -342,15 +357,11 @@ async function refresh() {
   } finally { if (serial === refreshSerial) refreshing = false; }
 }
 function isItemReady(row) {
+  if (typeof row?.is_ready === 'boolean') return row.is_ready;
   return !!(row && !row.error && row.bound && !row.untracked_count && !Object.values(row.modules || {}).some(v => v.status === 'invalid') && Object.values(row.modules || {}).some(v => v.status === 'ready'));
 }
 function syncTasksLabel() {
-  if (!state) return '完成整理，同步到桌面';
-  const readyCount = (state.items || []).filter(isItemReady).length;
-  const boundCount = (state.items || []).filter(r => !r.error && r.bound).length;
-  if (readyCount > 0) return `完成整理，同步到桌面 (${readyCount}款就绪)`;
-  if (boundCount > 0) return `完成整理，同步到桌面 (${boundCount}款已绑)`;
-  return '完成整理，同步到桌面';
+  return state?.console_url === '/console' ? '完成整理，去检查方案' : '完成整理，同步到桌面';
 }
 function closeHeaderMenus() {
   ['datasource-menu', 'batch-more-menu'].forEach(id => { const m = $(id); if (m) m.open = false; });
@@ -360,11 +371,18 @@ function renderHeader() {
   const conflicts = state.rollback_conflicts || [];
   $('write-state').textContent = conflicts.length ? `回滚冲突 ${conflicts.length} 款 · 写入锁定` : state.write_locked ? '运行 / 切换中 · 仅浏览' : '本地工作区 · 可整理';
   $('write-state').className = 'badge' + (conflicts.length ? ' invalid' : ''); $('clear-conflict').hidden = !conflicts.length;
+  renderSyncControls();
+  if (conflicts.length) message('回滚未完整恢复，请先核对磁盘文件与原图备份：\n' + conflicts.map(c => c.folder_name + '：' + c.message + ' ' + (c.conflicts || []).join('；')).join('\n'), true);
+}
+function renderSyncControls() {
+  const readyCount = state.items.filter(isItemReady).length;
+  $('sync-ready').textContent = '只同步就绪款（' + readyCount + '）';
+  $('sync-ready').disabled = !readyCount || syncingTasks || state.write_locked;
   if (!syncingTasks && $('sync-tasks')) $('sync-tasks').textContent = syncTasksLabel();
-  if (conflicts.length) message('回滚未完整恢复，请先核对磁盘文件与 .originals/ 留底：\n' + conflicts.map(c => c.folder_name + '：' + c.message + ' ' + (c.conflicts || []).join('；')).join('\n'), true);
+
 }
 function needsAttention(row) { return !!(row.error || row.untracked_count || Object.values(row.modules || {}).some(v => v.status === 'invalid')); }
-function matchesFilter(row, filter) { return filter === 'all' || filter === 'draft' && !row.bound || filter === 'invalid' && needsAttention(row) || filter === 'ready' && row.bound && !needsAttention(row) && Object.values(row.modules).some(v => v.status === 'ready'); }
+function matchesFilter(row, filter) { return filter === 'all' || filter === 'draft' && !row.bound || filter === 'invalid' && needsAttention(row) || filter === 'ready' && isItemReady(row); }
 function visibleItems() {
   const query = $('search').value.toLocaleLowerCase();
   const rows = new Map(state.items.map(row => [row.folder_name, row]));
@@ -861,7 +879,7 @@ function status(box, row, module) {
 }
 function clearButton(row, module) {
   const target = frozenTarget(row,module), count = row.modules[module].files.length;
-  return button('清空本模块素材', () => { if (confirm(`清空「${LABELS[module]}」的 ${count} 个文件？原图与关联清单将移入 .originals/ 留底。清空后跑批跳过该模块，不删线上内容。`)) return mutate(target,'clear'); }, 'danger');
+  return button('清空本模块素材', () => { if (confirm(`清空「${LABELS[module]}」的 ${count} 个文件？原图和排序信息将备份，可恢复。清空后跑批跳过该模块，不删线上内容。`)) return mutate(target,'clear'); }, 'danger');
 }
 function picker(parent, target, label = '导入图片', options = {}) {
   const field = input(); field.type = 'file'; field.accept = '.jpg,.jpeg,.png,.webp'; field.multiple = !options.single; field.hidden = true;
@@ -959,7 +977,7 @@ function renderOrdered(row, module, parent) {
     if (detail) {
       statusBadge.textContent = VISUAL_LABELS[visual];
       if (value.status === 'ready') {
-        detailHint.textContent = `启用 ${value.ordered_files.length} 张 · 预检通过 ${value.accepted_files.length} 张 · 跳过超长 ${value.ordered_files.filter(n => (infos.get(n) || {}).too_tall).length} 张`;
+        detailHint.textContent = `启用 ${value.ordered_files.length} 张 · 素材检查通过 ${value.accepted_files.length} 张 · 跳过超长 ${value.ordered_files.filter(n => (infos.get(n) || {}).too_tall).length} 张`;
         detailHint.hidden = false;
       } else { detailHint.textContent = ''; detailHint.hidden = true; }
     } else {
@@ -987,8 +1005,8 @@ function renderOrdered(row, module, parent) {
       !(tall || undoable.length || value.stale_split_count));
     if (splitBar.hidden) return;
     if (tall) append(splitBar, busyButton('一键白边智能切段', () => enqueueWrite({target, action:'detail/split-tall', onSuccess:formatSplitMessage}), 'primary'));
-    if (undoable.length) append(splitBar, busyButton('撤销切段', () => enqueueWrite({target, action:'detail/undo-split', buildBody:() => ({split_id:undoable[undoable.length - 1].split_id}), onSuccess:() => '已撤销切段并从 .originals/ 恢复原详情图。'})));
-    else if (value.stale_split_count) append(splitBar, el('p', '切段记录已失效，原图备份在 .originals/。', 'hint'));
+    if (undoable.length) append(splitBar, busyButton('撤销切段', () => enqueueWrite({target, action:'detail/undo-split', buildBody:() => ({split_id:undoable[undoable.length - 1].split_id}), onSuccess:() => '已撤销切段并从备份恢复原详情图。'})));
+    else if (value.stale_split_count) append(splitBar, el('p', '切段记录已失效，原图已备份，可恢复。', 'hint'));
     for (const entry of (currentRow.split_summary || {}).unsplit_files || []) {
       if (!local.ordered.includes(entry.name)) continue;
       const notice = el('div', undefined, 'warning detail-split-notice');
@@ -1113,7 +1131,7 @@ function renderOrdered(row, module, parent) {
     const accepted = new Set(value.accepted_files || []), names = view(currentRow).preview === 'accepted' ? local.ordered.filter(n => accepted.has(n)) : local.ordered;
     names.forEach(name => {
       const info = infos.get(name); if (!info) return;
-      if (!accepted.has(name)) { const mark = el('div',`${name} · ${info.too_tall ? '超长不上传切片' : '模块未通过预检，不上传'}`,'skip-marker'); mark.dataset.filename = name; mark.addEventListener('click',() => locate(name,true)); phone.appendChild(mark); }
+      if (!accepted.has(name)) { const mark = el('div',`${name} · ${info.too_tall ? '超长不上传切片' : '模块未通过检查，不上传'}`,'skip-marker'); mark.dataset.filename = name; mark.addEventListener('click',() => locate(name,true)); phone.appendChild(mark); }
       else { const n = image(info, 750); n.dataset.filename = name; if (selected.has(name)) n.classList.add('located'); n.addEventListener('click',() => locate(name,true)); phone.appendChild(n); }
     });
   }
@@ -1402,7 +1420,7 @@ function renderSKU(row, parent) {
           });
         }),
         button('移除', () => {
-          if (matched && !confirm(`移除 SKU「${color}」？对应本地图片将移入 .originals/ 留底。`)) return;
+          if (matched && !confirm(`移除 SKU「${color}」？对应本地图片将备份，可恢复。`)) return;
           const nextList = colors.filter(c => c !== color);
           return enqueueWrite({
             target, action:'sku_targets',
@@ -1502,7 +1520,7 @@ function renderChart(row, parent) {
     }
     bar(infoBox, button(value.status === 'ready' ? '查看 / 修改尺码表' : '识别并审核尺码表', () => openChartReview(row), value.status === 'ready' ? '' : 'primary'));
   }
-  append(infoBox, pickBar, el('p', '提取或导入截图后，直接点「识别并审核尺码表」在此页完成核对，无需切回桌面端。', 'hint'));
+  append(infoBox, pickBar, el('p', '提取或导入截图后，直接点「识别并审核尺码表」在此页完成核对。', 'hint'));
   append(body, thumb, infoBox); append(box, body, candidates);
 }
 const CHART_HAN_HEADER = /^[\u4e00-\u9fff]{1,4}$/;
@@ -1998,7 +2016,7 @@ $('smart-organize').addEventListener('click', () => run(async () => {
       });
       assertSameScope(parts);
     }
-    message('一键智能整理完成：' + parts.join('，') + '。请消除左侧红灯后同步到桌面。', hasErr);
+    message('一键智能整理完成：' + parts.join('，') + '。请处理左侧标红的款，再同步任务。', hasErr);
   } catch (error) {
     if (parts.length && !error.message.includes('已完成：')) {
       error.message += `（已完成：${parts.join('，')}）`;
@@ -2038,10 +2056,18 @@ if ($('nav-console')) $('nav-console').addEventListener('click', () => {
   }
   window.location.assign(studioConsole);
 });
+$('sync-ready').addEventListener('click', () => { closeHeaderMenus(); return run(() => syncTasks(true)); });
 $('sync-tasks').addEventListener('click',() => { closeHeaderMenus(); return run(syncTasks); });
-$('clear-conflict').addEventListener('click',() => run(async () => { if (confirm('确认已逐项核对冲突路径、正式素材与 .originals/ 留底？解除锁定不会自动修复磁盘文件。')) { await globalWrite('clear_conflict'); errorVisible = false; message('已解除冲突锁定，请重新预检。'); } }));
+$('clear-conflict').addEventListener('click',() => run(async () => { if (confirm('确认已逐项核对冲突路径、正式素材与原图备份？解除锁定不会自动修复磁盘文件。')) { await globalWrite('clear_conflict'); errorVisible = false; message('已解除冲突锁定，请重新检查素材。'); } }));
 $('catalog-file').addEventListener('change',() => { closeHeaderMenus(); return run(async () => { const file = $('catalog-file').files[0]; if (!file) return; if (file.size > 16 * 1024 * 1024) throw new Error('商品表不能超过 16MB'); const content = await readBase64(file); const r = await globalWrite('catalog_import',{filename:file.name,content_base64:content}); message(`已导入 ${r.imported} 条商品索引，可点顶栏「一键智能整理」自动匹配绑 ID。\n${(r.warnings || []).join('\n')}`); $('catalog-file').value = ''; }); });
-window.addEventListener('beforeunload',event => { if (queue.length) { event.preventDefault(); event.returnValue = ''; } });
+function protectWrite(event) {
+  event.preventDefault();
+  event.returnValue = '';
+}
+function updateUnloadGuard() {
+  if (queue.length || syncingTasks || globalBusy) window.addEventListener('beforeunload', protectWrite);
+  else window.removeEventListener('beforeunload', protectWrite);
+}
 window.addEventListener('dragend', () => { draggingModule = ''; });
 window.addEventListener('dragover',event => { if (isExternal(event)) { event.preventDefault(); event.dataTransfer.dropEffect = 'none'; } });
 window.addEventListener('drop',event => { draggingModule = ''; if (isExternal(event)) { event.preventDefault(); message('请将图片拖入具体模块槽位、卡片或追加区（主图视频与只读色槽不支持拖入）。',true); } });

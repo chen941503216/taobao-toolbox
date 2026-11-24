@@ -407,11 +407,11 @@ class ToolboxService:
         self._precheck = None
         self.events.put({"type": "organizer_mutated", "driver": self.driver_mode})
 
-    def _organizer_sync_tasks(self):
+    def _organizer_sync_tasks(self, *, only_ready=False):
         self._idle()
         if self._organizer is None:
             raise ValueError("请先打开素材整理台")
-        scan = self._organizer.workspace.scan_bound_tasks()
+        scan = self._organizer.workspace.scan_bound_tasks(only_ready=only_ready)
         # 调用者持有机器锁；数据库始终在唯一引擎线程访问。图像解码校验交由桌面后台扫描，不阻塞服务线程。
         result = {"imported": register_tasks(self._store, scan.tasks), "errors": scan.errors,
                   "unrecognized": scan.unrecognized, "pending_reviews_deferred": True}
@@ -663,10 +663,16 @@ class ToolboxService:
             return {"decision": decision}
         if command == "note":
             self._task(args["item_id"])
+            if "source_run_id" in args:
+                self._idle()
+                source = args["source_run_id"]
+                target = self._store.resolve_target(args["item_id"]) or {}
+                if not source or source != target.get("run_id"):
+                    raise ValueError("核查来源批次已变化，请刷新待人工列表")
             text = args.get("text", "")
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("备注不能为空")
-            return self._store.add_note(args["item_id"], text.strip(), args.get("module"))
+            return self._store.add_note(args["item_id"], text.strip(), args.get("module"), args.get("source_run_id"))
         if command == "settings_get":
             return self._settings_view(self._read_settings())
         if command == "env_check":
@@ -786,7 +792,7 @@ class ToolboxService:
         if command == "organizer_sync_tasks":
             self._idle()
             with SingleInstanceLock(self._engine.lock_path):
-                return self._organizer_sync_tasks()
+                return self._organizer_sync_tasks(only_ready=args.get("only_ready", False))
         if command == "organizer_request":
             from toolbox.organizer.server import ACTION_ALIASES, OrganizerConflict, WRITE_ACTIONS
             if self._organizer is None:
@@ -1180,9 +1186,17 @@ class ToolboxService:
         if "notifier" not in self._engine_options:
             self._engine.notifier = WebhookNotifier(self._read_settings()["notification"])
         self._running.set()
+        # Only the offline Studio simulates elapsed pacing. Keep explicit test clocks
+        # and every real driver on their original sleeper.
+        original_sleep = self._engine.sleep
+        if studio_mode and self.driver_mode == "fake" and isinstance(self._engine.driver, FakeDriver) and original_sleep is asyncio.sleep:
+            self._engine.sleep = lambda seconds: asyncio.sleep(min(seconds, .005))
         phase = "selfcheck" if self.driver_mode == "real" else "run"
         if studio_mode:
-            self.events.put({"type": "run_accepted", "driver": self.driver_mode, "total": len(current["items"])})
+            self.events.put({"type": "run_accepted", "driver": self.driver_mode, "total": len(current["items"]),
+                             "plan": plan, "scope": current["scope"], "selected_ids": current["selected_ids"],
+                             "runnable_ids": [row["item_id"] for row in current["items"] if row["status"] == "runnable"],
+                             "timing": args.get("_timing")})
             accepted()
         try:
             if self.driver_mode == "real":
@@ -1230,6 +1244,7 @@ class ToolboxService:
                     self._profiles.get(self.active_shop_id)["bound_shop_name"])
             raise
         finally:
+            self._engine.sleep = original_sleep
             self._running.clear()
             if studio_mode:
                 self.events.put({"type": "run_released", "driver": self.driver_mode})

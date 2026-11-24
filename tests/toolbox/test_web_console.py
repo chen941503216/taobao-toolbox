@@ -106,6 +106,65 @@ def material(tmp_path, item=ITEM, chart=False):
     return root, folder
 
 
+def test_runtime_eta_tracks_engine_waits_and_survives_refresh_and_pause(web, monkeypatch):
+    from toolbox.engine.plan import default_plan
+
+    _, client = web
+    now = 1_800_000_000
+    monkeypatch.setattr("toolbox.gui.web_console.time", lambda: now)
+
+    def emit(kind, **fields):
+        client.studio._record(dict(type=kind, driver="real", **fields))
+
+    def runtime():
+        status, _, result = client.request("/api/console/state?runtime=1")
+        assert status == 200
+        return result
+
+    plan = default_plan()
+    emit("run_accepted", total=2, plan=plan, runnable_ids=[ITEM, OTHER],
+         timing=dict(per_item=[10, 20], samples=3, daily_count=0))
+    emit("run_started", total=2, item_ids=[ITEM, OTHER])
+    emit("item_start", item_id=ITEM)
+    emit("wait_start", action="startup_buffer", total_seconds=3)
+    assert runtime()["progress"]["remaining_seconds"] == [113, 193]
+    now += 3
+    emit("wait_end", action="startup_buffer")
+    now += 10
+    emit("item_start", item_id=OTHER)
+    emit("wait_start", action="item_gap", total_seconds=90)
+    progress = runtime()["progress"]
+    assert progress["remaining_seconds"] == [100, 110]
+    eta = [(now + s) * 1000 for s in (100, 110)]
+    assert progress["eta_range_ms"] == eta
+
+    now += 85
+    emit("waiting", action="item_gap", remaining_seconds=5)
+    assert runtime()["progress"]["remaining_seconds"] == [15, 25]
+    now += 2
+    refreshed = runtime()
+    assert refreshed["wait_state"]["remaining_seconds"] == 3
+    assert refreshed["progress"]["remaining_seconds"] == [13, 23]
+    assert client.state()["progress"]["eta_range_ms"] == eta
+    now += 3
+    emit("wait_end", action="item_gap")
+    now += 4
+    assert runtime()["progress"]["remaining_seconds"] == [6, 16]
+    assert runtime()["progress"]["eta_range_ms"] == eta
+
+    emit("paused")
+    now += 120
+    paused = runtime()
+    assert paused["paused"] and "eta_range_ms" not in paused["progress"]
+    assert paused["progress"]["remaining_seconds"] == [6, 16]
+    emit("resumed")
+    assert runtime()["progress"]["eta_range_ms"] == [ms + 120_000 for ms in eta]
+    now += 18
+    overrun = runtime()["progress"]
+    assert overrun["remaining_seconds"] == [0, 0]
+    assert overrun["overrun"] and overrun.get("eta_range_ms") is None
+
+
 def test_loopback_origin_session_and_one_use_bootstrap(factory):
     _, client = factory()
     token = client.studio.token

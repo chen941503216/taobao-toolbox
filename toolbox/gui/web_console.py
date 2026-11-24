@@ -3,6 +3,7 @@ import base64
 import binascii
 import hashlib
 import json
+import math
 import re
 import secrets
 import threading
@@ -13,7 +14,7 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Empty
-from time import monotonic
+from time import monotonic, time
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from toolbox.compat import sanitize
@@ -22,6 +23,7 @@ from toolbox.gui import mode_policy as policy, presentation as view
 from toolbox.gui.data_layout import checked_path, validated_material_root
 from toolbox.gui.reader import GuiReader
 from toolbox.gui.service import TaskMaterialUnavailable
+from toolbox.materials.scan import count_named_folders
 from toolbox.models import MODULE_LABELS, MODULE_ORDER
 from toolbox.organizer.server import (
     ACTION_ALIASES, ASSETS as ORGANIZER_ASSETS, CSP, MAX_BODY,
@@ -57,6 +59,7 @@ STATE_EVENTS = frozenset({"organizer_mutated", "organizer_synced", "mode_changed
                           "shop_confirmed", "run_finished", "run_released", "resolve", "reset"})
 EMPTY_WAIT = {"active": False, "action": "", "action_label": "", "remaining_seconds": None,
               "total_seconds": None, "item_id": None}
+ESTIMATED_WAITS = {"startup_buffer", "item_gap", "batch_gap", "retry_backoff"}
 
 
 def _hash_source(source):
@@ -189,7 +192,7 @@ class StudioWebServer:
     @staticmethod
     def _new_runtime():
         return {
-            "running": False, "paused": False, "stopped": False,
+            "running": False, "paused": False, "stopped": False, "batch": None,
             "wait_state": dict(EMPTY_WAIT), "active_selfcheck_confirmation": None,
             "active_item_confirmation": None, "latest_attention": None, "attention_message": "",
             "last_run_result": None, "status_text": "已准备好，请添加任务并预检。",
@@ -199,6 +202,9 @@ class StudioWebServer:
         self._runtime = self._new_runtime()
         self._run_ids = []
         self._wait = dict(EMPTY_WAIT)
+        self._estimate_anchor = None
+        self._frozen_at = None
+        self._after_wait_seconds = None
 
     def _consume_events(self):
         while not self._closed.is_set():
@@ -243,6 +249,13 @@ class StudioWebServer:
         status = view.run_status_text(event)
         if kind == "run_accepted":
             runtime["running"] = True
+            batch = {key: event[key] for key in ("plan", "scope", "selected_ids", "runnable_ids") if key in event}
+            if batch.get("plan"):
+                batch["form"] = view.plan_to_form(batch["plan"])
+            runtime["batch"] = batch
+            if event.get("timing"):
+                batch["estimate"] = self._estimate(batch["plan"], len(batch["runnable_ids"]), driver, event["timing"])
+                progress["remaining_seconds"] = batch["estimate"]["seconds"]
             progress["total"] = event["total"]
             status = "正在进行真实模式只读自检…" if driver == "real" else "正在启动本批模拟运行…"
         elif kind == "run_started":
@@ -255,6 +268,7 @@ class StudioWebServer:
             progress["item_id"] = event.get("item_id", "")
             if progress["item_id"] in self._run_ids:
                 progress["processed"] = self._run_ids.index(progress["item_id"]) + 1
+            self._start_item_estimate(progress, runtime.get("batch") or {}, driver)
         elif kind == "module_start":
             progress["module"] = MODULE_LABELS.get(event.get("module"), "")
         elif kind in ("paused", "resumed"):
@@ -280,6 +294,7 @@ class StudioWebServer:
         self._apply_confirmation(event, kind, confirmation)
         if kind == "run_finished":
             result = event["result"]
+            progress["remaining_seconds"] = [0, 0]
             runtime["last_run_result"] = dict(result, text=view.batch_result_text(result))
             runtime["stopped"] = result.get("status") in ("attention", "stopped")
             progress["run_id"] = result.get("run_id")
@@ -287,6 +302,34 @@ class StudioWebServer:
             runtime["paused"] = runtime["running"] = False
             if kind == "run_released" and not runtime["last_run_result"] and runtime["latest_attention"]:
                 runtime["stopped"] = True
+        frozen = runtime["paused"] or runtime["active_selfcheck_confirmation"] or runtime["active_item_confirmation"]
+        if frozen and self._frozen_at is None:
+            self._frozen_at = time()
+        elif not frozen and self._frozen_at is not None:
+            if self._estimate_anchor is not None:
+                self._estimate_anchor += time() - self._frozen_at
+            self._frozen_at = None
+
+    def _estimate_now(self):
+        return self._frozen_at if self._frozen_at is not None else time()
+
+    def _start_item_estimate(self, progress, batch, driver):
+        estimate = batch.get("estimate")
+        if not estimate or progress["item_id"] not in batch["runnable_ids"]:
+            return
+        done = min(batch["runnable_ids"].index(progress["item_id"]), estimate["effective_count"])
+        pacing = batch["plan"]["pacing"]
+        prefix = view.estimate_run_seconds(done, pacing, estimate["per_item_range"], driver)
+        remaining = [a - b for a, b in zip(estimate["seconds"], prefix["seconds"])]
+        # item_start precedes this item's pacing wait. Replace just that gap
+        # when the engine reports its actual duration, keeping future batch boundaries.
+        if done == 0:
+            gap = [estimate["startup_buffer"]] * 2
+        else:
+            gap = pacing["batch_gap_seconds" if done % pacing["items_per_batch"] == 0 else "gap_seconds"]
+        self._after_wait_seconds = [max(0, total - wait) for total, wait in zip(remaining, gap)]
+        progress["remaining_seconds"] = remaining
+        self._estimate_anchor = self._estimate_now()
 
     def _apply_wait(self, event, kind):
         action = event.get("action")
@@ -299,6 +342,11 @@ class StudioWebServer:
                               item_id=event.get("item_id") or self._wait["item_id"])
         elif kind in ("wait_end", "batch_end", "run_finished", "run_released", "closed"):
             self._wait = dict(EMPTY_WAIT)
+        if action in ESTIMATED_WAITS and kind in ("wait_start", "waiting", "wait_end") and self._after_wait_seconds is not None:
+            left = 0 if kind == "wait_end" else self._wait["remaining_seconds"]
+            if left is not None:
+                self._runtime["progress"]["remaining_seconds"] = [left + work for work in self._after_wait_seconds]
+                self._estimate_anchor = self._estimate_now()
         self._runtime["wait_state"] = (dict(self._wait, active=True, action="paused", action_label="暂停等待",
                                              remaining_seconds=None)
                                        if self._runtime["paused"] and kind not in ("run_released", "run_finished", "closed")
@@ -337,6 +385,26 @@ class StudioWebServer:
         return view.attention_rows(snapshot["tasks"], snapshot["modules"], snapshot["latest"],
                                    snapshot["unresolved"], snapshot["resolve_targets"], snapshot["unknown_stage"])
 
+    def _project_estimate(self, data):
+        progress = data["progress"]
+        now = self._estimate_now()
+        elapsed = max(0, now - self._estimate_anchor)
+        wait = self._wait
+        wait_left = wait["remaining_seconds"] if wait["active"] else None
+        if wait_left is not None and wait["action"] in ESTIMATED_WAITS:
+            # Until wait_end, only consume the countdown, preserving the work after it.
+            elapsed = min(elapsed, wait_left)
+            wait_left -= elapsed
+            if not data["paused"]:
+                data["wait_state"] = dict(wait, remaining_seconds=math.ceil(wait_left))
+        remaining = [max(wait_left or 0, s - elapsed) for s in progress["remaining_seconds"]]
+        progress["remaining_seconds"] = [math.ceil(s) for s in remaining]
+        if self._frozen_at is None:
+            if remaining[1] > 0:
+                progress["eta_range_ms"] = [math.ceil((now + s) * 1000) for s in remaining]
+            else:
+                progress["overrun"] = True
+
     def runtime(self, space_key=None):
         with self._event_lock:
             if space_key is not None and tuple(space_key) != self._space:
@@ -344,6 +412,8 @@ class StudioWebServer:
                 space = space_key
             else:
                 data = dict(self._runtime, progress=dict(self._runtime["progress"]))
+                if data["running"] and self._estimate_anchor is not None:
+                    self._project_estimate(data)
                 space = self._space
             return dict(data, cursor=self._seq, runtime_space_key=space)
 
@@ -352,6 +422,16 @@ class StudioWebServer:
         reader = self._reader(context)
         try:
             snapshot, runs = reader.snapshot(), reader.runs()
+            daily_count = reader.daily_count()
+            attention = self._attention(snapshot)
+            for row in attention:
+                if row["pre_submit"] and row["source_run_id"]:
+                    source = reader.store.get_run(row["source_run_id"]) or {}
+                    row["original_scope"] = source.get("scope")
+                    row["selected_ids"] = source.get("selected_ids")
+                if not row["can_save"]:
+                    row["save_blocked_reason"] = ("提交阶段未明，无法确认本次提交的内容。" if row["stage_unknown"]
+                                                  else "本次记录缺少可核对的提交证据。")
         finally:
             reader.close()
         tasks, modules, latest = snapshot["tasks"], snapshot["modules"], snapshot["latest"]
@@ -381,7 +461,8 @@ class StudioWebServer:
                 run.update(self._report_info(context, run["run_id"]))
             except ValueError:
                 run.update(has_visual_report=False, has_report_xlsx=False, visual_url=None, xlsx_url=None)
-        return dict(context, **self.runtime(context["space_key"]), tasks=rows, attention_rows=self._attention(snapshot), runs=runs,
+        return dict(context, **self.runtime(context["space_key"]), tasks=rows, daily_count=daily_count,
+                    ready_folder_count=count_named_folders(context["settings"]["material_root"]) if not rows else 0, attention_rows=attention, runs=runs,
                     csrf_token=self.token, version=VERSION, module_order=MODULE_ORDER,
                     module_labels=MODULE_LABELS, preset_names=list(PRESETS),
                     plan_form=self._plan_form(context["settings"]["plan"], context))
@@ -390,6 +471,22 @@ class StudioWebServer:
         if context["mode_info"]["driver"] == "real":
             plan, _ = policy.filter_real_plan(checked_plan(plan), context["capabilities"]["modules"])
         return view.plan_to_form(plan)
+
+    def _timing(self, context, plan):
+        reader = self._reader(context)
+        try:
+            per_item, samples = reader.processing_range(plan)
+            return {"per_item": per_item, "samples": samples, "daily_count": reader.daily_count()}
+        finally:
+            reader.close()
+
+    @staticmethod
+    def _estimate(plan, n, driver, timing):
+        pacing = plan["pacing"]
+        estimate = view.estimate_run_seconds(n, pacing, timing["per_item"], driver,
+                                             daily_remaining=pacing["daily_limit"] - timing["daily_count"])
+        return dict(estimate, estimated=not timing["samples"], sample_count=timing["samples"],
+                    daily_count=timing["daily_count"], daily_limit=pacing["daily_limit"])
 
     def _validate_plan(self, data, context):
         form = data.get("form")
@@ -469,6 +566,14 @@ class StudioWebServer:
         response = organizer.request(action, data, readonly=readonly, dispatch=dispatch)
         if action == "state":
             response = dict(response, console_url="/console", csrf_token=self.token)
+        elif action == "sync_tasks" and not response.get("errors"):
+            # The registration lock has been released. Reuse the service's worker
+            # scan, pinned to the original shop, before returning the sync summary.
+            try:
+                pending = self._submit("pending_reviews", **args)
+            except (ValueError, RuntimeError, OSError) as exc:
+                return dict(response, errors=["任务已登记，待审数量读取失败：" + str(exc)])
+            response = dict(response, unreviewed_chart_ids=pending["item_ids"])
         return response
 
     def organizer_image(self, query):
@@ -590,13 +695,20 @@ class StudioWebServer:
             _, error = _confirmation_chart(pending["evidence"])
             if error:
                 raise ValueError(error)
-        elif action == "start" and context["mode_info"]["driver"] == "fake" and data.get("scenario") is None:
-            args["scenario"] = "success"
+        elif action == "start":
+            args["_timing"] = self._timing(context, checked_plan(args["plan"]))
+            if context["mode_info"]["driver"] == "fake" and data.get("scenario") is None:
+                args["scenario"] = "success"
         elif action == "export_report":
             args["studio"] = True
         result = self._submit(ALIASES.get(action, action), **args)
         if action == "precheck":
             result["groups"] = view.precheck_groups(result)
+            plan = result["plan"]
+            result["estimate"] = self._estimate(plan, result["summary"]["runnable"], context["mode_info"]["driver"],
+                                                self._timing(context, plan))
+        elif action == "settings_save" and "material_root" in data["settings"]:
+            result["ready_folder_count"] = count_named_folders(result["material_root"])
         elif action == "ocr":
             for key in ("preview_png", "source_preview_png"):
                 if isinstance(result.get(key), bytes):

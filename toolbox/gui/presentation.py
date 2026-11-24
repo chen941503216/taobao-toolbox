@@ -708,3 +708,17 @@ def validate_attention_action(action, item_id, reason, modules=(), outcome=None,
     else:
         errors.append("未知人工操作")
     return errors
+
+
+def estimate_run_seconds(n, pacing, per_item_range, driver, *, daily_remaining=None):
+    """Estimate the runnable prefix. A batch gap replaces the corresponding item gap."""
+    effective = max(0, n if daily_remaining is None else min(n, daily_remaining))
+    waits = max(0, effective - 1)
+    batches = waits // pacing["items_per_batch"]
+    items = waits - batches
+    startup = 3 if effective and driver == "real" else 0
+    seconds = [startup + effective * work + items * gap + batches * batch
+               for work, gap, batch in zip(per_item_range, pacing["gap_seconds"], pacing["batch_gap_seconds"])]
+    return {"seconds": seconds, "effective_count": effective, "truncated": n > effective,
+            "estimated": True, "item_waits": items, "batch_waits": batches, "startup_buffer": startup,
+            "per_item_range": list(per_item_range)}

@@ -161,3 +161,21 @@ td.suspect, td.suspect input { background: var(--red-bg) !important; }
   .step-tab small { display: none; }
   .controls-grid, .advanced-body { grid-template-columns: 1fr; }
 }
+
+.capability { display: inline-block; border-radius: 4px; padding: 2px 5px; }
+.capability.verified { color: #146438; background: #e6f4e9; }
+.capability.authorized { color: #88420b; background: #fff1d6; }
+.run-hint { color: #41434b; margin-block: 12px; }
+
+.start-card { margin: 16px 0; padding: 18px; border: 1px solid #a1b4ab; background: #f4f8f5; border-radius: 10px; }
+.start-card h3, .eta-box p { margin: 0; }
+.start-card p { margin: 7px 0; }
+.start-confirm { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin-top: 12px; }
+.start-confirm .primary { margin-left: auto; }
+.eta-box { margin-block: 14px; }
+.eta-box p { color: #56585d; }
+#selfcheck-highlights { white-space: pre-line; }
+
+.answers { display: grid; gap: 8px; margin: 8px 0; }
+.answers button { text-align: left; padding: 10px 14px; }
+#empty-actions { margin-top: 8px; }

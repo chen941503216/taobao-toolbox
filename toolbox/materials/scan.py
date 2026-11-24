@@ -47,6 +47,34 @@ def _deduplicate(result):
     return result
 
 
+def folder_binding(name, min_item_id_digits=DEFAULT_MIN_ITEM_ID_DIGITS):
+    match = re.fullmatch(r"([0-9]+)(?:_(.*))?", name)
+    if match is None:
+        raise ValueError('名称须为 <宝贝ID> 或 <宝贝ID>_<备注>，ID 后只能是结尾或下划线')
+    item_id, note = match.groups()
+    validate_item_id(item_id, min_item_id_digits)
+    return item_id, note or ""
+
+
+def count_named_folders(root):
+    """A name-only hint for Studio. Reading tasks still uses the complete scan."""
+    if not root:
+        return 0
+    count = 0
+    try:
+        for child in Path(root).iterdir():
+            if child.is_symlink() or not child.is_dir():
+                continue
+            try:
+                folder_binding(child.name)
+            except ValueError:
+                continue
+            count += 1
+    except OSError:
+        return 0
+    return count
+
+
 def scan_root(root, *, min_item_id_digits=DEFAULT_MIN_ITEM_ID_DIGITS):
     validate_min_item_id_digits(min_item_id_digits)
     root = Path(root).expanduser().resolve()
@@ -67,11 +95,7 @@ def scan_root(root, *, min_item_id_digits=DEFAULT_MIN_ITEM_ID_DIGITS):
                 state = read_organizer_state(folder, min_item_id_digits=min_item_id_digits)
                 item_id, note = state.get('item_id'), state.get('note', '')
                 if not item_id:
-                    match = re.fullmatch(r"([0-9]+)(?:_(.*))?", folder.name)
-                    if match is None:
-                        raise ValueError('名称须为 <宝贝ID> 或 <宝贝ID>_<备注>，ID 后只能是结尾或下划线')
-                    item_id, note = match.groups()
-                    validate_item_id(item_id, min_item_id_digits)
+                    item_id, note = folder_binding(folder.name, min_item_id_digits)
             except (OSError, ValueError) as exc:
                 result.unrecognized.append(str(folder))
                 result.errors.append("目录 {} 无法识别：{}".format(folder, exc))

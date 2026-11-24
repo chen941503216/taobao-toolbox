@@ -13,6 +13,7 @@ class Element {
   appendChild(child) { this.children.push(child); child.parentNode = this; return child; }
   replaceChildren(...children) { this.children = []; this._text = ''; children.forEach(child => this.appendChild(child)); }
   addEventListener(name, fn) { (this.listeners[name] ||= []).push(fn); }
+  removeEventListener(name, fn) { this.listeners[name] = (this.listeners[name] || []).filter(listener => listener !== fn); }
   setAttribute(name, value) { this[name] = value; }
   removeAttribute(name) { delete this[name]; }
   get classList() { const self = this; return {add:(...names) => { self.className = [...new Set([...self.className.split(' ').filter(Boolean), ...names])].join(' '); },remove:(...names) => { self.className = self.className.split(' ').filter(n => !names.includes(n)).join(' '); },contains:name => self.className.split(' ').includes(name)}; }
@@ -90,7 +91,7 @@ const context = vm.createContext({document:{getElementById:id => ids[id] || find
       backend.items.forEach(it => { it.png_count = 0; });
       return response({converted_count:1,total_pngs:reused ? 0 : 3,reused_pngs:reused,converted_folders:['款B'],skipped_folders:[],errors:[]});
     }
-    if (url === '/api/sync_tasks') return response({imported:backend.items.filter(r=>r.bound).length,unreviewed_chart_ids:[],errors:[]});
+    if (url === '/api/sync_tasks') return response({imported:backend.items.filter(r=>r.bound).length,unreviewed_chart_ids:['123456789001'],errors:[]});
     if (url === '/api/sync_live_skus') {
       if (body.folder_name) {
         const liveRow = currentBackend(body);
@@ -344,8 +345,16 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.ok(detailThumb.endsWith('&w=750'));
   assert.equal(scopeFromImage(detailThumb), 'scope-a');
   assert.deepEqual(phoneNames(),['a.jpg','b.jpg','c.jpg']);
-  assert.ok(moduleBox('detail').textContent.includes('启用 4 张 · 预检通过 3 张 · 跳过超长 1 张'));
+  assert.ok(moduleBox('detail').textContent.includes('启用 4 张 · 素材检查通过 3 张 · 跳过超长 1 张'));
   const mode = find(moduleBox('detail'),e => e.tagName === 'SELECT'); mode.value = 'skipped'; await mode.fire('change'); assert.ok(byClass(moduleBox('detail'),'phone').textContent.includes('超长不上传')); mode.value = 'accepted'; await mode.fire('change');
+  for (const flag of ['globalBusy', 'syncingTasks']) {
+    evaluate(flag + ' = true; updateUnloadGuard()');
+    let blocked = false;
+    await windows.fire('beforeunload', {preventDefault(){blocked = true;}});
+    assert.ok(blocked);
+    evaluate(flag + ' = false; updateUnloadGuard()');
+    assert.equal(windows.listeners.beforeunload.length, 0);
+  }
   // Delay first write: range drag then first-image enqueue, switch to B in flight.
   await card('b.jpg').fire('click'); await card('c.jpg').fire('click',{shiftKey:true});
   assert.ok(card('b.jpg').classList.contains('selected')); assert.ok(card('c.jpg').classList.contains('selected'));
@@ -418,7 +427,7 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   // Thumbnail modifier clicks use the same range and multiselect semantics.
   await card('a.jpg').querySelector('img').fire('click'); await card('b.jpg').querySelector('img').fire('click',{metaKey:true}); assert.ok(card('a.jpg').classList.contains('selected')); assert.ok(card('b.jpg').classList.contains('selected'));
   // Clear supplies identity/version/op ID, with exact backup/online-skip disclosure.
-  await btn(moduleBox('images_11'),'清空本模块素材').click(); await idle(); const clear = requests.filter(r => r.url === '/api/clear').at(-1); assert.equal(clear.body.module,'images_11'); assert.ok(clear.body.expected_revision && clear.body.op_id); assert.match(confirms.at(-1),/1 个文件.*\.originals\/.*跑批跳过.*不删线上内容/);
+  await btn(moduleBox('images_11'),'清空本模块素材').click(); await idle(); const clear = requests.filter(r => r.url === '/api/clear').at(-1); assert.equal(clear.body.module,'images_11'); assert.ok(clear.body.expected_revision && clear.body.op_id); assert.match(confirms.at(-1),/1 个文件.*备份.*跑批跳过.*不删线上内容/);
   // Preview and left card locate each other.
   const phone = byClass(moduleBox('detail'),'phone'); await phone.children[0].click(); assert.ok(card(phone.children[0].alt).scrolled); const located = phone.children[0].alt; await card(located).querySelector('img').click(); assert.ok(find(byClass(moduleBox('detail'),'phone'),n => n.alt === located).scrolled);
   // Three chart states and in-page OCR review dialog; visual crop waits for load.
@@ -903,6 +912,36 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   stateError = 0;
   backend.console_url = '/console';
   await ids.refresh.click();
+  assert.equal(ids['sync-tasks'].textContent, '完成整理，去检查方案');
+  assert.ok(ids['sync-ready'].disabled);
+  backend.items[0].modules.size_chart.status = 'ready';
+  backend.items[0].is_ready = true;
+  await ids.refresh.click();
+  let syncDestination = '';
+  windows.location.assign = url => { syncDestination = url; };
+  await ids['sync-ready'].click();
+  assert.equal(syncRequests().at(-1).body.only_ready, true);
+  assert.match(syncDestination, /^\/console#synced=\d+&pending=1$/);
+  const originalFetch = context.fetch;
+  syncDestination = '';
+  for (const errors of [[], ['示例款：完整检查未通过，未同步（主图损坏）']]) {
+    let refreshed = false;
+    context.fetch = (url, opts) => {
+      if (url === '/api/sync_tasks') return response({imported:0, errors});
+      if (url === '/api/state?fast=1') refreshed = true;
+      return originalFetch(url, opts);
+    };
+    await ids['sync-ready'].click();
+    assert.equal(syncDestination, '');
+    assert.ok(refreshed && ids.message.classList.contains('error'));
+    assert.ok(ids.message.textContent.includes(errors[0] || '当前没有通过完整检查的就绪款可同步'));
+  }
+  context.fetch = (url, opts) => url === '/api/sync_tasks' ? response({imported:0,errors:['重复宝贝ID']}) : originalFetch(url, opts);
+  await ids['sync-tasks'].click();
+  assert.equal(syncDestination, '');
+  assert.match(ids.message.textContent, /重复宝贝ID/);
+  assert.ok(ids.message.classList.contains('error'));
+  context.fetch = originalFetch;
   const workspaceImage = () => find(ids.workspace, n => n.tagName === 'IMG' && n.src?.startsWith('/image?'));
   await ids['dismiss-message'].click();
   imageError = '素材文件不存在';

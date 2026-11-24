@@ -1,6 +1,9 @@
 """界面线程专用的只读查询；最近事件有上限，不回写运行快照。"""
 import json
 
+from datetime import date
+from statistics import median
+
 from toolbox.core.paths import is_real_workspace_db
 from toolbox.engine.selection import fake_run_ids, project_modules_for_mode
 from toolbox.state import StateStore
@@ -34,6 +37,34 @@ class GuiReader:
             "resolve_targets": resolve_targets,
             "ignored_run_ids": sorted(ignored),
         })
+
+    def daily_count(self):
+        return self.store.daily_count(date.today())
+
+    def processing_range(self, plan):
+        """Use like-for-like real runs only. Never mix simulation speed or operator waits into the reference."""
+        enabled = sum(module["enabled"] for module in plan["modules"].values())
+        fallback = (15 + 10 * enabled, 45 + 30 * enabled)
+        if plan["run_mode"] == "confirm":
+            return fallback, 0
+        rows = self.store.connection.execute("""
+            SELECT (julianday(json_extract(i.fields, '$.finished_at')) -
+                    julianday(json_extract(i.fields, '$.opened_at'))) * 86400 AS seconds
+            FROM run_items i JOIN runs r USING(run_id)
+            WHERE i.status IN ('done', 'dry') AND json_extract(i.fields, '$.counted') = 1
+              AND json_extract(r.fields, '$.driver') = 'real'
+              AND json_extract(r.plan, '$.run_mode') = ?
+              AND (SELECT count(*) FROM json_each(r.plan, '$.modules') AS m
+                   WHERE json_extract(m.value, '$.enabled') = 1) = ?
+              AND coalesce(json_extract(i.fields, '$.attempts'), 1) = 1
+              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id = i.run_id AND e.action = 'paused')
+              AND seconds BETWEEN 1 AND 1800
+            ORDER BY i.rowid DESC LIMIT 51""", (plan["run_mode"], enabled))
+        samples = [row[0] for row in rows]
+        if len(samples) < 3:
+            return fallback, 0
+        center = median(samples)
+        return (max(1, round(center * .75)), max(1, round(center * 1.25))), len(samples)
 
     def detail(self, item_id):
         events = []

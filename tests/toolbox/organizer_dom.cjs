@@ -336,6 +336,11 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.ok(!find(moduleBox('images_11'),e => e.classList.contains('dropzone')));
   assert.ok(byClass(moduleBox('long_image'),'single-body'));
   assert.ok(byClass(moduleBox('size_chart'),'single-body'));
+  const panoramaNode = find(ids.workspace, n => n.id === 'panorama');
+  assert.deepEqual(byClass(panoramaNode, 'panorama-main').children.map(n => n.dataset.module), ['images_11', 'images_34']);
+  const sideNode = byClass(panoramaNode, 'panorama-side');
+  assert.deepEqual(byClass(sideNode, 'panorama-side-pair').children.map(n => n.dataset.module), ['long_image', 'video']);
+  assert.deepEqual(sideNode.children.slice(1).map(n => n.dataset.module), ['sku_images', 'size_chart']);
   const mainThumb = card('main.jpg','images_11').querySelector('img').src;
   assert.ok(mainThumb.endsWith('&w=320'));
   assert.equal(scopeFromImage(mainThumb), 'scope-a');
@@ -581,6 +586,7 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   ids.filter.value = 'all'; await ids.filter.fire('change');
   await selectSidebar(sidebarRow('款A'));
   const mainDrawer = byClass(moduleBox('images_11'), 'candidate-drawer');
+  assert.equal(mainDrawer.open, false);
   assert.ok(!find(mainDrawer, n => n.tagName === 'BUTTON' && n.textContent === '放大'));
   await btn(mainDrawer,'入主图').click(); await idle();
   const placeReq = requests.filter(r => r.url === '/api/place').at(-1);
@@ -724,7 +730,9 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   assert.equal(moduleBox('detail'),detailSwapKeep,'select replace keeps detail DOM intact');
   assert.deepEqual(requests.filter(r => r.url === '/api/place').at(-1).body.assignments,[{relpath:'原片/cand7.jpg',target_module:'images_11',replace_file:'m1.jpg'}]);
   const longDrawer = byClass(moduleBox('long_image'), 'candidate-drawer');
-  assert.equal(longDrawer.open, true);
+  assert.equal(longDrawer.open, false);
+  longDrawer.open = true; await longDrawer.fire('toggle');
+  assert.equal(evaluate("view(current).poolOpen.long_image"), true);
   longDrawer.open = false; await longDrawer.fire('toggle');
   assert.equal(evaluate("view(current).poolOpen.long_image"), false);
   longDrawer.open = true; await longDrawer.fire('toggle');
@@ -989,6 +997,9 @@ async function drop(node, dataTransfer, extras = {}) { await node.fire('drop',{d
   for (const sink of ['innerHTML','outerHTML','insertAdjacentHTML','document.write','eval(']) assert.ok(!source.includes(sink),sink);
   assert.ok(!/renderReview|review_save|api\('recognize'/.test(source)); assert.ok(!/https:\/\/|\son\w+\s*=/i.test(html));
   const css = fs.readFileSync(cssPath,'utf8'); assert.match(css,/\.phone\{width:375px/); assert.match(css,/\.phone img\{display:block;width:100%;height:auto;margin:0;padding:0;border:0/);
+  assert.match(css, /@container panorama \(inline-size >= 780px\)/);
+  assert.match(css, /@container panorama-side \(inline-size >= 400px\)/);
+  assert.match(css, /\.panorama-side>#module-sku_images\{flex:\s*1\.1 1 0/);
   for (const legacyHex of ['#edf4f0', '#e5f2eb', '#1f483b', '#359477']) assert.ok(!css.includes(legacyHex), 'legacy green hex removed: ' + legacyHex);
   console.log('DOM contract passed: revision chain, item isolation, undo, clear, upload splitting/abort, 409 cancellation, slots, preview, SKU safety, crop, XSS');
 })().catch(error => { console.error(error); process.exitCode = 1; });

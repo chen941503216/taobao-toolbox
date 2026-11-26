@@ -756,9 +756,18 @@ function renderItem(preserve = false) {
   syncTodo(row);
   workspace.appendChild(todoStrip);
   renderSetup(row, workspace);
-  const board = el('div'); board.id = 'panorama'; board.hidden = v.focus; workspace.appendChild(board);
-  const pair = el('div', undefined, 'main-pair'); board.appendChild(pair); ['images_34','images_11'].forEach(module => renderOrdered(row, module, pair));
-  const trio = el('div', undefined, 'single-trio'); board.appendChild(trio); renderSingle(row, 'long_image', trio); renderChart(row, trio); renderVideo(row, trio); renderSKU(row, board);
+  const board = el('div', undefined, 'panorama-board'); board.id = 'panorama'; board.hidden = v.focus; workspace.appendChild(board);
+  const grid = el('div', undefined, 'panorama-grid'); board.appendChild(grid);
+  const mainCol = el('div', undefined, 'panorama-col panorama-main');
+  const sideCol = el('div', undefined, 'panorama-col panorama-side');
+  const sideTop = el('div', undefined, 'panorama-side-pair');
+  append(grid, mainCol, sideCol);
+  ['images_11', 'images_34'].forEach(module => renderOrdered(row, module, mainCol));
+  sideCol.appendChild(sideTop);
+  renderSingle(row, 'long_image', sideTop);
+  renderVideo(row, sideTop);
+  renderSKU(row, sideCol);
+  renderChart(row, sideCol);
   renderOrdered(row, 'detail', workspace);
   const refSlot = el('div'); refSlot.id = 'ref-slot'; renderOtherDrawer(row, refSlot); workspace.appendChild(refSlot);
   if (preserve) { workspace.scrollTop = oldScroll; workspace.querySelectorAll('[data-scroll-key]').forEach(n => { if (scrolls.has(n.dataset.scrollKey)) { const [t, l] = scrolls.get(n.dataset.scrollKey); n.scrollTop = t; if (l) n.scrollLeft = l; } }); }
@@ -1056,7 +1065,7 @@ function renderOrdered(row, module, parent) {
   const initialCanPlaceMain = !detail && (pool[module] || []).length > 0 && local.ordered.length < 5;
   if (!detail && (pool[module] || []).length) {
     const drawer = el('details', undefined, 'more candidate-drawer'), poolList = pool[module];
-    drawer.open = view(row).poolOpen[module] !== undefined ? view(row).poolOpen[module] : true;
+    drawer.open = !!view(row).poolOpen[module];
     drawer.addEventListener('toggle', () => { view(currentRow).poolOpen[module] = drawer.open; });
     append(drawer, el('summary', `同款 ${module === 'images_11' ? '1:1' : '3:4'} 备选图池 (${poolList.length} 张 · 仅同比例，可拖到上方卡片替换或配 SKU)`));
     const grid = el('div', undefined, 'reserve');
@@ -1280,7 +1289,7 @@ function renderSingle(row, module, parent) {
     const longPool = itemPool(row).long_image || [];
     if (longPool.length) {
       const v = view(row), drawer = el('details', undefined, 'more candidate-drawer');
-      drawer.open = v.poolOpen.long_image !== undefined ? v.poolOpen.long_image : true;
+      drawer.open = !!v.poolOpen.long_image;
       drawer.addEventListener('toggle', () => { v.poolOpen.long_image = drawer.open; });
       append(drawer, el('summary', `长图备选图池 (${longPool.length} 张 · 仅 2:3 比例，可点按钮或拖入上方替换)`));
       const grid = el('div', undefined, 'reserve');
